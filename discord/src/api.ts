@@ -1,0 +1,130 @@
+// The dashboard's JSON API under /api/, for a signed-in Discord user (src/auth.ts). A user sees the
+// servers they own or have Manage Server (or Administrator) in, and configures agents only in those the bot
+// is in: the same people `/agent` is open to by default. Writes must come from the dashboard's own origin
+// (the session cookie is SameSite=Lax; this closes the rest of CSRF).
+
+import { canManage, type Viewer, viewer } from "./auth";
+import { PREBUILT } from "./catalog";
+import { discordFrom, everyoneCanView } from "./discord";
+import { directory, type Env, guild } from "./env";
+import type { UserGuild } from "./sessions";
+
+/** View Channel, Send Messages, Send Messages in Threads, Read Message History, Add Reactions, Manage Roles, Manage Webhooks. */
+export const BOT_PERMISSIONS = "275683281984";
+
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+const problem = (status: number, error: string) => json({ error }, status);
+
+const icon = (g: { id: string; icon: string | null }) => (g.icon ? `https://cdn.discordapp.com/icons/${g.id}/${g.icon}.png?size=96` : null);
+const avatar = (v: Viewer) => (v.avatar ? `https://cdn.discordapp.com/avatars/${v.id}/${v.avatar}.png?size=96` : null);
+
+export const inviteUrl = (env: Env, guildId?: string) => {
+  const u = new URL("https://discord.com/oauth2/authorize");
+  u.search = new URLSearchParams({
+    client_id: env.DISCORD_APPLICATION_ID, scope: "bot applications.commands", permissions: BOT_PERMISSIONS,
+    ...(guildId ? { guild_id: guildId, disable_guild_select: "true" } : {}),
+  }).toString();
+  return u.toString();
+};
+
+async function body(request: Request): Promise<Record<string, unknown> | null> {
+  try {
+    const b = await request.json();
+    return typeof b === "object" && b !== null && !Array.isArray(b) ? (b as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+const str = (v: unknown) => (typeof v === "string" ? v.trim() : undefined);
+
+export async function handleApi(request: Request, env: Env, path: string): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    if (request.headers.get("origin") !== new URL(env.PUBLIC_BASE_URL).origin) return problem(403, "cross-origin write");
+  }
+  const v = await viewer(request, env);
+  if (!v) return problem(401, "sign in with Discord");
+  const manageable = v.guilds.filter(canManage);
+
+  if (path === "/api/me" && request.method === "GET") {
+    const bot = new Set(await directory(env).botGuilds());
+    return json({
+      user: { id: v.id, username: v.username, global_name: v.global_name, avatar_url: avatar(v) },
+      guilds: manageable
+        .map((g) => ({ id: g.id, name: g.name, icon_url: icon(g), bot: bot.has(g.id), invite_url: inviteUrl(env, g.id) }))
+        .sort((a, b) => Number(b.bot) - Number(a.bot) || a.name.localeCompare(b.name)),
+    });
+  }
+
+  const m = /^\/api\/guilds\/(\d{1,25})(\/agents(?:\/([^/]+)(\/interrupt)?)?)?$/.exec(path);
+  if (!m) return problem(404, "no such route");
+  const g = manageable.find((x) => x.id === m[1]);
+  // Not one of theirs and not one they manage: the same answer, so ids reveal nothing.
+  if (!g) return problem(404, "no such server");
+  if (!(await directory(env).botGuilds()).includes(g.id)) return problem(409, "the bot isn't in this server yet");
+  const stub = guild(env, g.id);
+  const name = m[3] ? decodeURIComponent(m[3]) : null;
+  const by = { id: v.id, username: v.username };
+
+  if (!m[2] && request.method === "GET") return json(await overview(env, g));
+
+  if (m[2] && !name && request.method === "POST") {
+    const b = await body(request);
+    if (!b) return problem(400, "a JSON object, please");
+    const channels = await textChannels(env, g.id);
+    const channel = str(b.channel_id);
+    if (!channel || !channels.some((c) => c.id === channel)) return problem(400, "pick a channel for it to introduce itself in");
+    const r = await stub.spawn(g.id, {
+      template: str(b.template) ?? "", name: str(b.name) ?? "", avatar_url: str(b.avatar_url) || null, instructions: str(b.instructions) || null,
+      user: by, channel_id: channel, interaction: null,
+    });
+    return "error" in r ? problem(400, r.error) : json({ ok: true }, 202);
+  }
+
+  if (name && !m[4] && request.method === "PATCH") {
+    const b = await body(request);
+    if (!b) return problem(400, "a JSON object, please");
+    const patch: { avatar_url?: string | null; instructions?: string | null } = {};
+    if ("avatar_url" in b) patch.avatar_url = str(b.avatar_url) || null;
+    if ("instructions" in b) patch.instructions = str(b.instructions) || null;
+    const r = await stub.edit(g.id, name, patch, by);
+    return "error" in r ? problem(400, r.error) : json({ ok: true });
+  }
+
+  if (name && !m[4] && request.method === "DELETE") {
+    const r = await stub.end(g.id, name, v.username, null);
+    return "error" in r ? problem(400, r.error) : json({ ok: true }, 202);
+  }
+
+  if (name && m[4] && request.method === "POST") {
+    const r = await stub.interrupt(g.id, name);
+    return "error" in r ? problem(400, r.error) : json({ ok: true });
+  }
+
+  return problem(405, "not allowed");
+}
+
+/** The channels an agent can be introduced in: text and announcement channels everyone can see. */
+async function textChannels(env: Env, guildId: string): Promise<{ id: string; name: string }[]> {
+  const d = discordFrom(env);
+  if (!d) return [];
+  const [channels, roles] = await Promise.all([d.guildChannels(guildId), d.guildRoles(guildId)]);
+  const everyone = BigInt(roles.find((r) => r.id === guildId)?.permissions ?? "0");
+  return channels
+    .filter((c) => (c.type === 0 || c.type === 5) && everyoneCanView(guildId, everyone, c))
+    .sort((a, b) => (a.position ?? 0) - (b.position ?? 0))
+    .map((c) => ({ id: c.id, name: c.name ?? c.id }));
+}
+
+async function overview(env: Env, g: UserGuild) {
+  const [agents, channels] = await Promise.all([guild(env, g.id).overview(g.id), textChannels(env, g.id)]);
+  return {
+    guild: { id: g.id, name: g.name, icon_url: icon(g) },
+    agents: agents.map((a) => ({
+      name: a.name, template: a.template, state: a.state, nest_state: a.nest_state, hands: a.hands, role_id: a.role_id, avatar_url: a.avatar_url,
+      instructions: a.instructions, created_by: a.created_by_name, created_ms: a.created_ms, channel_id: a.reply_channel,
+    })),
+    templates: Object.entries(PREBUILT).map(([id, p]) => ({ id, title: p.title, description: p.description, hands: p.hands })),
+    channels,
+  };
+}

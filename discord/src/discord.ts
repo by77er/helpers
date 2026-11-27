@@ -68,6 +68,7 @@ export interface Channel {
   name?: string;
   parent_id?: string | null;
   topic?: string | null;
+  position?: number;
   permission_overwrites?: { id: string; type: number; allow: string; deny: string }[];
 }
 
@@ -160,6 +161,11 @@ export class Discord {
     return this.call("GET", `/guilds/${guild}`);
   }
 
+  /** The servers the bot is in (up to 200: past that, page with `after`). */
+  botGuilds(): Promise<{ id: string; name: string; icon: string | null }[]> {
+    return this.call("GET", "/users/@me/guilds", undefined, { query: { limit: "200" } });
+  }
+
   guildRoles(guild: string): Promise<{ id: string; permissions: string }[]> {
     return this.call("GET", `/guilds/${guild}/roles`);
   }
@@ -203,7 +209,7 @@ export class Discord {
   }
 
   /** Edit an interaction's original response (its token lasts 15 minutes). */
-  editOriginal(app: string, token: string, body: { content: string; allowed_mentions?: unknown }): Promise<unknown> {
+  editOriginal(app: string, token: string, body: { content: string; allowed_mentions?: unknown; components?: unknown[] }): Promise<unknown> {
     return this.call("PATCH", `/webhooks/${app}/${token}/messages/@original`, body, { auth: false });
   }
 }

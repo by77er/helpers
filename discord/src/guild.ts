@@ -42,7 +42,12 @@ export type AgentRow = {
   created_by: string;
   created_by_name: string;
   created_ms: number;
+  /** What its spawner (or a later edit) told it, if anything. */
+  instructions: string | null;
 };
+
+/** An agent as the dashboard shows it: the guild's record and nest's state of it. */
+export type AgentOverview = Omit<AgentRow, "spawn_key" | "sandbox_id" | "depth"> & { nest_state: string | null; hands: boolean };
 
 type ChannelRow = {
   channel_id: string;
@@ -76,9 +81,13 @@ export type Job =
       sent: number;
       posted: string[];
     }
-  | { kind: "end"; agent_id: string | null; sandbox_id: string | null; name: string; role_id: string | null; by: string; interaction: Interaction | null }
+  | { kind: "end"; agent_id: string | null; sandbox_id: string | null; name: string; spawn_key?: string; role_id: string | null; by: string; interaction: Interaction | null }
+  | { kind: "answer"; agent_id: string; ask: string; approve: boolean; user_id: string; interaction: Interaction; content: string }
+  | { kind: "interrupt"; agent_id: string }
   | { kind: "delete_role"; role_id: string }
-  | { kind: "followup"; interaction: Interaction; content: string };
+  /** A message to an agent from the app itself or a person (an instructions change). */
+  | { kind: "note"; agent_id: string; text: string; from: string; request_id: string }
+  | { kind: "followup"; interaction: Interaction; content: string; components?: unknown[] };
 
 /** A failure that won't get better by retrying. */
 class Permanent extends Error {}
@@ -112,7 +121,8 @@ export class GuildDO extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS agents (
         name TEXT PRIMARY KEY COLLATE NOCASE, template TEXT NOT NULL, spawn_key TEXT NOT NULL, state TEXT NOT NULL,
         agent_id TEXT UNIQUE, sandbox_id TEXT, role_id TEXT, avatar_url TEXT, reply_channel TEXT,
-        depth INTEGER NOT NULL DEFAULT 0, created_by TEXT NOT NULL, created_by_name TEXT NOT NULL, created_ms INTEGER NOT NULL);
+        depth INTEGER NOT NULL DEFAULT 0, created_by TEXT NOT NULL, created_by_name TEXT NOT NULL, created_ms INTEGER NOT NULL,
+        instructions TEXT);
       CREATE TABLE IF NOT EXISTS webhooks (channel_id TEXT PRIMARY KEY, webhook_id TEXT NOT NULL UNIQUE, token TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS channels (
         channel_id TEXT PRIMARY KEY, guild_id TEXT, parent_id TEXT, name TEXT, type INTEGER NOT NULL,
@@ -124,6 +134,9 @@ export class GuildDO extends DurableObject<Env> {
         id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT UNIQUE, kind TEXT NOT NULL, payload TEXT NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0, due_ms INTEGER NOT NULL, last_error TEXT);
     `);
+    // Added with the dashboard: a table made by the first release has no instructions column.
+    const cols = this.sql.exec<{ name: string }>("PRAGMA table_info(agents)").toArray().map((c) => c.name);
+    if (!cols.includes("instructions")) this.sql.exec("ALTER TABLE agents ADD COLUMN instructions TEXT");
   }
 
   // ---- state ----
@@ -258,8 +271,27 @@ export class GuildDO extends DurableObject<Env> {
           if (!(e instanceof DiscordError && (e.code === ERR.UNKNOWN_ROLE || e.status === 404))) throw e;
         }
         return;
+      case "note":
+        try {
+          await this.nest().postInbox(job.agent_id, job.text, { from: job.from, requestId: job.request_id });
+        } catch (e) {
+          if (e instanceof NestError && e.status === 404) return;
+          throw e;
+        }
+        return;
       case "followup":
-        await this.discord().editOriginal(job.interaction.app, job.interaction.token, { content: job.content, allowed_mentions: { parse: [] } });
+        await this.discord().editOriginal(job.interaction.app, job.interaction.token, {
+          content: job.content, allowed_mentions: { parse: [] }, ...(job.components ? { components: job.components } : {}),
+        });
+        return;
+      case "answer":
+        return this.runAnswer(job);
+      case "interrupt":
+        try {
+          await this.nest().interrupt(job.agent_id);
+        } catch (e) {
+          if (!(e instanceof NestError && e.permanent)) throw e;
+        }
         return;
     }
   }
@@ -271,7 +303,7 @@ export class GuildDO extends DurableObject<Env> {
     if (row && row.state === "spawning") {
       this.sql.exec("DELETE FROM agents WHERE name = ?", job.name);
       if (row.role_id) await this.enqueue({ kind: "delete_role", role_id: row.role_id });
-      if (row.agent_id) await this.enqueue({ kind: "end", agent_id: row.agent_id, sandbox_id: row.sandbox_id, name: row.name, role_id: null, by: "a failed spawn", interaction: null });
+      if (row.agent_id) await this.enqueue({ kind: "end", agent_id: row.agent_id, sandbox_id: row.sandbox_id, name: row.name, spawn_key: row.spawn_key, role_id: null, by: "a failed spawn", interaction: null });
       else if (row.sandbox_id) {
         try {
           await this.nest().destroySandbox(row.sandbox_id);
@@ -296,9 +328,9 @@ export class GuildDO extends DurableObject<Env> {
     const count = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM agents").one().n;
     if (count >= MAX_AGENTS) return { error: `this server already has ${MAX_AGENTS} agents: end one first` };
     this.sql.exec(
-      `INSERT INTO agents (name, template, spawn_key, state, avatar_url, reply_channel, depth, created_by, created_by_name, created_ms)
-       VALUES (?, ?, ?, 'spawning', ?, ?, 0, ?, ?, ?)`,
-      r.name, r.template, crypto.randomUUID(), r.avatar_url, r.channel_id, r.user.id, r.user.username, Date.now(),
+      `INSERT INTO agents (name, template, spawn_key, state, avatar_url, reply_channel, depth, created_by, created_by_name, created_ms, instructions)
+       VALUES (?, ?, ?, 'spawning', ?, ?, 0, ?, ?, ?, ?)`,
+      r.name, r.template, crypto.randomUUID(), r.avatar_url, r.channel_id, r.user.id, r.user.username, Date.now(), r.instructions,
     );
     await this.enqueue({ kind: "spawn", name: r.name, spawner: r.user, instructions: r.instructions, channel_id: r.channel_id, interaction: r.interaction });
     return { ok: true };
@@ -315,27 +347,47 @@ export class GuildDO extends DurableObject<Env> {
   private async runSpawn(job: Extract<Job, { kind: "spawn" }>): Promise<void> {
     let row = this.agentByName(job.name);
     if (!row || row.state !== "spawning") return;
+    const key = row.spawn_key;
     const pre = PREBUILT[row.template];
     if (!pre) throw new Permanent(`unknown template ${row.template}`);
     const guildId = this.guildId();
     const nest = this.nest();
+    // Other calls run while this one waits on Discord or nest (an end, the bot's removal): after each
+    // create, the spawn goes on only if its row is still this spawn's, and otherwise undoes what it made.
+    const current = () => {
+      const r = this.agentByName(job.name);
+      return r && r.spawn_key === key && r.state === "spawning" ? r : null;
+    };
     if (!row.role_id) {
       const role = await this.discord().createRole(guildId, row.name, `nest agent spawned by ${job.spawner.username}`);
-      this.sql.exec("UPDATE agents SET role_id = ? WHERE name = ?", role.id, row.name);
+      if (!current()) return this.enqueue({ kind: "delete_role", role_id: role.id });
+      this.sql.exec("UPDATE agents SET role_id = ? WHERE spawn_key = ?", role.id, key);
     }
-    row = this.agentByName(job.name)!;
+    row = current()!;
     if (pre.hands && !row.sandbox_id) {
-      const s = await nest.createSandbox({ labels: this.labels(row.name) }, `${row.spawn_key}/sandbox`);
-      this.sql.exec("UPDATE agents SET sandbox_id = ? WHERE name = ?", s.sandbox, row.name);
-      row = this.agentByName(job.name)!;
+      const s = await nest.createSandbox({ labels: this.labels(row.name) }, `${key}/sandbox`);
+      if (!current()) {
+        await nest.destroySandbox(s.sandbox).catch(() => undefined);
+        return;
+      }
+      this.sql.exec("UPDATE agents SET sandbox_id = ? WHERE spawn_key = ?", s.sandbox, key);
+      row = current()!;
     }
     if (!row.agent_id) {
       const a = await nest.createAgent(
         { template: templateName(row.template), ...(row.sandbox_id ? { sandbox: row.sandbox_id } : {}), labels: this.labels(row.name), start: true },
-        `${row.spawn_key}/agent`,
+        `${key}/agent`,
       );
-      this.sql.exec("UPDATE agents SET agent_id = ? WHERE name = ?", a.agent, row.name);
-      row = this.agentByName(job.name)!;
+      // Recorded whatever happened meanwhile, so an end that's waiting finds it.
+      this.sql.exec("UPDATE agents SET agent_id = ? WHERE spawn_key = ?", a.agent, key);
+      if (!current()) {
+        if (!this.sql.exec("SELECT 1 FROM agents WHERE spawn_key = ?", key).toArray().length) {
+          // Its row went (ended) before the agent existed: end the agent now.
+          await this.enqueue({ kind: "end", agent_id: a.agent, sandbox_id: row.sandbox_id, name: row.name, spawn_key: key, role_id: null, by: "an end during its spawn", interaction: null });
+        }
+        return;
+      }
+      row = current()!;
     }
     // Every retry records it again: a crash after the create mustn't leave nest's events unroutable.
     await directory(this.env).record(row.agent_id!, guildId);
@@ -364,38 +416,92 @@ export class GuildDO extends DurableObject<Env> {
     if (row.state === "ending") return { ok: `${row.name} is already leaving.` };
     if (row.state === "spawning" && !row.agent_id) return { error: `${row.name} is still being spawned: try again in a moment` };
     this.sql.exec("UPDATE agents SET state = 'ending' WHERE name = ?", row.name);
-    await this.enqueue({ kind: "end", agent_id: row.agent_id, sandbox_id: row.sandbox_id, name: row.name, role_id: row.role_id, by, interaction });
+    await this.enqueue({ kind: "end", agent_id: row.agent_id, sandbox_id: row.sandbox_id, name: row.name, spawn_key: row.spawn_key, role_id: row.role_id, by, interaction });
     return { ok: `Ending **${row.name}**…` };
   }
 
   private async runEnd(job: Extract<Job, { kind: "end" }>): Promise<void> {
-    if (job.agent_id) {
+    // The row's agent, if its spawn made one after this job was written.
+    const row = job.spawn_key ? this.sql.exec<AgentRow>("SELECT * FROM agents WHERE spawn_key = ?", job.spawn_key).toArray()[0] : this.agentByName(job.name);
+    const agentId = row?.agent_id ?? job.agent_id;
+    if (agentId) {
       try {
-        await this.nest().endAgent(job.agent_id, `ended from Discord by ${job.by}`);
+        await this.nest().endAgent(agentId, `ended from Discord by ${job.by}`);
       } catch (e) {
         if (!(e instanceof NestError && e.status === 404)) throw e;
       }
     }
-    this.sql.exec("DELETE FROM agents WHERE name = ? AND state = 'ending'", job.name);
+    if (job.spawn_key) this.sql.exec("DELETE FROM agents WHERE spawn_key = ? AND state = 'ending'", job.spawn_key);
+    else this.sql.exec("DELETE FROM agents WHERE name = ? AND state = 'ending'", job.name);
     if (job.role_id) await this.enqueue({ kind: "delete_role", role_id: job.role_id });
     if (job.interaction) await this.enqueue({ kind: "followup", interaction: job.interaction, content: `**${job.name}** has left.` });
   }
 
+  /** Interrupt an agent's turn. Answered at once; nest is told from the outbox (Discord gives a reply 3 s). */
   async interrupt(guildId: string, name: string): Promise<{ ok: string } | { error: string }> {
     this.bind(guildId);
     const row = this.agentByName(name);
     if (!row?.agent_id || row.state !== "live") return { error: `there's no live agent called ${name} here` };
-    try {
-      await this.nest().interrupt(row.agent_id);
-    } catch (e) {
-      return { error: String(e instanceof Error ? e.message : e).slice(0, 300) };
-    }
-    return { ok: `Interrupted **${row.name}**.` };
+    await this.enqueue({ kind: "interrupt", agent_id: row.agent_id });
+    return { ok: `Interrupting **${row.name}**.` };
   }
 
   list(guildId: string): AgentRow[] {
     this.bind(guildId);
     return this.sql.exec<AgentRow>("SELECT * FROM agents ORDER BY created_ms").toArray();
+  }
+
+  /** The dashboard's view: every agent here, with nest's state of each (null when nest didn't answer). */
+  async overview(guildId: string): Promise<AgentOverview[]> {
+    const rows = this.list(guildId);
+    let nest: Nest | null = null;
+    try {
+      nest = this.nest();
+    } catch {
+      // no token: states unknown
+    }
+    return Promise.all(
+      rows.map(async (r) => {
+        let nest_state: string | null = null;
+        if (nest && r.agent_id) {
+          try {
+            const a = await nest.getAgent(r.agent_id);
+            nest_state = typeof a.state === "string" ? a.state : null;
+          } catch {
+            // shown as unknown
+          }
+        }
+        const { spawn_key: _k, sandbox_id: _s, depth: _d, ...rest } = r;
+        return { ...rest, nest_state, hands: !!PREBUILT[r.template]?.hands };
+      }),
+    );
+  }
+
+  /**
+   * Change an agent's avatar or instructions from the dashboard. New instructions reach the agent as a
+   * message from whoever changed them, so it knows; the avatar applies to its next post.
+   */
+  async edit(guildId: string, name: string, patch: { avatar_url?: string | null; instructions?: string | null }, by: { id: string; username: string }): Promise<{ ok: true } | { error: string }> {
+    this.bind(guildId);
+    const row = this.agentByName(name);
+    if (!row || row.state === "ending") return { error: `there's no agent called ${name} here` };
+    if (patch.avatar_url !== undefined) {
+      const bad = patch.avatar_url ? avatarProblem(patch.avatar_url) : null;
+      if (bad) return { error: bad };
+    }
+    if (patch.instructions && patch.instructions.length > 1500) return { error: "instructions are at most 1500 characters" };
+    if (patch.avatar_url !== undefined) this.sql.exec("UPDATE agents SET avatar_url = ? WHERE name = ?", patch.avatar_url || null, row.name);
+    const instructions = patch.instructions === undefined ? undefined : patch.instructions?.trim() || null;
+    if (instructions !== undefined && instructions !== row.instructions) {
+      this.sql.exec("UPDATE agents SET instructions = ? WHERE name = ?", instructions, row.name);
+      if (row.agent_id) {
+        const text = instructions
+          ? `${by.username} (<@${by.id}>) changed your instructions for this server. From now on:\n${instructions}`
+          : `${by.username} (<@${by.id}>) cleared your instructions for this server.`;
+        await this.enqueue({ kind: "note", agent_id: row.agent_id, text, from: senderLabel(by.username), request_id: `instr:${crypto.randomUUID()}` });
+      }
+    }
+    return { ok: true };
   }
 
   names(guildId: string, prefix: string): string[] {
@@ -408,20 +514,37 @@ export class GuildDO extends DurableObject<Env> {
 
   /**
    * Answer an agent's ask from its Approve or Deny button. Whoever may: someone with Manage Server, or the
-   * person who spawned the agent.
+   * person who spawned the agent. Checked here, at once; the answer goes to nest from the outbox, which then
+   * edits the ask's message to say who decided (the button's interaction was acknowledged meanwhile).
    */
-  async answerAsk(guildId: string, agentId: string, ask: string, approve: boolean, user: { id: string; permissions: string }): Promise<{ ok: string } | { error: string }> {
+  async answerAsk(
+    guildId: string,
+    agentId: string,
+    ask: string,
+    approve: boolean,
+    user: { id: string; permissions: string },
+    interaction: Interaction,
+    content: string,
+  ): Promise<{ ok: string } | { error: string }> {
     this.bind(guildId);
     const row = this.agentById(agentId);
     if (!row) return { error: "that agent isn't here any more" };
     const perms = BigInt(user.permissions || "0");
     if (!(perms & (PERM.MANAGE_GUILD | PERM.ADMINISTRATOR)) && user.id !== row.created_by) return { error: `only someone with Manage Server, or whoever spawned ${row.name}, can answer this` };
-    try {
-      await this.nest().answerAsk(agentId, ask, approve ? "approve" : "deny");
-    } catch (e) {
-      return { error: String(e instanceof Error ? e.message : e).slice(0, 300) };
-    }
+    await this.enqueue({ kind: "answer", agent_id: agentId, ask, approve, user_id: user.id, interaction, content }, `answer:${agentId}:${ask}`);
     return { ok: row.name };
+  }
+
+  private async runAnswer(job: Extract<Job, { kind: "answer" }>): Promise<void> {
+    let verdict = job.approve ? `✅ Approved by <@${job.user_id}>` : `🚫 Denied by <@${job.user_id}>`;
+    try {
+      await this.nest().answerAsk(job.agent_id, job.ask, job.approve ? "approve" : "deny");
+    } catch (e) {
+      // Answered elsewhere already, or its agent ended: the buttons go either way.
+      if (!(e instanceof NestError && e.permanent)) throw e;
+      verdict = `Not answered: ${e.message.slice(0, 200)}`;
+    }
+    await this.enqueue({ kind: "followup", interaction: job.interaction, content: `${job.content.slice(0, 1800)}\n${verdict}`, components: [] });
   }
 
   // ---- gateway events ----
@@ -436,7 +559,7 @@ export class GuildDO extends DurableObject<Env> {
     this.bind(guildId);
     for (const row of this.sql.exec<AgentRow>("SELECT * FROM agents WHERE state != 'ending'").toArray()) {
       this.sql.exec("UPDATE agents SET state = 'ending' WHERE name = ?", row.name);
-      await this.enqueue({ kind: "end", agent_id: row.agent_id, sandbox_id: row.sandbox_id, name: row.name, role_id: null, by: "the bot's removal from the server", interaction: null });
+      await this.enqueue({ kind: "end", agent_id: row.agent_id, sandbox_id: row.sandbox_id, name: row.name, spawn_key: row.spawn_key, role_id: null, by: "the bot's removal from the server", interaction: null });
     }
   }
 
@@ -631,9 +754,26 @@ export class GuildDO extends DurableObject<Env> {
     const thread = THREAD_TYPES.has(ch.type);
     const target = thread ? ch.parent_id : ch.channel_id;
     if (!target) throw new Permanent(`thread ${channelId} has no parent`);
-    const known = this.sql.exec<{ webhook_id: string; token: string }>("SELECT webhook_id, token FROM webhooks WHERE channel_id = ?", target).toArray()[0];
     const out = (hook: { id: string; token: string }) => ({ hook, ...(thread ? { threadId: channelId } : {}) });
-    if (known) return out({ id: known.webhook_id, token: known.token });
+    const known = this.knownWebhook(target);
+    if (known) return out(known);
+    // One creation per channel at a time: two posts racing into a new channel share the one webhook.
+    let making = this.makingWebhook.get(target);
+    if (!making) {
+      making = this.makeWebhook(target).finally(() => this.makingWebhook.delete(target));
+      this.makingWebhook.set(target, making);
+    }
+    return out(await making);
+  }
+
+  private makingWebhook = new Map<string, Promise<{ id: string; token: string }>>();
+
+  private knownWebhook(channelId: string): { id: string; token: string } | null {
+    const k = this.sql.exec<{ webhook_id: string; token: string }>("SELECT webhook_id, token FROM webhooks WHERE channel_id = ?", channelId).toArray()[0];
+    return k ? { id: k.webhook_id, token: k.token } : null;
+  }
+
+  private async makeWebhook(target: string): Promise<{ id: string; token: string }> {
     const d = this.discord();
     const existing = (await d.channelWebhooks(target)).find((w) => w.application_id === this.env.DISCORD_APPLICATION_ID && w.token);
     const hook = existing ?? (await d.createWebhook(target, "nest agents"));
@@ -642,7 +782,7 @@ export class GuildDO extends DurableObject<Env> {
       "INSERT INTO webhooks (channel_id, webhook_id, token) VALUES (?, ?, ?) ON CONFLICT (channel_id) DO UPDATE SET webhook_id = excluded.webhook_id, token = excluded.token",
       target, hook.id, hook.token,
     );
-    return out({ id: hook.id, token: hook.token });
+    return { id: hook.id, token: hook.token };
   }
 
   /**
@@ -708,8 +848,10 @@ export class GuildDO extends DurableObject<Env> {
     this.bind(guildId);
     const row = this.agentById(caller.agent);
     if (!row || row.state !== "live") return { forbidden: true };
-    if (callKey) {
-      const done = this.sql.exec<{ result: string }>("SELECT result FROM mcp_calls WHERE key = ?", callKey).toArray()[0];
+    // Cached per agent: one agent's call key never reads another's result.
+    const cacheKey = callKey ? `${caller.agent}:${callKey}` : null;
+    if (cacheKey) {
+      const done = this.sql.exec<{ result: string }>("SELECT result FROM mcp_calls WHERE key = ?", cacheKey).toArray()[0];
       if (done) return JSON.parse(done.result) as McpOutcome;
     }
     let out: McpOutcome;
@@ -720,7 +862,7 @@ export class GuildDO extends DurableObject<Env> {
       if (e instanceof DiscordError || e instanceof NestError || e instanceof Permanent || e instanceof Retry) out = { error: e.message.slice(0, 500) };
       else throw e;
     }
-    if (callKey && "result" in out) this.sql.exec("INSERT OR REPLACE INTO mcp_calls (key, result, ms) VALUES (?, ?, ?)", callKey, JSON.stringify(out), Date.now());
+    if (cacheKey && "result" in out) this.sql.exec("INSERT OR REPLACE INTO mcp_calls (key, result, ms) VALUES (?, ?, ?)", cacheKey, JSON.stringify(out), Date.now());
     return out;
   }
 

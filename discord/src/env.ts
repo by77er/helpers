@@ -1,11 +1,15 @@
 import type { DirectoryDO } from "./directory";
 import type { GatewayDO } from "./gateway";
 import type { GuildDO } from "./guild";
+import type { SessionDO } from "./sessions";
 
 export interface Env {
   GATEWAY: DurableObjectNamespace<GatewayDO>;
   GUILD: DurableObjectNamespace<GuildDO>;
   DIRECTORY: DurableObjectNamespace<DirectoryDO>;
+  SESSIONS: DurableObjectNamespace<SessionDO>;
+  /** The dashboard's built page (Vite's client build). */
+  ASSETS?: Fetcher;
 
   /** nest's base URL: the API, the `iss` of every Nest-Identity token, and where its JWKS is. */
   NEST_CONTROL_PLANE: string;
@@ -25,6 +29,8 @@ export interface Env {
   DISCORD_BOT_TOKEN?: string;
   /** The application's Ed25519 public key (hex): signs POST /interactions. */
   DISCORD_PUBLIC_KEY?: string;
+  /** The application's OAuth2 client secret: the dashboard's Discord sign-in. */
+  DISCORD_CLIENT_SECRET?: string;
   /** Bearer token for /admin/*. */
   ADMIN_TOKEN?: string;
 }
@@ -32,3 +38,4 @@ export interface Env {
 export const guild = (env: Env, id: string) => env.GUILD.get(env.GUILD.idFromName(id));
 export const gateway = (env: Env) => env.GATEWAY.get(env.GATEWAY.idFromName("gateway"));
 export const directory = (env: Env) => env.DIRECTORY.get(env.DIRECTORY.idFromName("directory"));
+export const sessions = (env: Env) => env.SESSIONS.get(env.SESSIONS.idFromName("sessions"));

@@ -41,7 +41,21 @@ export const state = {
   /** Webhook execute answers to fail with before succeeding (status, code, retry_after). */
   failExecute: [] as { status: number; code?: number; retry_after?: number }[],
   gateway: [] as GatewaySocket[],
+  /** While set, nest holds every agent create until it resolves (a slow nest). */
+  holdCreates: null as Promise<void> | null,
+  /** Servers the bot is in (`GET /users/@me/guilds` with the bot's token). */
+  botGuilds: new Set<string>(),
+  /** Discord accounts by OAuth code: who signs in with it, and their servers. */
+  oauth: new Map<string, OAuthUser>(),
 };
+
+export interface OAuthUser {
+  user: { id: string; username: string; global_name?: string; avatar?: string | null };
+  guilds: { id: string; name: string; icon: string | null; owner: boolean; permissions: string }[];
+}
+
+/** The account a user token belongs to (`ut_<code>`, or a refreshed `ut_<code>_r<n>`). */
+const oauthOf = (auth: string | null) => state.oauth.get(/^Bearer ut_([^_]+)/.exec(auth ?? "")?.[1] ?? "");
 
 export function reset(): void {
   state.calls.length = 0;
@@ -95,6 +109,7 @@ async function nest(method: string, url: URL, body: any, headers: Headers): Prom
     return json({ sandbox: id, state: "placing" }, 201);
   }
   if (method === "POST" && p === "/v1/agents") {
+    if (state.holdCreates) await state.holdCreates;
     const id = (key && state.idem.get(key)) || next("agt_");
     if (key) state.idem.set(key, id);
     const a = { agent: id, owner: CLIENT, client: CLIENT, labels: body.labels, template: body.template, ...(body.sandbox ? { sandbox: body.sandbox } : {}) };
@@ -116,9 +131,29 @@ async function nest(method: string, url: URL, body: any, headers: Headers): Prom
   return json({ error: { code: "not_found", message: p, retryable: false } }, 404);
 }
 
-async function discord(method: string, url: URL, body: any): Promise<Response> {
+async function discord(method: string, url: URL, body: any, headers: Headers): Promise<Response> {
   const p = url.pathname.replace(/^\/api\/v10/, "");
   let m: RegExpExecArray | null;
+  if (p === "/oauth2/token" && method === "POST") {
+    const f = new URLSearchParams(body as string);
+    if (headers.get("authorization") !== `Basic ${btoa(`${APP_ID}:${env.DISCORD_CLIENT_SECRET}`)}`) return json({ error: "invalid_client" }, 401);
+    if (f.get("grant_type") === "authorization_code") {
+      if (!state.oauth.has(f.get("code") ?? "") || f.get("redirect_uri") !== `${BOT}/auth/callback`) return json({ error: "invalid_grant" }, 400);
+      return json({ access_token: `ut_${f.get("code")}`, refresh_token: `rt_${f.get("code")}`, expires_in: 604800, token_type: "Bearer" });
+    }
+    const code = /^rt_(.+)$/.exec(f.get("refresh_token") ?? "")?.[1];
+    if (f.get("grant_type") === "refresh_token" && code && state.oauth.has(code)) return json({ access_token: `ut_${code}_r`, refresh_token: `rt_${code}`, expires_in: 604800 });
+    return json({ error: "invalid_grant" }, 400);
+  }
+  if (p === "/users/@me" && method === "GET") {
+    const u = oauthOf(headers.get("authorization"));
+    return u ? json(u.user) : json({ code: 0, message: "401: Unauthorized" }, 401);
+  }
+  if (p === "/users/@me/guilds" && method === "GET") {
+    if (headers.get("authorization") === `Bot ${env.DISCORD_BOT_TOKEN}`) return json([...state.botGuilds].map((id) => ({ id, name: `Server ${id}`, icon: null })));
+    const u = oauthOf(headers.get("authorization"));
+    return u ? json(u.guilds) : json({ code: 0, message: "401: Unauthorized" }, 401);
+  }
   if ((m = /^\/channels\/(\d+)$/.exec(p)) && method === "GET") {
     const c = state.channels.get(m[1]!);
     return c ? json(c) : json({ code: 10003, message: "Unknown Channel" }, 404);
@@ -159,7 +194,7 @@ export function install(): void {
     }
     state.calls.push({ method: req.method, url, body, headers: req.headers });
     if (url.host === "nest.test") return nest(req.method, url, body, req.headers);
-    if (url.host === "discord.com") return discord(req.method, url, body);
+    if (url.host === "discord.com") return discord(req.method, url, body, req.headers);
     if (url.host.endsWith("discord.gg") && req.headers.get("upgrade") === "websocket") {
       const pair = new WebSocketPair();
       state.gateway.push(new GatewaySocket(url, pair[1]));
@@ -182,6 +217,22 @@ export async function interact(body: unknown, o: { badSignature?: boolean } = {}
   let sig = hex(await crypto.subtle.sign({ name: "Ed25519" }, key, new TextEncoder().encode(ts + text)));
   if (o.badSignature) sig = sig.replace(/^./, (c) => (c === "0" ? "1" : "0"));
   return SELF.fetch(`${BOT}/interactions`, { method: "POST", body: text, headers: { "x-signature-ed25519": sig, "x-signature-timestamp": ts } });
+}
+
+/**
+ * Sign in as `u` through the real routes: /auth/login's state cookie, Discord's redirect back with `code`,
+ * and /auth/callback. Answers the session cookie (`name=value`).
+ */
+export async function signIn(code: string, u: OAuthUser): Promise<string> {
+  const { SELF } = await import("cloudflare:test");
+  state.oauth.set(code, u);
+  const login = await SELF.fetch(`${BOT}/auth/login`, { redirect: "manual" });
+  const stateParam = new URL(login.headers.get("location")!).searchParams.get("state")!;
+  const stateCookie = login.headers.get("set-cookie")!.split(";")[0]!;
+  const cb = await SELF.fetch(`${BOT}/auth/callback?code=${code}&state=${stateParam}`, { redirect: "manual", headers: { cookie: stateCookie } });
+  const session = cb.headers.getSetCookie().find((c) => c.startsWith("__Host-session="));
+  if (!session) throw new Error(`no session: ${cb.status} ${cb.headers.get("location")}`);
+  return session.split(";")[0]!;
 }
 
 export const member = (id: string, username: string, permissions = "0") => ({ user: { id, username }, permissions });

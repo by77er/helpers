@@ -8,7 +8,7 @@ import { verifyInteraction } from "./discord";
 import { type Env, guild } from "./env";
 
 const T = { PING: 1, COMMAND: 2, COMPONENT: 3, AUTOCOMPLETE: 4 } as const;
-const R = { PONG: 1, MESSAGE: 4, DEFERRED: 5, UPDATE: 7, AUTOCOMPLETE: 8 } as const;
+const R = { PONG: 1, MESSAGE: 4, DEFERRED: 5, DEFERRED_UPDATE: 6, AUTOCOMPLETE: 8 } as const;
 const EPHEMERAL = 1 << 6;
 
 interface Option {
@@ -66,10 +66,10 @@ export async function interaction(i: Interaction, env: Env): Promise<Response> {
     const m = /^ask:([yn]):(agt_[A-Za-z0-9]+):(.+)$/.exec(i.data?.custom_id ?? "");
     if (!m) return reply("That button isn't one of mine any more.");
     const approve = m[1] === "y";
-    const r = await g.answerAsk(i.guild_id, m[2]!, m[3]!, approve, { id: user.id, permissions: i.member.permissions });
+    const r = await g.answerAsk(i.guild_id, m[2]!, m[3]!, approve, { id: user.id, permissions: i.member.permissions }, { app: i.application_id, token: i.token }, i.message?.content ?? "");
     if ("error" in r) return reply(r.error);
-    const verdict = approve ? `✅ Approved by <@${user.id}>` : `🚫 Denied by <@${user.id}>`;
-    return json({ type: R.UPDATE, data: { content: `${(i.message?.content ?? "").slice(0, 1800)}\n${verdict}`, components: [], allowed_mentions: { parse: [] } } });
+    // Acknowledged now; the answer goes to nest from the guild's outbox, which then edits the message.
+    return json({ type: R.DEFERRED_UPDATE });
   }
 
   if (i.type !== T.COMMAND || i.data?.name !== "agent") return reply("I don't know that command.");

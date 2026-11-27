@@ -119,6 +119,28 @@ describe("spawning", () => {
   });
 });
 
+describe("an end during a spawn", () => {
+  it("ends the nest agent a slow create made after the bot was removed, instead of leaving it running", async () => {
+    const { g, general } = fresh();
+    let release!: () => void;
+    state.holdCreates = new Promise((r) => (release = r));
+    try {
+      await command(g, general, ADMIN, "spawn", { template: "assistant", name: "Slow" });
+      await until(() => callsTo("POST", "/v1/agents")[0]);
+      // The bot leaves while nest is still creating the agent: the end job is queued behind the spawn,
+      // and was written when the row had no agent yet.
+      await guild(env, g).removedFromGuild(g);
+    } finally {
+      state.holdCreates = null;
+      release();
+    }
+    const agent = await until(() => [...state.agents.values()].find((a) => a.labels.guild === g)?.agent);
+    await until(() => callsTo("POST", `/v1/agents/${agent}/stop`)[0]);
+    expect(inboxPosts(agent)).toHaveLength(0);
+    await until(async () => (await guild(env, g).list(g)).length === 0);
+  });
+});
+
 describe("routing", () => {
   it("delivers a ping of an agent's role to its inbox, from the person, with where and who", async () => {
     const { g, general } = fresh();
@@ -243,10 +265,12 @@ describe("asks", () => {
     expect(denied.data.content).toMatch(/Manage Server/);
     expect(callsTo("POST", /\/asks\/ask_1\/answer$/)).toHaveLength(0);
 
-    const ok = (await (await click(ADMIN, buttons[0]!.custom_id)).json()) as { type: number; data: { content: string; components: unknown[] } };
-    expect(ok.type).toBe(7);
-    expect(ok.data.components).toEqual([]);
-    expect(ok.data.content).toContain("Approved by <@7>");
+    // Acknowledged at once (Discord's 3 s), answered from the outbox, then the message is edited.
+    const ok = (await (await click(ADMIN, buttons[0]!.custom_id)).json()) as { type: number };
+    expect(ok.type).toBe(6);
+    const edit = await until(() => callsTo("PATCH", /\/webhooks\/100\/t\/messages\/@original$/)[0]);
+    expect(edit.body.components).toEqual([]);
+    expect(edit.body.content).toContain("Approved by <@7>");
     expect(callsTo("POST", `/v1/agents/${row.agent_id}/asks/ask_1/answer`)[0]!.body).toEqual({ answer: "approve" });
   });
 });

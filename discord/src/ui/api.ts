@@ -1,0 +1,70 @@
+// The page's client of the Worker's JSON API (src/api.ts): same origin, the session cookie, JSON both ways.
+
+export interface Me {
+  user: { id: string; username: string; global_name: string | null; avatar_url: string | null };
+  guilds: { id: string; name: string; icon_url: string | null; bot: boolean; invite_url: string }[];
+}
+
+export interface Agent {
+  name: string;
+  template: string;
+  /** The app's own: spawning, live or ending. */
+  state: "spawning" | "live" | "ending";
+  /** nest's: idle, working, … (null when nest didn't say). */
+  nest_state: string | null;
+  hands: boolean;
+  role_id: string | null;
+  avatar_url: string | null;
+  instructions: string | null;
+  created_by: string;
+  created_ms: number;
+  channel_id: string | null;
+}
+
+export interface Template {
+  id: string;
+  title: string;
+  description: string;
+  hands: boolean;
+}
+
+export interface GuildView {
+  guild: { id: string; name: string; icon_url: string | null };
+  agents: Agent[];
+  templates: Template[];
+  channels: { id: string; name: string }[];
+}
+
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method,
+    credentials: "same-origin",
+    headers: body === undefined ? {} : { "content-type": "application/json" },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  const text = await res.text();
+  const data = text ? (JSON.parse(text) as unknown) : null;
+  if (!res.ok) throw new ApiError(res.status, (data as { error?: string } | null)?.error ?? `request failed (${res.status})`);
+  return data as T;
+}
+
+const agentPath = (guild: string, name: string) => `/api/guilds/${guild}/agents/${encodeURIComponent(name)}`;
+
+export const api = {
+  me: () => call<Me>("GET", "/api/me"),
+  guild: (id: string) => call<GuildView>("GET", `/api/guilds/${id}`),
+  spawn: (id: string, b: { template: string; name: string; channel_id: string; instructions?: string; avatar_url?: string }) => call<{ ok: true }>("POST", `/api/guilds/${id}/agents`, b),
+  edit: (id: string, name: string, b: { avatar_url?: string; instructions?: string }) => call<{ ok: true }>("PATCH", agentPath(id, name), b),
+  end: (id: string, name: string) => call<{ ok: true }>("DELETE", agentPath(id, name)),
+  interrupt: (id: string, name: string) => call<{ ok: true }>("POST", `${agentPath(id, name)}/interrupt`),
+  logout: () => call<null>("POST", "/auth/logout"),
+};

@@ -4,14 +4,21 @@
   "main": "src/worker.ts",
   "compatibility_date": "2026-10-01",
   "observability": { "enabled": true },
+  // The dashboard (Vite's client build). The Worker runs first for every path: the API, sign-in and hooks
+  // are its own, and the page gets its security headers there.
+  "assets": { "binding": "ASSETS", "not_found_handling": "single-page-application", "run_worker_first": true },
   "durable_objects": {
     "bindings": [
       { "name": "GATEWAY", "class_name": "GatewayDO" },
       { "name": "GUILD", "class_name": "GuildDO" },
-      { "name": "DIRECTORY", "class_name": "DirectoryDO" }
+      { "name": "DIRECTORY", "class_name": "DirectoryDO" },
+      { "name": "SESSIONS", "class_name": "SessionDO" }
     ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["GatewayDO", "GuildDO", "DirectoryDO"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["GatewayDO", "GuildDO", "DirectoryDO"] },
+    { "tag": "v2", "new_sqlite_classes": ["SessionDO"] }
+  ],
   // The gateway's watchdog alarm reconnects within 30 s; the cron only restarts that alarm if it ever stopped.
   "triggers": { "crons": ["*/5 * * * *"] },
   "vars": {
@@ -29,5 +36,6 @@
   // - NEST_WEBHOOK_SECRET: the secret `POST /admin/nest-webhook` shows (nest's, once).
   // - DISCORD_BOT_TOKEN: the bot's token (developer portal, Bot).
   // - DISCORD_PUBLIC_KEY: the application's public key, hex (developer portal, General Information).
+  // - DISCORD_CLIENT_SECRET: the application's OAuth2 client secret (developer portal, OAuth2), for sign-in.
   // - ADMIN_TOKEN: any long random string, for /admin/*.
 }

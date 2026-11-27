@@ -1,11 +1,12 @@
 // GatewayDO: the app's one Discord Gateway connection, for every guild the bot is in. It does the IO for
 // GatewayCore (src/gateway-core.ts): the socket, the heartbeat timer, and the session it persists so a
 // restart (a deploy, an eviction) resumes and misses nothing. Each dispatch an agent could care about goes
-// to its guild's GuildDO, in order per guild. A watchdog alarm reconnects whenever the socket is gone.
+// to its guild's GuildDO through a durable queue, in order per guild, retried until the guild takes it. A
+// watchdog alarm reconnects whenever the socket is gone.
 
 import { DurableObject } from "cloudflare:workers";
 import type { Message } from "./discord";
-import { type Env, guild } from "./env";
+import { directory, type Env, guild } from "./env";
 import { type Action, GatewayCore, NO_SESSION, type Payload, RESUME_CLOSE, type Session } from "./gateway-core";
 
 /** The watchdog's period: it reconnects a lost socket within this. */
@@ -22,7 +23,20 @@ export interface GatewayStatus {
   failures: number;
   lastEventMs: number | null;
   botUserId: string | null;
+  pendingDeliveries: number;
 }
+
+/** What a guild is handed from the gateway. */
+type Delivery =
+  | { kind: "note_guild"; name: string }
+  | { kind: "removed" }
+  | { kind: "message"; message: Message }
+  | { kind: "forget_channel"; channel: string; gone: boolean }
+  | { kind: "role_deleted"; role: string }
+  | { kind: "forget_permissions" };
+
+/** Attempts at one delivery before it's given up (about two hours of backoff). */
+const DELIVERY_ATTEMPTS = 30;
 
 /** The fields of a message the app reads, so each RPC to a guild carries no more. */
 export function trimMessage(m: Message, depth = 0): Message {
@@ -61,11 +75,17 @@ export class GatewayDO extends DurableObject<Env> {
   private botUserId: string | null = null;
   private lastSeqWrite = 0;
   private lastEventMs: number | null = null;
-  /** Each guild's deliveries, chained so they arrive in the gateway's order. */
-  private chains = new Map<string, Promise<void>>();
+  /** Bumped by every connect and by a stop: a connect that finds it changed was overtaken, and closes. */
+  private generation = 0;
+  private draining = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    // Dispatches for guilds, written the moment the frame arrives (before its seq is ever persisted) and
+    // deleted once the guild has taken them: a deploy or a guild's failure delays them, never loses them.
+    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS deliveries (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, guild TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0, due_ms INTEGER NOT NULL)`);
     ctx.blockConcurrencyWhile(async () => {
       this.enabled = (await ctx.storage.get<boolean>("enabled")) ?? false;
       this.fatal = (await ctx.storage.get<string>("fatal")) ?? null;
@@ -94,6 +114,7 @@ export class GatewayDO extends DurableObject<Env> {
 
   async stop(): Promise<GatewayStatus> {
     this.enabled = false;
+    this.generation++;
     await this.ctx.storage.put("enabled", false);
     await this.ctx.storage.deleteAlarm();
     this.drop(1000);
@@ -110,7 +131,16 @@ export class GatewayDO extends DurableObject<Env> {
       failures: this.core?.failures ?? 0,
       lastEventMs: this.lastEventMs,
       botUserId: this.botUserId,
+      pendingDeliveries: this.ctx.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM deliveries").one().n,
     };
+  }
+
+  /** The cron's check: the watchdog alarm is armed, the socket up, and deliveries moving. */
+  async watchdog(): Promise<void> {
+    if (!this.enabled) return;
+    if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + WATCHDOG_MS);
+    await this.ensure();
+    void this.drain();
   }
 
   /** Connect if the connection should be up and isn't (the watchdog, the cron, a start). */
@@ -122,6 +152,7 @@ export class GatewayDO extends DurableObject<Env> {
   }
 
   override async alarm(): Promise<void> {
+    void this.drain();
     if (!this.enabled) return;
     await this.ensure();
     if (this.core) await this.persist();
@@ -138,20 +169,31 @@ export class GatewayDO extends DurableObject<Env> {
     const core = await this.coreOf();
     if (!core) return;
     this.connecting = true;
+    const gen = ++this.generation;
     let ws: WebSocket | null = null;
     try {
       // Workers open an outbound WebSocket with a fetch upgrade, on the https scheme.
-      const res = await fetch(url.replace(/^wss:/, "https:"), { headers: { upgrade: "websocket" } });
+      const res = await fetch(url.replace(/^wss:/, "https:"), { headers: { upgrade: "websocket" }, signal: AbortSignal.timeout(15_000) });
       ws = res.webSocket;
       if (!ws) throw new Error(`gateway answered ${res.status} without a socket`);
       ws.accept();
     } catch (e) {
       console.error("gateway connect failed", String(e));
       this.connecting = false;
-      this.apply(core.step({ kind: "closed", code: 1006 }));
+      if (gen === this.generation && this.enabled) this.apply(core.step({ kind: "closed", code: 1006 }));
       return;
     }
     this.connecting = false;
+    if (gen !== this.generation || !this.enabled) {
+      // A stop (or a newer connect) came while this one was opening: it never speaks.
+      try {
+        ws.close(1000, "stopped");
+      } catch {
+        // already closed
+      }
+      void this.ensure();
+      return;
+    }
     this.ws = ws;
     core.opened();
     const socket = ws;
@@ -243,17 +285,77 @@ export class GatewayDO extends DurableObject<Env> {
     }
   }
 
-  /** Hand `fn` to a guild's chain, so its deliveries keep the gateway's order. A failure is logged, not retried. */
-  private toGuild(id: string, fn: (g: ReturnType<typeof guild>) => Promise<unknown>): void {
-    const prev = this.chains.get(id) ?? Promise.resolve();
-    const next = prev.then(() => fn(guild(this.env, id))).then(
-      () => undefined,
-      (e) => console.error("guild delivery failed", id, String(e)),
-    );
-    this.chains.set(id, next);
-    void next.then(() => {
-      if (this.chains.get(id) === next) this.chains.delete(id);
-    });
+  /** Queue a dispatch for a guild, durably, and start handing them over. */
+  private toGuild(guildId: string, d: Delivery): void {
+    this.ctx.storage.sql.exec("INSERT INTO deliveries (guild, kind, payload, due_ms) VALUES (?, ?, ?, ?)", guildId, d.kind, JSON.stringify(d), Date.now());
+    void this.drain();
+  }
+
+  private async handOver(guildId: string, d: Delivery): Promise<void> {
+    const g = guild(this.env, guildId);
+    switch (d.kind) {
+      case "note_guild":
+        return g.noteGuild(guildId, d.name);
+      case "removed":
+        return g.removedFromGuild(guildId);
+      case "message":
+        await g.onMessage(guildId, d.message);
+        return;
+      case "forget_channel":
+        return g.forgetChannel(guildId, d.channel, d.gone);
+      case "role_deleted":
+        return g.roleDeleted(guildId, d.role);
+      case "forget_permissions":
+        return g.forgetPermissions(guildId);
+    }
+  }
+
+  /**
+   * Hand queued deliveries to their guilds: each guild's in the gateway's order (a guild whose head failed
+   * waits, with backoff), guilds in parallel. Every guild method is idempotent, so a delivery that landed
+   * but whose answer was lost is safely sent again.
+   */
+  private async drain(): Promise<void> {
+    if (this.draining) return;
+    this.draining = true;
+    try {
+      for (;;) {
+        const rows = this.ctx.storage.sql
+          .exec<{ id: number; guild: string; payload: string; attempts: number }>("SELECT id, guild, payload, attempts FROM deliveries WHERE due_ms <= ? ORDER BY id LIMIT 200", Date.now())
+          .toArray();
+        if (rows.length === 0) return;
+        const byGuild = new Map<string, typeof rows>();
+        for (const r of rows) byGuild.set(r.guild, [...(byGuild.get(r.guild) ?? []), r]);
+        let progressed = false;
+        await Promise.all(
+          [...byGuild.values()].map(async (queue) => {
+            for (const r of queue) {
+              try {
+                await this.handOver(r.guild, JSON.parse(r.payload) as Delivery);
+                this.ctx.storage.sql.exec("DELETE FROM deliveries WHERE id = ?", r.id);
+                progressed = true;
+              } catch (e) {
+                const n = r.attempts + 1;
+                if (n >= DELIVERY_ATTEMPTS) {
+                  console.error("delivery given up", r.guild, String(e));
+                  this.ctx.storage.sql.exec("DELETE FROM deliveries WHERE id = ?", r.id);
+                } else {
+                  console.error("delivery failed", r.guild, String(e));
+                  const wait = Math.min(1000 * 2 ** (n - 1), 5 * 60_000);
+                  // Everything after it for this guild waits too, so order holds.
+                  this.ctx.storage.sql.exec("UPDATE deliveries SET attempts = ?, due_ms = ? WHERE id = ?", n, Date.now() + wait, r.id);
+                  this.ctx.storage.sql.exec("UPDATE deliveries SET due_ms = MAX(due_ms, ?) WHERE guild = ? AND id > ?", Date.now() + wait, r.guild, r.id);
+                }
+                return;
+              }
+            }
+          }),
+        );
+        if (!progressed) return;
+      }
+    } finally {
+      this.draining = false;
+    }
   }
 
   private route(t: string, d: unknown): void {
@@ -270,33 +372,36 @@ export class GatewayDO extends DurableObject<Env> {
       case "GUILD_CREATE":
         if (typeof o.id === "string" && typeof o.name === "string") {
           const name = o.name;
-          this.toGuild(o.id, (g) => g.noteGuild(o.id as string, name));
+          this.toGuild(o.id, { kind: "note_guild", name });
+          void directory(this.env).forgetBotGuilds();
         }
         break;
       case "GUILD_DELETE":
         // `unavailable` means an outage, not a removal.
-        if (typeof o.id === "string" && o.unavailable !== true) this.toGuild(o.id, (g) => g.removedFromGuild(o.id as string));
+        if (typeof o.id === "string" && o.unavailable !== true) {
+          this.toGuild(o.id, { kind: "removed" });
+          void directory(this.env).forgetBotGuilds();
+        }
         break;
       case "MESSAGE_CREATE": {
         const m = d as Message;
         if (!mayConcernAgents(m, this.botUserId)) break;
-        const msg = trimMessage(m);
-        this.toGuild(m.guild_id!, (g) => g.onMessage(m.guild_id!, msg));
+        this.toGuild(m.guild_id!, { kind: "message", message: trimMessage(m) });
         break;
       }
       case "CHANNEL_DELETE":
       case "THREAD_DELETE":
-        if (typeof o.guild_id === "string" && typeof o.id === "string") this.toGuild(o.guild_id, (g) => g.forgetChannel(o.guild_id as string, o.id as string));
+        if (typeof o.guild_id === "string" && typeof o.id === "string") this.toGuild(o.guild_id, { kind: "forget_channel", channel: o.id, gone: true });
         break;
       case "CHANNEL_UPDATE":
-        if (typeof o.guild_id === "string" && typeof o.id === "string") this.toGuild(o.guild_id, (g) => g.forgetChannel(o.guild_id as string, o.id as string, false));
+        if (typeof o.guild_id === "string" && typeof o.id === "string") this.toGuild(o.guild_id, { kind: "forget_channel", channel: o.id, gone: false });
         break;
       case "GUILD_ROLE_DELETE":
-        if (typeof o.guild_id === "string" && typeof o.role_id === "string") this.toGuild(o.guild_id, (g) => g.roleDeleted(o.guild_id as string, o.role_id as string));
+        if (typeof o.guild_id === "string" && typeof o.role_id === "string") this.toGuild(o.guild_id, { kind: "role_deleted", role: o.role_id });
         break;
       case "GUILD_ROLE_UPDATE":
         // The @everyone role's permissions decide which channels agents may reach.
-        if (typeof o.guild_id === "string") this.toGuild(o.guild_id, (g) => g.forgetPermissions(o.guild_id as string));
+        if (typeof o.guild_id === "string") this.toGuild(o.guild_id, { kind: "forget_permissions" });
         break;
       default:
         break;

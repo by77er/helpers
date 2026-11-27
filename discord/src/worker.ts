@@ -2,10 +2,14 @@
 // - POST /interactions: Discord's slash commands and buttons (Ed25519-signed by Discord);
 // - POST /hooks/nest: nest's events about the app's agents (HMAC-signed by nest);
 // - POST /mcp: the agents' Discord tools (Nest-Identity);
-// - /admin/*: setup and the gateway's switch (ADMIN_TOKEN).
+// - /admin/*: setup and the gateway's switch (ADMIN_TOKEN);
+// - /auth/* and /api/*: the dashboard's Discord sign-in and its JSON API (src/auth.ts, src/api.ts);
+// - everything else: the dashboard's page (Vite's build, src/ui/), with a strict CSP.
 // The one Gateway connection lives in GatewayDO; each guild's agents in its GuildDO. A cron kicks the
 // gateway's watchdog in case its alarm chain ever broke.
 
+import { handleApi } from "./api";
+import { callback, login, logout } from "./auth";
 import { catalogFor } from "./catalog";
 import { COMMANDS } from "./commands";
 import { discordFrom } from "./discord";
@@ -19,6 +23,7 @@ import { routable, verifySignature } from "./nest-webhook";
 export { DirectoryDO } from "./directory";
 export { GatewayDO } from "./gateway";
 export { GuildDO } from "./guild";
+export { SessionDO } from "./sessions";
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body, null, 2), { status, headers: { "content-type": "application/json" } });
 
@@ -104,6 +109,23 @@ async function admin(request: Request, env: Env, path: string): Promise<Response
   }
 }
 
+/**
+ * The page's headers: everything from this origin, but images from anywhere https (an agent's avatar is any
+ * https URL its spawner gives), and never framed. The built page has no inline script or style.
+ */
+export function withSecurityHeaders(res: Response): Response {
+  // `vite dev` injects inline scripts and styles (hot reload); `vite build` makes this branch `false`.
+  if (import.meta.env.DEV) return res;
+  const out = new Response(res.body, res);
+  out.headers.set(
+    "content-security-policy",
+    "default-src 'self'; img-src 'self' https: data:; style-src 'self'; font-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+  );
+  out.headers.set("x-content-type-options", "nosniff");
+  out.headers.set("referrer-policy", "same-origin");
+  return out;
+}
+
 export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
@@ -112,14 +134,23 @@ export default {
       if (path === "/hooks/nest") return await nestHook(request, env);
       if (path === "/mcp") return await handleMcp(request, env);
       if (path.startsWith("/admin/")) return await admin(request, env, path);
+      if (path === "/auth/login" && request.method === "GET") return await login(env);
+      if (path === "/auth/callback" && request.method === "GET") return await callback(request, env);
+      if (path === "/auth/logout" && request.method === "POST") {
+        if (request.headers.get("origin") !== new URL(env.PUBLIC_BASE_URL).origin) return new Response(null, { status: 403 });
+        return await logout(request, env);
+      }
+      if (path.startsWith("/api/")) return await handleApi(request, env, path);
+      if (path.startsWith("/auth/") || path.startsWith("/hooks/")) return new Response(null, { status: 404 });
     } catch (e) {
       console.error("request failed", path, String(e));
-      return new Response(null, { status: 500 });
+      return new Response(JSON.stringify({ error: "something went wrong" }), { status: 500, headers: { "content-type": "application/json" } });
     }
-    if (path === "/") return new Response("nest-discord\n");
-    return new Response(null, { status: 404 });
+    // No page without a build (`wrangler dev` on its own, the tests): `vite dev` or `vite build` makes one.
+    if (!env.ASSETS) return withSecurityHeaders(new Response("the dashboard isn't built: run vite build\n", { status: 404 }));
+    return withSecurityHeaders(await env.ASSETS.fetch(request));
   },
   async scheduled(_controller, env) {
-    await gateway(env).ensure();
+    await gateway(env).watchdog();
   },
 } satisfies ExportedHandler<Env>;

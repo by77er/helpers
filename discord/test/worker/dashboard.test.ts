@@ -1,0 +1,177 @@
+// The dashboard's sign-in and API: Discord OAuth through the real routes, who may see and configure which
+// servers, writes only from the page's own origin, and spawning, editing and ending agents from the page.
+
+import { env, runInDurableObject, SELF } from "cloudflare:test";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { directory, guild, sessions } from "../../src/env";
+import { BOT, callsTo, channel, install, reset, signIn, state } from "./fakes";
+
+beforeAll(install);
+beforeEach(reset);
+
+let seq = 5000;
+const MANAGE = "32";
+
+/** A user who manages one server the bot is in, one it isn't in, and is a plain member of a third. */
+async function world() {
+  const n = ++seq;
+  const g = String(n * 10 + 1);
+  const away = String(n * 10 + 2);
+  const member = String(n * 10 + 3);
+  state.botGuilds.add(g).add(member);
+  const general = channel(g, `${g}1`, "general").id;
+  channel(g, `${g}2`, "staff", { hidden: true });
+  const user = {
+    user: { id: `u${n}`, username: `alice${n}`, global_name: "Alice", avatar: null },
+    guilds: [
+      { id: g, name: "Workshop", icon: null, owner: false, permissions: MANAGE },
+      { id: away, name: "Elsewhere", icon: null, owner: true, permissions: "0" },
+      { id: member, name: "Just a member", icon: null, owner: false, permissions: "1024" },
+    ],
+  };
+  // The bot was just added to them: the gateway's GUILD_CREATE clears the directory's cache.
+  await directory(env).forgetBotGuilds();
+  return { g, away, member, general, user, code: `c${n}` };
+}
+
+const get = (path: string, cookie: string) => SELF.fetch(`${BOT}${path}`, { headers: { cookie } });
+const send = (method: string, path: string, cookie: string, body?: unknown, origin: string | null = BOT) =>
+  SELF.fetch(`${BOT}${path}`, {
+    method, headers: { cookie, "content-type": "application/json", ...(origin ? { origin } : {}) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+
+const until = <T>(fn: () => T | undefined | false | Promise<T | undefined | false>): Promise<T> =>
+  vi.waitFor(async () => {
+    const v = await fn();
+    if (!v) throw new Error("not yet");
+    return v;
+  }, { timeout: 5000, interval: 20 });
+
+describe("signing in", () => {
+  it("sends you to Discord asking only for identify and guilds, with a state only this browser holds", async () => {
+    const res = await SELF.fetch(`${BOT}/auth/login`, { redirect: "manual" });
+    expect(res.status).toBe(302);
+    const to = new URL(res.headers.get("location")!);
+    expect(to.origin + to.pathname).toBe("https://discord.com/oauth2/authorize");
+    expect(to.searchParams.get("scope")).toBe("identify guilds");
+    expect(to.searchParams.get("redirect_uri")).toBe(`${BOT}/auth/callback`);
+    const cookie = res.headers.get("set-cookie")!;
+    expect(cookie).toContain(`__Host-oauth-state=${to.searchParams.get("state")}`);
+    expect(cookie).toMatch(/HttpOnly; Secure; SameSite=Lax/);
+  });
+
+  it("refuses a callback whose state this browser didn't start, and makes no session", async () => {
+    const { user, code } = await world();
+    state.oauth.set(code, user);
+    const res = await SELF.fetch(`${BOT}/auth/callback?code=${code}&state=forged`, { redirect: "manual", headers: { cookie: "__Host-oauth-state=mine" } });
+    expect(res.headers.get("location")).toBe("/?signin=failed");
+    expect(res.headers.getSetCookie().some((c) => c.startsWith("__Host-session="))).toBe(false);
+  });
+
+  it("signs you in, stores only the session id's hash, and signs you out", async () => {
+    const { user, code } = await world();
+    const cookie = await signIn(code, user);
+    const id = cookie.split("=")[1]!;
+    expect(id.length).toBeGreaterThanOrEqual(40);
+    await runInDurableObject(sessions(env), (_o, st) => {
+      const rows = st.storage.sql.exec<{ id_hash: string }>("SELECT id_hash FROM sessions").toArray();
+      expect(rows.some((r) => r.id_hash === id)).toBe(false);
+    });
+    expect((await get("/api/me", cookie)).status).toBe(200);
+    // Signing out needs the page's origin, like every write.
+    expect((await send("POST", "/auth/logout", cookie, undefined, "https://evil.test")).status).toBe(403);
+    expect((await send("POST", "/auth/logout", cookie)).status).toBe(204);
+    expect((await get("/api/me", cookie)).status).toBe(401);
+  });
+
+  it("answers 401 without a session", async () => {
+    expect((await SELF.fetch(`${BOT}/api/me`)).status).toBe(401);
+    expect((await get("/api/me", "__Host-session=nope")).status).toBe(401);
+  });
+});
+
+describe("what you can see", () => {
+  it("lists only servers you own or manage, with whether the bot is in each and a link to add it", async () => {
+    const { g, away, user, code } = await world();
+    const me = (await (await get("/api/me", await signIn(code, user))).json()) as { user: { username: string }; guilds: { id: string; bot: boolean; invite_url: string }[] };
+    expect(me.user.username).toBe(user.user.username);
+    expect(me.guilds.map((x) => [x.id, x.bot])).toEqual([[g, true], [away, false]]);
+    const invite = new URL(me.guilds[1]!.invite_url);
+    expect(invite.searchParams.get("guild_id")).toBe(away);
+    expect(invite.searchParams.get("scope")).toBe("bot applications.commands");
+  });
+
+  it("refuses a server you only belong to, one you're not in, and one without the bot", async () => {
+    const { away, member, user, code } = await world();
+    const cookie = await signIn(code, user);
+    expect((await get(`/api/guilds/${member}`, cookie)).status).toBe(404);
+    expect((await get(`/api/guilds/999999`, cookie)).status).toBe(404);
+    expect((await get(`/api/guilds/${away}`, cookie)).status).toBe(409);
+  });
+
+  it("notices within minutes that you lost Manage Server", async () => {
+    const { g, user, code } = await world();
+    const cookie = await signIn(code, user);
+    expect((await get(`/api/guilds/${g}`, cookie)).status).toBe(200);
+    user.guilds[0]!.permissions = "0";
+    // Still trusted from cache…
+    expect((await get(`/api/guilds/${g}`, cookie)).status).toBe(200);
+    // …until it's older than five minutes.
+    await runInDurableObject(sessions(env), (_o, st) => st.storage.sql.exec("UPDATE sessions SET guilds_ms = 0"));
+    expect((await get(`/api/guilds/${g}`, cookie)).status).toBe(404);
+  });
+});
+
+describe("configuring agents", () => {
+  it("shows the server's templates and public channels, spawns an agent introduced in the chosen one, edits and ends it", async () => {
+    const { g, general, user, code } = await world();
+    const cookie = await signIn(code, user);
+    const view = (await (await get(`/api/guilds/${g}`, cookie)).json()) as { templates: { id: string }[]; channels: { id: string; name: string }[]; agents: unknown[] };
+    expect(view.templates.map((t) => t.id)).toEqual(["assistant", "researcher", "scribe", "engineer"]);
+    expect(view.channels).toEqual([{ id: general, name: "general" }]);
+    expect(view.agents).toEqual([]);
+
+    // A write from another origin, or into a hidden channel, is refused.
+    expect((await send("POST", `/api/guilds/${g}/agents`, cookie, { template: "scribe", name: "Quill", channel_id: general }, "https://evil.test")).status).toBe(403);
+    expect((await send("POST", `/api/guilds/${g}/agents`, cookie, { template: "scribe", name: "Quill", channel_id: `${g}2` })).status).toBe(400);
+
+    const res = await send("POST", `/api/guilds/${g}/agents`, cookie, { template: "scribe", name: "Quill", channel_id: general, instructions: "Summarize #general every Friday." });
+    expect(res.status).toBe(202);
+    const live = await until(async () => {
+      const v = (await (await get(`/api/guilds/${g}`, cookie)).json()) as { agents: { name: string; state: string; created_by: string; instructions: string | null; channel_id: string }[] };
+      return v.agents.find((a) => a.state === "live");
+    });
+    expect(live).toMatchObject({ name: "Quill", created_by: user.user.username, instructions: "Summarize #general every Friday.", channel_id: general });
+    const row = (await guild(env, g).list(g))[0]!;
+    const intro = callsTo("POST", `/v1/agents/${row.agent_id}/inbox`)[0]!;
+    expect(intro.body.text).toContain("spawned you in #general, with these instructions:\nSummarize #general every Friday.");
+
+    // New instructions reach the agent as a message from whoever changed them.
+    expect((await send("PATCH", `/api/guilds/${g}/agents/Quill`, cookie, { instructions: "Also keep a decision log.", avatar_url: "https://cdn.test/q.png" })).status).toBe(200);
+    const note = await until(() => callsTo("POST", `/v1/agents/${row.agent_id}/inbox`).find((c) => c.body.request_id?.startsWith("instr:")));
+    expect(note.body.text).toContain("changed your instructions for this server. From now on:\nAlso keep a decision log.");
+    expect(note.body.from).toBe(`discord/${user.user.username}`);
+    expect((await guild(env, g).list(g))[0]!.avatar_url).toBe("https://cdn.test/q.png");
+    expect((await send("PATCH", `/api/guilds/${g}/agents/Quill`, cookie, { avatar_url: "http://insecure.test/a.png" })).status).toBe(400);
+
+    expect((await send("DELETE", `/api/guilds/${g}/agents/Quill`, cookie)).status).toBe(202);
+    await until(() => callsTo("POST", `/v1/agents/${row.agent_id}/stop`)[0]);
+    await until(async () => (await guild(env, g).list(g)).length === 0);
+  });
+
+  it("says why a spawn can't happen", async () => {
+    const { g, general, user, code } = await world();
+    const cookie = await signIn(code, user);
+    const r = await send("POST", `/api/guilds/${g}/agents`, cookie, { template: "assistant", name: "Discordia", channel_id: general });
+    expect(r.status).toBe(400);
+    expect(((await r.json()) as { error: string }).error).toMatch(/discord/);
+  });
+});
+
+describe("the page", () => {
+  it("is served with a strict content security policy", async () => {
+    const res = await SELF.fetch(`${BOT}/g/123`);
+    expect(res.headers.get("content-security-policy")).toContain("default-src 'self'");
+    expect(res.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+  });
+});

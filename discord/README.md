@@ -1,6 +1,6 @@
 # nest-discord
 
-A Discord bot that lets people spawn prebuilt agents in their server. Each agent is a durable [nest](https://github.com/by77er/nest) agent. It has its own identity (it posts through a channel webhook under its own name and avatar) and its own mentionable role: ping `@Scout` and Scout gets the message.
+A Discord bot, with a web dashboard, that lets people spawn prebuilt agents in their server. Each agent is a durable [nest](https://github.com/by77er/nest) agent. It has its own identity (it posts through a channel webhook under its own name and avatar) and its own mentionable role: ping `@Scout` and Scout gets the message.
 
 It's an app on nest's public client interface, like `projects/` in the nest repo. It uses an API client token, its own catalog namespace, labels, nest's events webhook and an MCP server authenticated by Nest-Identity. It needs nothing special from the kernel.
 
@@ -22,7 +22,10 @@ It's an app on nest's public client interface, like `projects/` in the nest repo
    /mcp ◄── the agents' Discord tools (Nest-Identity: guild and name from labels)
 ```
 
-- **One gateway connection.** `GatewayDO` holds the bot's only Gateway socket for every guild. The protocol is a pure state machine, `src/gateway-core.ts`: identify, heartbeat, zombie detection, resume, invalid session, fatal close codes and backoff. The object does only the IO. It persists the session and seq, so a deploy or eviction resumes and misses nothing. A 30 s watchdog alarm reconnects a lost socket, and a 5-minute cron restarts the alarm if it ever stops. Only messages that ping a role or reply to a webhook message leave the object. They go to their guild's `GuildDO`, in order per guild.
+- **One gateway connection.** `GatewayDO` holds the bot's only Gateway socket for every guild. The protocol is a pure state machine, `src/gateway-core.ts`: identify, heartbeat, zombie detection, resume, invalid session, fatal close codes and backoff. The object does only the IO.
+  - It persists the session and seq, so a deploy or eviction resumes.
+  - Only messages that ping a role or reply to a webhook message leave the object. Each is written to a durable delivery queue the moment its frame arrives, before its seq is persisted. The queue hands them to their guild's `GuildDO` in order per guild and retries with backoff until the guild takes them, so a deploy or a failed call delays a message and never loses it.
+  - A 30 s watchdog alarm reconnects a lost socket and drains the queue. A 5-minute cron re-arms that alarm if it ever stops.
 - **Agents are nest agents.** `/agent spawn` creates, in a durable job:
   1. a mentionable role named after the agent;
   2. a sandbox of its own (only for templates with hands);
@@ -51,6 +54,27 @@ It's an app on nest's public client interface, like `projects/` in the nest repo
   - A long answer resumes after the parts it already sent.
   - nest's events are deduplicated by id; agent creates and inbox posts are deduplicated by idempotency key and request id.
 
+## The dashboard
+
+Sign in with Discord at the Worker's URL and configure agents from the web: `/` lists the servers you own or have Manage Server in, and `/g/<id>` is one server.
+
+- **Sign-in:** Discord OAuth2's authorization code grant, asking only for `identify` and `guilds` (`src/auth.ts`).
+  - The state is checked against a cookie only this browser holds.
+  - The session is a random id in an `HttpOnly; Secure; SameSite=Lax` cookie. Only its SHA-256 is stored, in `SessionDO`, with your Discord tokens and your servers. Sessions last 7 days.
+  - Your servers and permissions are read again from Discord every 5 minutes, so losing Manage Server takes effect within minutes.
+- **Who can configure a server:** its owner, or someone with Manage Server or Administrator, and only once the bot is in it. These are the same people `/agent` is open to by default. Any other server answers 404, so ids reveal nothing. A server you manage without the bot gets an invite link with that server preselected.
+- **What it does** (`src/api.ts`, a JSON API under `/api/`):
+  - lists the server's agents, with nest's live state of each (working, idle, …);
+  - spawns one in a public text channel you pick, where it introduces itself;
+  - edits an agent's avatar and instructions. Changed instructions reach the agent as a message from you;
+  - interrupts an agent and ends it.
+
+  Writes must come from the dashboard's own origin.
+- **The page** (`src/ui/`) is Vite + React with no UI library. Its look is editorial and minimal: warm paper and ink, Newsreader for headings and names, JetBrains Mono for labels, hairline rules, numbered sections, and one muted accent. It follows the system's light or dark scheme and works at phone width.
+  - Fonts are self-hosted.
+  - The built page runs under a strict CSP: everything from its own origin except images, which may be any https URL because agent avatars are. No asset is inlined.
+  - The Worker serves it, with every path going through the Worker first.
+
 ## Prebuilt agents
 
 All four run with nest's `nest` capability (task tools and web tools allowed without asking), `timers` (reminders: `timer_set` wakes the agent later) and `discord/discord`. Edit `src/catalog.ts` to add more, then run `/admin/setup` again.
@@ -71,6 +95,8 @@ All four run with nest's `nest` capability (task tools and web tools allowed wit
 - `/agent end name`
 - `/agent interrupt name`
 
+The ask buttons and `/agent interrupt` answer Discord at once and reach nest from the guild's outbox, since Discord allows an interaction only 3 s. A button's message is then edited to say who decided.
+
 Anyone who can mention the role can talk to an agent.
 
 Limits: 10 agents per server (`MAX_AGENTS` in `src/guild.ts`), within the nest grant's `max_agents` for the whole app.
@@ -79,6 +105,7 @@ Limits: 10 agents per server (`MAX_AGENTS` in `src/guild.ts`), within the nest g
 
 1. **Discord application** (https://discord.com/developers/applications):
    - Create an application and a bot.
+   - Under OAuth2, add the redirect `https://<worker>/auth/callback` and note the client secret (for the dashboard's sign-in).
    - Under Bot, enable the **Message Content** privileged intent. Without it, pings arrive without their text. Bots in fewer than 100 servers don't need verification for it.
    - Note the Application ID, the Public Key and the bot token.
 2. **nest API client.** The operator creates it:
@@ -93,8 +120,8 @@ Limits: 10 agents per server (`MAX_AGENTS` in `src/guild.ts`), within the nest g
    ```sh
    npm ci
    # Set NEST_CONTROL_PLANE, NEST_CELL, PUBLIC_BASE_URL and DISCORD_APPLICATION_ID in wrangler.jsonc.
-   for s in NEST_CLIENT_TOKEN DISCORD_BOT_TOKEN DISCORD_PUBLIC_KEY ADMIN_TOKEN; do npx wrangler secret put $s; done
-   npx wrangler deploy
+   for s in NEST_CLIENT_TOKEN DISCORD_BOT_TOKEN DISCORD_PUBLIC_KEY DISCORD_CLIENT_SECRET ADMIN_TOKEN; do npx wrangler secret put $s; done
+   npm run deploy   # vite build, then wrangler deploy
    ```
 4. **nest's events.** Ask nest for the webhook, then store its secret:
    ```sh
@@ -121,13 +148,17 @@ Admin routes all take `Authorization: Bearer $ADMIN_TOKEN`:
 
 ```sh
 npm ci
+npm run dev        # the Worker and the page together, in workerd, with hot reload
 npm run typecheck
 npm test
+npm run build
 ```
+
+`npm run dev` needs a `.dev.vars` with the secrets above, a `PUBLIC_BASE_URL` of `http://localhost:5173`, and that redirect added in the developer portal.
 
 There are two test projects:
 - `unit` (Node) covers the gateway state machine and the formatting.
-- `worker` (workerd, `@cloudflare/vitest-plugin`) runs the Worker and its Durable Objects end to end against fakes of nest, Discord's REST API and a Gateway WebSocket (`test/worker/fakes.ts`). It covers spawning, routing, replies, rate limits, relays and the hop limit, asks, the MCP tools' channel rule, nest's events, and the gateway's identify, route and resume.
+- `worker` (workerd, `@cloudflare/vitest-plugin`) runs the Worker and its Durable Objects end to end against fakes of nest, Discord's REST API and a Gateway WebSocket (`test/worker/fakes.ts`). It covers spawning (including an end that races a slow create), routing, replies, rate limits, relays and the hop limit, asks, the MCP tools' channel rule, nest's events, and the gateway's identify, route and resume. It also covers the dashboard: OAuth through the real routes, a forged state, hashed session ids, who sees which server, losing Manage Server, cross-origin writes, spawning, editing and ending from the API, sign-out, and the page's CSP.
 
 ## Decisions and open questions
 
@@ -135,6 +166,7 @@ There are two test projects:
 - **One webhook per channel, many identities.** Webhook messages set their own `username` and `avatar_url`, so all agents share the app's webhook in a channel; a thread uses its parent's with `thread_id`. Webhooks made by the application can carry buttons, which the ask approvals need.
 - **Replies go to the channel of the latest message.** If an agent is pinged in two channels at once, its next turn's text goes to the later one. The prompt tells agents to use `send_message` to answer elsewhere.
 - **Every Discord message taints the agent's session** (nest's rule for relayed senders). The MCP capability uses `when_tainted: allow`, because posting to Discord is the agents' whole job. Sinks in other capabilities (hands' egress, for example) still follow nest's taint rules.
+- **An agent's channel rule is per agent, not per message.** The tools reach public channels plus the channel the agent was last talked to in, and replies go to that channel. If someone pings an agent in a private channel while it works on a request from a public one, the gate opens for the private channel during that work, and an answer meant for one channel can land in the other. The agent's memory is also shared across channels, so it can repeat what it read anywhere. Don't use one agent in both private and public channels; spawn one for each.
 - **Deleting an agent's role by hand** leaves the agent reachable only by replies. `/agent end` is how to remove an agent.
 - **Open:** one gateway connection serves up to 2,500 guilds; past that Discord requires sharding (close code 4011, which stops the gateway as fatal).
 - **Open:** `GatewayDO` keeps an outbound WebSocket, so the object stays in memory and is billed for duration while connected (Durable Objects can't hibernate outbound sockets; unverified whether the runtime ever evicts an object holding one: the watchdog covers it either way).
