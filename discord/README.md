@@ -2,7 +2,7 @@
 
 A Discord bot, with a web dashboard, that lets people spawn prebuilt agents in their server. Each agent is a durable [nest](https://github.com/by77er/nest) agent. It has its own identity (it posts through a channel webhook under its own name and avatar) and its own mentionable role: ping `@Scout` and Scout gets the message.
 
-It's an app on nest's public client interface, like `projects/` in the nest repo. It uses an API client token, its own catalog namespace, labels, nest's events webhook and an MCP server authenticated by Nest-Identity. It needs nothing special from the kernel.
+It's an app on nest's public client interface, like `projects/` in the nest repo. It uses an API client token, its own catalog namespace, labels, nest's events webhook and an MCP server authenticated by Nest-Identity. Connections also use nest's client-owned MCP credentials (`docs/control-plane/api/clients/#mcp-credentials`), a generic part of the client interface added for them.
 
 ## How it works
 
