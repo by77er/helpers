@@ -27,8 +27,15 @@ describe("configure", () => {
     expect(out).toContain("// nest's base URL");
   });
 
-  it("refuses a missing or malformed var, and writes nothing", () => {
-    expect(() => configure(TEMPLATE, { ...ENV, NEST_CELL: "" })).toThrow("NEST_CELL");
+  it("keeps wrangler.jsonc's value for a var the environment leaves unset", () => {
+    const committed = configure(TEMPLATE, ENV);
+    expect(configure(committed, { DISCORD_APPLICATION_ID: "999999999" })).toContain('"NEST_CELL": "use2"');
+    expect(configure(committed, {})).toBe(committed);
+  });
+
+  it("refuses a placeholder left in place, or a malformed var, and writes nothing", () => {
+    expect(() => configure(TEMPLATE, { ...ENV, NEST_CONTROL_PLANE: "" })).toThrow("NEST_CONTROL_PLANE is still a placeholder");
+    expect(() => configure(TEMPLATE, { ...ENV, DISCORD_APPLICATION_ID: "" })).toThrow("DISCORD_APPLICATION_ID is still a placeholder");
     expect(() => configure(TEMPLATE, { ...ENV, PUBLIC_BASE_URL: "http://bot.test" })).toThrow("PUBLIC_BASE_URL");
     expect(() => configure(TEMPLATE, { ...ENV, DISCORD_APPLICATION_ID: "abc" })).toThrow("DISCORD_APPLICATION_ID");
     expect(() => configure('{"vars": {}}', ENV)).toThrow("no NEST_CONTROL_PLANE");

@@ -3,6 +3,13 @@
   "name": "nest-discord",
   "main": "src/worker.ts",
   "compatibility_date": "2026-10-01",
+  // The bitcru.sh account and zone nest runs in (nest: deploy/lean/Edge/Edges.lean). Not a secret.
+  "account_id": "8dbec6148300483801d721889a2f4749",
+  // A Workers Custom Domain, named like nest's other apps (<app>-nest.bitcru.sh). No Cloudflare Access in front:
+  // Discord, nest's webhooks and people's browsers all reach it, each authenticated by the Worker itself.
+  "routes": [{ "pattern": "discord-nest.bitcru.sh", "custom_domain": true }],
+  "workers_dev": false,
+  "preview_urls": false,
   "observability": { "enabled": true },
   // The dashboard (Vite's client build). The Worker runs first for every path: the API, sign-in and hooks
   // are its own, and the page gets its security headers there.
@@ -23,12 +30,13 @@
   "triggers": { "crons": ["*/5 * * * *"] },
   "vars": {
     // nest's base URL: the client API, the `iss` of every Nest-Identity token, and where its JWKS is.
-    "NEST_CONTROL_PLANE": "https://nest.example.com",
+    "NEST_CONTROL_PLANE": "https://nest.bitcru.sh",
     "NEST_CELL": "use1",
     // This Worker's own URL: the MCP server is `${PUBLIC_BASE_URL}/mcp` (a Nest-Identity token's `aud`), and
     // nest's events go to `${PUBLIC_BASE_URL}/hooks/nest`.
-    "PUBLIC_BASE_URL": "https://nest-discord.example.workers.dev",
-    // The Discord application's id (developer portal, General Information). Not a secret.
+    "PUBLIC_BASE_URL": "https://discord-nest.bitcru.sh",
+    // The Discord application's id (developer portal, General Information). Not a secret: set it here, or as the
+    // GitHub environment's DISCORD_APPLICATION_ID variable (scripts/configure.mjs writes it in at deploy).
     "DISCORD_APPLICATION_ID": "000000000000000000"
   }
   // Secrets (wrangler secret put), never in this file:

@@ -167,15 +167,12 @@ Admin routes all take `Authorization: Bearer $ADMIN_TOKEN`:
 
 Every step is idempotent, and no value is printed.
 
-**Variables:**
+**Variables:** `wrangler.jsonc` already holds this deployment's values: nest at `https://nest.bitcru.sh`, cell `use1`, the bot at `https://discord-nest.bitcru.sh` (a Workers Custom Domain in the `bitcru.sh` zone, not behind Access), and the Cloudflare account. A variable set on the environment overrides the file's value.
 
 | Name | What |
 |---|---|
-| `NEST_CONTROL_PLANE` | nest's base URL |
-| `NEST_CELL` | the cell agents run in |
-| `PUBLIC_BASE_URL` | this bot's URL (`https://nest-discord.<subdomain>.workers.dev`, or a custom domain) |
-| `DISCORD_APPLICATION_ID` | the developer portal's Application ID |
-| `CLOUDFLARE_ACCOUNT_ID` | the Cloudflare account to deploy to |
+| `DISCORD_APPLICATION_ID` | **required** unless set in `wrangler.jsonc`: the developer portal's Application ID |
+| `NEST_CONTROL_PLANE`, `NEST_CELL`, `PUBLIC_BASE_URL` | optional overrides |
 | `NEST_MCP_SERVICES` | optional: the MCP servers admins may connect, separated by spaces, commas or lines (only with `NEST_ADMIN_TOKEN`) |
 | `NEST_MAX_AGENTS`, `NEST_MAX_SANDBOXES`, `NEST_MAX_KEYS` | optional: the grant's limits (only with `NEST_ADMIN_TOKEN`) |
 
@@ -183,7 +180,7 @@ Every step is idempotent, and no value is printed.
 
 | Name | What |
 |---|---|
-| `CLOUDFLARE_API_TOKEN` | a token from the "Edit Cloudflare Workers" template |
+| `CLOUDFLARE_API_TOKEN` | a token that deploys Workers to the account with Custom Domains in `bitcru.sh`; the one nest's own `production` environment deploys `projects-nest.bitcru.sh` with does |
 | `DISCORD_BOT_TOKEN` | the bot's token |
 | `DISCORD_PUBLIC_KEY` | the application's public key |
 | `DISCORD_CLIENT_SECRET` | the OAuth2 client secret (the dashboard's sign-in) |

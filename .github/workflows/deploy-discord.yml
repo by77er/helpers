@@ -25,8 +25,8 @@ jobs:
       run:
         working-directory: discord
     env:
+      # The account is wrangler.jsonc's `account_id`.
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -37,7 +37,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
-      - name: wrangler.jsonc from the environment's variables
+      - name: wrangler.jsonc, with any of the environment's variables over it
         run: node scripts/configure.mjs
         env:
           NEST_CONTROL_PLANE: ${{ vars.NEST_CONTROL_PLANE }}
