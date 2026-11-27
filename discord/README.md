@@ -1,0 +1,140 @@
+# nest-discord
+
+A Discord bot that lets people spawn prebuilt agents in their server. Each agent is a durable [nest](https://github.com/by77er/nest) agent. It has its own identity (it posts through a channel webhook under its own name and avatar) and its own mentionable role: ping `@Scout` and Scout gets the message.
+
+It's an app on nest's public client interface, like `projects/` in the nest repo. It uses an API client token, its own catalog namespace, labels, nest's events webhook and an MCP server authenticated by Nest-Identity. It needs nothing special from the kernel.
+
+## How it works
+
+```
+                 Discord Gateway (one WebSocket)
+                              │
+                         GatewayDO ── filters: role pings, replies to webhooks
+                              │ RPC, in order per guild
+   /interactions ──►     GuildDO (one per server) ──► nest: POST /v1/agents, …/inbox, …/stop, asks
+   (slash commands,          │  durable outbox (jobs), retried
+    ask buttons)             ▼
+                     Discord webhooks: post as the agent
+                              ▲
+   /hooks/nest ──► DirectoryDO (agent → guild) ──► GuildDO
+   (turn_completed, ask, error, exited)
+
+   /mcp ◄── the agents' Discord tools (Nest-Identity: guild and name from labels)
+```
+
+- **One gateway connection.** `GatewayDO` holds the bot's only Gateway socket for every guild. The protocol is a pure state machine, `src/gateway-core.ts`: identify, heartbeat, zombie detection, resume, invalid session, fatal close codes and backoff. The object does only the IO. It persists the session and seq, so a deploy or eviction resumes and misses nothing. A 30 s watchdog alarm reconnects a lost socket, and a 5-minute cron restarts the alarm if it ever stops. Only messages that ping a role or reply to a webhook message leave the object. They go to their guild's `GuildDO`, in order per guild.
+- **Agents are nest agents.** `/agent spawn` creates, in a durable job:
+  1. a mentionable role named after the agent;
+  2. a sandbox of its own (only for templates with hands);
+  3. the nest agent, from template `discord/<kind>`, labelled `{app: discord, guild, name}`, with an idempotency key so a retry never makes a second one;
+  4. an intro message in its inbox.
+
+  The agent then lives in nest: it survives hosts, waits at near-zero cost, and wakes on its next message. `/agent end` ends it in nest, which also destroys its sandbox, and deletes its role.
+- **Messages in.**
+  - A message that pings an agent's role, or replies to one of its messages, goes to that agent's inbox.
+  - nest shows it as `Message from discord/<username>`. The text starts with a `[Discord] #channel (channel id) · message id · from …` header, followed by the content with agent pings written as `@Name`, then any attachments.
+  - Each message reaches each agent once, even when a resumed gateway replays it.
+- **Messages out.**
+  - When an agent's turn completes (nest's `agent.turn_completed` event), its last text is posted as the agent, through the app's webhook in the channel it was last talked to in.
+  - Long text is split at paragraph boundaries, and code fences are kept balanced across parts.
+  - An agent that ends its turn with `NO_REPLY` says nothing.
+  - Agent posts can ping users and other agents' roles, never `@everyone`, `@here` or other roles.
+- **Agents talk to agents.** When an agent's post pings another agent's role, the bot relays it to that agent's inbox (as `discord-agent/<name>`). It relays at most 3 hops after the last human message, so two agents can't loop.
+- **Tools.** Every agent has the `discord/discord` MCP capability, served at `/mcp`:
+  - `send_message`, `add_reaction`, `read_messages`, `list_channels`, `list_agents`.
+  - Calls are authenticated by the Nest-Identity JWT alone. The caller must be an agent this client created, and its `guild` label picks the GuildDO.
+  - An agent can reach only channels `@everyone` can see, plus the channel it was last talked to in. So nobody can use an agent to read a private channel they aren't in.
+  - `send_message` is idempotent on nest's call key.
+- **Approvals.** A call nest holds for approval (`agent.ask`) is posted with Approve and Deny buttons. Only someone with Manage Server, or the person who spawned the agent, can answer. The answer goes back through `POST /v1/agents/<id>/asks/<ask>/answer`.
+- **Durability.** Every side effect on nest or Discord is a row in the guild's outbox (`jobs`), run by its alarm.
+  - Jobs are retried with backoff, waiting out Discord's `retry_after` on a 429.
+  - A long answer resumes after the parts it already sent.
+  - nest's events are deduplicated by id; agent creates and inbox posts are deduplicated by idempotency key and request id.
+
+## Prebuilt agents
+
+All four run with nest's `nest` capability (task tools and web tools allowed without asking), `timers` (reminders: `timer_set` wakes the agent later) and `discord/discord`. Edit `src/catalog.ts` to add more, then run `/admin/setup` again.
+
+| Template | Hands | What it's for |
+|---|---|---|
+| `assistant` | no | A general helper |
+| `researcher` | no | Web research with sources |
+| `scribe` | no | Channel summaries, decisions, reminders |
+| `engineer` | its own sandbox | Writes and runs code |
+
+## Commands
+
+`/agent` is a guild-only command. By default it's limited to members with Manage Server; a server's admins can change that under Integrations.
+
+- `/agent spawn template name [instructions] [avatar]`
+- `/agent list`
+- `/agent end name`
+- `/agent interrupt name`
+
+Anyone who can mention the role can talk to an agent.
+
+Limits: 10 agents per server (`MAX_AGENTS` in `src/guild.ts`), within the nest grant's `max_agents` for the whole app.
+
+## Setup
+
+1. **Discord application** (https://discord.com/developers/applications):
+   - Create an application and a bot.
+   - Under Bot, enable the **Message Content** privileged intent. Without it, pings arrive without their text. Bots in fewer than 100 servers don't need verification for it.
+   - Note the Application ID, the Public Key and the bot token.
+2. **nest API client.** The operator creates it:
+   ```sh
+   curl -X POST "$NEST/v1/admin/clients" -H "authorization: Bearer $ADMIN" -d '{
+     "name": "discord",
+     "grant": {"cells": ["use1"], "credentials": ["claude_oauth_token"],
+               "mcp_urls": ["https://<this worker>/mcp"], "max_agents": 50, "max_sandboxes": 10}}'
+   ```
+   The client's name must be `discord`, because it's the catalog namespace (`NAMESPACE` in `src/catalog.ts`). The token is shown once.
+3. **Deploy the Worker:**
+   ```sh
+   npm ci
+   # Set NEST_CONTROL_PLANE, NEST_CELL, PUBLIC_BASE_URL and DISCORD_APPLICATION_ID in wrangler.jsonc.
+   for s in NEST_CLIENT_TOKEN DISCORD_BOT_TOKEN DISCORD_PUBLIC_KEY ADMIN_TOKEN; do npx wrangler secret put $s; done
+   npx wrangler deploy
+   ```
+4. **nest's events.** Ask nest for the webhook, then store its secret:
+   ```sh
+   curl -X POST https://<worker>/admin/nest-webhook -H "authorization: Bearer $ADMIN_TOKEN"
+   npx wrangler secret put NEST_WEBHOOK_SECRET   # paste the secret from the answer
+   ```
+5. **Interactions endpoint.** In the developer portal, under General Information, set it to `https://<worker>/interactions`. Discord verifies it right away; the Worker answers its signed ping.
+6. **Setup.** This writes the catalog into nest (the capability, then the templates), registers the slash commands and starts the gateway:
+   ```sh
+   curl -X POST https://<worker>/admin/setup -H "authorization: Bearer $ADMIN_TOKEN"
+   ```
+   It's idempotent: run it again after changing the catalog or the commands.
+7. **Invite the bot:**
+   ```
+   https://discord.com/oauth2/authorize?client_id=<APP_ID>&scope=bot+applications.commands&permissions=275683281984
+   ```
+   The permissions are View Channel, Send Messages, Send Messages in Threads, Read Message History, Add Reactions, Manage Roles and Manage Webhooks.
+
+Admin routes all take `Authorization: Bearer $ADMIN_TOKEN`:
+- `GET /admin/status`: the gateway's state;
+- `POST /admin/gateway/start` and `POST /admin/gateway/stop`: turn the gateway on or off. Start also clears a fatal stop, such as a bad token (close 4004) or disallowed intents (4014).
+
+## Develop
+
+```sh
+npm ci
+npm run typecheck
+npm test
+```
+
+There are two test projects:
+- `unit` (Node) covers the gateway state machine and the formatting.
+- `worker` (workerd, `@cloudflare/vitest-plugin`) runs the Worker and its Durable Objects end to end against fakes of nest, Discord's REST API and a Gateway WebSocket (`test/worker/fakes.ts`). It covers spawning, routing, replies, rate limits, relays and the hop limit, asks, the MCP tools' channel rule, nest's events, and the gateway's identify, route and resume.
+
+## Decisions and open questions
+
+- **HTTP interactions, not gateway interactions.** Slash commands work even while the gateway reconnects, and Discord's signature authenticates them. Slow work (a spawn) is deferred and finished by a job that edits the answer.
+- **One webhook per channel, many identities.** Webhook messages set their own `username` and `avatar_url`, so all agents share the app's webhook in a channel; a thread uses its parent's with `thread_id`. Webhooks made by the application can carry buttons, which the ask approvals need.
+- **Replies go to the channel of the latest message.** If an agent is pinged in two channels at once, its next turn's text goes to the later one. The prompt tells agents to use `send_message` to answer elsewhere.
+- **Every Discord message taints the agent's session** (nest's rule for relayed senders). The MCP capability uses `when_tainted: allow`, because posting to Discord is the agents' whole job. Sinks in other capabilities (hands' egress, for example) still follow nest's taint rules.
+- **Deleting an agent's role by hand** leaves the agent reachable only by replies. `/agent end` is how to remove an agent.
+- **Open:** one gateway connection serves up to 2,500 guilds; past that Discord requires sharding (close code 4011, which stops the gateway as fatal).
+- **Open:** `GatewayDO` keeps an outbound WebSocket, so the object stays in memory and is billed for duration while connected (Durable Objects can't hibernate outbound sockets; unverified whether the runtime ever evicts an object holding one: the watchdog covers it either way).

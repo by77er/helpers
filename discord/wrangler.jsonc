@@ -1,0 +1,33 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "nest-discord",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-10-01",
+  "observability": { "enabled": true },
+  "durable_objects": {
+    "bindings": [
+      { "name": "GATEWAY", "class_name": "GatewayDO" },
+      { "name": "GUILD", "class_name": "GuildDO" },
+      { "name": "DIRECTORY", "class_name": "DirectoryDO" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["GatewayDO", "GuildDO", "DirectoryDO"] }],
+  // The gateway's watchdog alarm reconnects within 30 s; the cron only restarts that alarm if it ever stopped.
+  "triggers": { "crons": ["*/5 * * * *"] },
+  "vars": {
+    // nest's base URL: the client API, the `iss` of every Nest-Identity token, and where its JWKS is.
+    "NEST_CONTROL_PLANE": "https://nest.example.com",
+    "NEST_CELL": "use1",
+    // This Worker's own URL: the MCP server is `${PUBLIC_BASE_URL}/mcp` (a Nest-Identity token's `aud`), and
+    // nest's events go to `${PUBLIC_BASE_URL}/hooks/nest`.
+    "PUBLIC_BASE_URL": "https://nest-discord.example.workers.dev",
+    // The Discord application's id (developer portal, General Information). Not a secret.
+    "DISCORD_APPLICATION_ID": "000000000000000000"
+  }
+  // Secrets (wrangler secret put), never in this file:
+  // - NEST_CLIENT_TOKEN: the `discord` API client's token (`POST /v1/admin/clients`, shown once).
+  // - NEST_WEBHOOK_SECRET: the secret `POST /admin/nest-webhook` shows (nest's, once).
+  // - DISCORD_BOT_TOKEN: the bot's token (developer portal, Bot).
+  // - DISCORD_PUBLIC_KEY: the application's public key, hex (developer portal, General Information).
+  // - ADMIN_TOKEN: any long random string, for /admin/*.
+}

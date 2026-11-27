@@ -1,0 +1,372 @@
+// The bot end to end in workerd: slash commands spawn agents (a role, a nest agent, an intro), pings and
+// replies reach the agents' inboxes, what they say comes back through the channel's webhook as them, they
+// ping each other within a hop limit, their tools are served by identity, asks become buttons, and the
+// one Gateway connection identifies, routes and resumes.
+
+import { env, SELF } from "cloudflare:test";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Message } from "../../src/discord";
+import { gateway, guild } from "../../src/env";
+import { OP } from "../../src/gateway-core";
+import { APP_ID, BOT, BOT_USER, CLIENT, callsTo, channel, command, identity, install, interact, mcp, member, nestEvent, reset, state } from "./fakes";
+
+beforeAll(install);
+beforeEach(reset);
+
+let guildSeq = 1000;
+const ADMIN = member("7", "alice", "32");
+const BOB = member("8", "bob");
+
+/** A fresh guild with a public #general (and a hidden #secret), so tests don't share state. */
+function fresh() {
+  const g = String(++guildSeq);
+  const general = channel(g, `${g}1`, "general");
+  const secret = channel(g, `${g}2`, "secret", { hidden: true });
+  return { g, general: general.id, secret: secret.id };
+}
+
+/** Wait until `fn` gives something truthy, and answer it. */
+const until = <T>(fn: () => T | undefined | false | Promise<T | undefined | false>): Promise<T> =>
+  vi.waitFor(async () => {
+    const v = await fn();
+    if (!v) throw new Error("not yet");
+    return v;
+  }, { timeout: 5000, interval: 20 });
+
+/**
+ * Play Discord's side of the gateway socket. The socket was made inside GatewayDO (its fetch), and
+ * workerd lets only that object's context touch it, so each step runs there.
+ */
+const inGateway = async (fn: () => void) => {
+  const { runInDurableObject } = await import("cloudflare:test");
+  await runInDurableObject(gateway(env), () => fn());
+};
+
+/** Spawn `name` from `template` in `g`'s #general and wait until it's live. */
+async function spawn(g: string, chan: string, name: string, template = "assistant") {
+  const res = await command(g, chan, ADMIN, "spawn", { template, name });
+  expect(res.status).toBe(200);
+  expect(((await res.json()) as { type: number }).type).toBe(5);
+  return until(async () => (await guild(env, g).list(g)).find((a) => a.name === name && a.state === "live"));
+}
+
+const message = (g: string, chan: string, o: Partial<Message> & { content: string }): Message => ({
+  id: String(Math.floor(Math.random() * 1e12)), channel_id: chan, guild_id: g, author: { id: "8", username: "bob", global_name: "Bob" },
+  mention_roles: [], attachments: [], ...o,
+});
+
+const inboxPosts = (agent: string) => callsTo("POST", `/v1/agents/${agent}/inbox`);
+const webhookPosts = () => callsTo("POST", /^\/api\/v10\/webhooks\/\d+\/[^/]+$/);
+
+describe("interactions", () => {
+  it("refuses a bad signature with 401 and answers Discord's ping", async () => {
+    expect((await interact({ type: 1 }, { badSignature: true })).status).toBe(401);
+    expect(await (await interact({ type: 1 })).json()).toEqual({ type: 1 });
+  });
+});
+
+describe("spawning", () => {
+  it("makes a mentionable role and a nest agent labelled with its guild, introduces it, and edits the command's answer", async () => {
+    const { g, general } = fresh();
+    const row = await spawn(g, general, "Scout");
+    const role = callsTo("POST", `/api/v10/guilds/${g}/roles`)[0]!;
+    expect(role.body).toMatchObject({ name: "Scout", mentionable: true, permissions: "0" });
+    const create = callsTo("POST", "/v1/agents")[0]!;
+    expect(create.body).toMatchObject({ template: "discord/assistant", labels: { app: "discord", guild: g, name: "Scout" }, start: true, cell: "use1" });
+    expect(create.headers.get("idempotency-key")).toMatch(/\/agent$/);
+    // No sandbox for an agent without hands.
+    expect(callsTo("POST", "/v1/sandboxes")).toHaveLength(0);
+    const intro = inboxPosts(row.agent_id!)[0]!;
+    expect(intro.body.from).toBe("discord/alice");
+    expect(intro.body.text).toContain(`<@&${row.role_id}>`);
+    expect(intro.body.text).toContain('"Test Server"');
+    expect(row.reply_channel).toBe(general);
+    const edit = await until(() => callsTo("PATCH", /\/webhooks\/100\/.+\/messages\/@original$/)[0]);
+    expect(edit.body.content).toContain(`<@&${row.role_id}>`);
+    expect(edit.body.allowed_mentions).toEqual({ parse: [] });
+  });
+
+  it("gives an engineer a sandbox of its own", async () => {
+    const { g, general } = fresh();
+    const row = await spawn(g, general, "Builder", "engineer");
+    const sbx = callsTo("POST", "/v1/sandboxes")[0]!;
+    expect(sbx.body.labels).toEqual({ app: "discord", guild: g, name: "Builder" });
+    expect(callsTo("POST", "/v1/agents")[0]!.body).toMatchObject({ template: "discord/engineer", sandbox: row.sandbox_id });
+  });
+
+  it("refuses a taken name, a bad name and an unknown template at once, ephemerally", async () => {
+    const { g, general } = fresh();
+    await spawn(g, general, "Scout");
+    for (const [template, name] of [["assistant", "scout"], ["assistant", "Discord Bot"], ["wizard", "Merlin"]]) {
+      const r = (await (await command(g, general, ADMIN, "spawn", { template: template!, name: name! })).json()) as { type: number; data: { content: string; flags: number } };
+      expect(r.type).toBe(4);
+      expect(r.data.flags).toBe(64);
+      expect(r.data.content).toMatch(/^Can't spawn that/);
+    }
+  });
+
+  it("lists the guild's agents, and ends one: nest ends it (and its sandbox) and its role goes", async () => {
+    const { g, general } = fresh();
+    const row = await spawn(g, general, "Scout");
+    const list = (await (await command(g, general, ADMIN, "list")).json()) as { data: { content: string } };
+    expect(list.data.content).toContain(`<@&${row.role_id}>`);
+    const end = (await (await command(g, general, ADMIN, "end", { name: "scout" })).json()) as { data: { content: string } };
+    expect(end.data.content).toBe("Ending **Scout**…");
+    const stop = await until(() => callsTo("POST", `/v1/agents/${row.agent_id}/stop`)[0]);
+    expect(stop.body).toMatchObject({ end: true, destroy_sandbox: true });
+    await until(() => callsTo("DELETE", `/api/v10/guilds/${g}/roles/${row.role_id}`)[0]);
+    expect(await guild(env, g).list(g)).toEqual([]);
+  });
+});
+
+describe("routing", () => {
+  it("delivers a ping of an agent's role to its inbox, from the person, with where and who", async () => {
+    const { g, general } = fresh();
+    const row = await spawn(g, general, "Scout");
+    const m = message(g, general, { content: `<@&${row.role_id}> what's the capital of France?`, mention_roles: [row.role_id!] });
+    expect(await guild(env, g).onMessage(g, m)).toBe(1);
+    const post = await until(() => inboxPosts(row.agent_id!).find((c) => c.body.request_id === `msg:${m.id}`));
+    expect(post.body.from).toBe("discord/bob");
+    expect(post.body.text).toBe(`[Discord] #general (channel ${general}) · message ${m.id} · from Bob (@bob, mention as <@8>)\n@Scout what's the capital of France?`);
+    // The same message again (a resumed gateway replays it) is delivered once.
+    expect(await guild(env, g).onMessage(g, m)).toBe(1);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(inboxPosts(row.agent_id!).filter((c) => c.body.request_id === `msg:${m.id}`)).toHaveLength(1);
+  });
+
+  it("ignores pings of other roles, bots, and the app's own webhook posts", async () => {
+    const { g, general } = fresh();
+    const row = await spawn(g, general, "Scout");
+    expect(await guild(env, g).onMessage(g, message(g, general, { content: "<@&1> hi", mention_roles: ["1"] }))).toBe(0);
+    expect(await guild(env, g).onMessage(g, message(g, general, { content: "hi", mention_roles: [row.role_id!], author: { id: "9", username: "otherbot", bot: true } }))).toBe(0);
+  });
+
+  it("posts a completed turn as the agent through the channel's webhook, and routes a reply to it back", async () => {
+    const { g, general } = fresh();
+    const row = await spawn(g, general, "Scout");
+    expect((await nestEvent({ id: "e1", type: "agent.turn_completed", agent: row.agent_id, turn: "t1", text: "Paris. <@&123> @everyone" })).status).toBe(200);
+    const post = await until(() => webhookPosts()[0]);
+    expect(post.body).toMatchObject({ content: "Paris. <@&123> @everyone", username: "Scout", allowed_mentions: { parse: ["users"], roles: [] } });
+    expect(post.url.searchParams.get("wait")).toBe("true");
+    // A webhook of the app's own was made (not the other application's), once per channel.
+    expect(callsTo("POST", `/api/v10/channels/${general}/webhooks`)).toHaveLength(1);
+    // The same event again is posted once.
+    await nestEvent({ id: "e1", type: "agent.turn_completed", agent: row.agent_id, turn: "t1", text: "Paris." });
+    await new Promise((r) => setTimeout(r, 200));
+    expect(webhookPosts()).toHaveLength(1);
+
+    const hookId = /webhooks\/(\d+)\//.exec(post.url.pathname)![1]!;
+    const reply = message(g, general, {
+      content: "and Germany?",
+      referenced_message: { ...message(g, general, { content: "Paris." }), id: await lastPostedId(g), webhook_id: hookId, author: { id: hookId, username: "Scout" } },
+    });
+    expect(await guild(env, g).onMessage(g, reply)).toBe(1);
+    const fwd = await until(() => inboxPosts(row.agent_id!).find((c) => c.body.request_id === `msg:${reply.id}`));
+    expect(fwd.body.text).toContain('↪ replying to Scout (agent): "Paris."');
+  });
+
+  it("says nothing for NO_REPLY or an empty turn", async () => {
+    const { g, general } = fresh();
+    const row = await spawn(g, general, "Scout");
+    await nestEvent({ id: "q1", type: "agent.turn_completed", agent: row.agent_id, text: "NO_REPLY" });
+    await nestEvent({ id: "q2", type: "agent.turn_completed", agent: row.agent_id, text: "" });
+    await new Promise((r) => setTimeout(r, 200));
+    expect(webhookPosts()).toHaveLength(0);
+  });
+
+  it("waits out Discord's rate limit and posts once", async () => {
+    const { g, general } = fresh();
+    const row = await spawn(g, general, "Scout");
+    state.failExecute.push({ status: 429, retry_after: 0.05 });
+    await nestEvent({ id: "rl1", type: "agent.turn_completed", agent: row.agent_id, text: "hello" });
+    await until(() => webhookPosts().length === 2);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(webhookPosts()).toHaveLength(2);
+  });
+
+  it("splits a long answer into several messages, in order", async () => {
+    const { g, general } = fresh();
+    const row = await spawn(g, general, "Scout");
+    const para = "word ".repeat(300).trim();
+    await nestEvent({ id: "long1", type: "agent.turn_completed", agent: row.agent_id, text: `${para}\n\n${para}` });
+    const posts = await until(() => webhookPosts().length >= 2 && webhookPosts());
+    for (const p of posts as ReturnType<typeof webhookPosts>) expect((p.body.content as string).length).toBeLessThanOrEqual(2000);
+  });
+
+  it("relays an agent's ping of another agent, and stops after the hop limit", async () => {
+    const { g, general } = fresh();
+    const a = await spawn(g, general, "Alpha");
+    const b = await spawn(g, general, "Beta");
+    // A person pings Alpha (depth 0); Alpha pings Beta, Beta pings Alpha, and so on.
+    await guild(env, g).onMessage(g, message(g, general, { content: `<@&${a.role_id}> ask Beta`, mention_roles: [a.role_id!] }));
+    await until(() => inboxPosts(a.agent_id!).length >= 2);
+    let turn = 0;
+    const say = async (who: typeof a, other: typeof a) => {
+      await nestEvent({ id: `hop${++turn}`, type: "agent.turn_completed", agent: who.agent_id, text: `<@&${other.role_id}> over to you` });
+      await until(() => webhookPosts().length >= turn);
+    };
+    await say(a, b); // depth 1 → Beta
+    await until(() => inboxPosts(b.agent_id!).some((c) => c.body.from === "discord-agent/Alpha"));
+    expect(webhookPosts()[0]!.body.allowed_mentions).toEqual({ parse: ["users"], roles: [b.role_id] });
+    await say(b, a); // depth 2 → Alpha
+    await say(a, b); // depth 3 → Beta
+    await say(b, a); // depth 4: not relayed
+    await new Promise((r) => setTimeout(r, 300));
+    const relayedToA = inboxPosts(a.agent_id!).filter((c) => c.body.from === "discord-agent/Beta");
+    const relayedToB = inboxPosts(b.agent_id!).filter((c) => c.body.from === "discord-agent/Alpha");
+    expect(relayedToB).toHaveLength(2);
+    expect(relayedToA).toHaveLength(1);
+  });
+});
+
+/** The id of the last message the fake Discord answered a webhook execute with. */
+async function lastPostedId(g: string): Promise<string> {
+  const { runInDurableObject } = await import("cloudflare:test");
+  return runInDurableObject(guild(env, g), (_o, st) => st.storage.sql.exec<{ message_id: string }>("SELECT message_id FROM posted ORDER BY ms DESC LIMIT 1").one().message_id);
+}
+
+describe("asks", () => {
+  it("posts an ask with buttons, and only an admin or the spawner can answer it", async () => {
+    const { g, general } = fresh();
+    const row = await spawn(g, general, "Scout");
+    await nestEvent({ id: "a1", type: "agent.ask", agent: row.agent_id, ask: "ask_1", question: "Bash: rm -rf /tmp/x" });
+    const post = await until(() => webhookPosts()[0]);
+    expect(post.body.content).toContain("Bash: rm -rf /tmp/x");
+    expect(post.body.allowed_mentions).toEqual({ parse: [] });
+    const buttons = post.body.components[0].components as { custom_id: string }[];
+    expect(buttons.map((b) => b.custom_id)).toEqual([`ask:y:${row.agent_id}:ask_1`, `ask:n:${row.agent_id}:ask_1`]);
+
+    const click = (who: ReturnType<typeof member>, id: string) =>
+      interact({ type: 3, id: "x", token: "t", application_id: APP_ID, guild_id: g, channel_id: general, member: who, data: { custom_id: id }, message: { content: post.body.content } });
+    const denied = (await (await click(BOB, buttons[0]!.custom_id)).json()) as { type: number; data: { content: string } };
+    expect(denied.type).toBe(4);
+    expect(denied.data.content).toMatch(/Manage Server/);
+    expect(callsTo("POST", /\/asks\/ask_1\/answer$/)).toHaveLength(0);
+
+    const ok = (await (await click(ADMIN, buttons[0]!.custom_id)).json()) as { type: number; data: { content: string; components: unknown[] } };
+    expect(ok.type).toBe(7);
+    expect(ok.data.components).toEqual([]);
+    expect(ok.data.content).toContain("Approved by <@7>");
+    expect(callsTo("POST", `/v1/agents/${row.agent_id}/asks/ask_1/answer`)[0]!.body).toEqual({ answer: "approve" });
+  });
+});
+
+describe("the agents' tools", () => {
+  it("lists tools for nest's connector, and refuses calls without a valid identity", async () => {
+    const list = (await (await mcp(await identity({ sub: "nest:connector" }), "tools/list")).json()) as { result: { tools: { name: string }[] } };
+    expect(list.result.tools.map((t) => t.name)).toEqual(["send_message", "add_reaction", "read_messages", "list_channels", "list_agents"]);
+    expect((await mcp("not.a.token", "tools/list")).status).toBe(401);
+    expect((await mcp(await identity({ sub: "agt_1", client: "cli_other", owner: "cli_other", labels: { app: "discord", guild: "1", name: "x" } }), "tools/list")).status).toBe(403);
+  });
+
+  it("posts as the calling agent in a public channel, and refuses a hidden one it wasn't talked to in", async () => {
+    const { g, general, secret } = fresh();
+    const row = await spawn(g, general, "Scout");
+    const other = channel(g, `${g}3`, "random");
+    const token = await identity({ sub: row.agent_id, labels: { app: "discord", guild: g, name: "Scout" } });
+    const call = async (name: string, args: Record<string, unknown>) =>
+      (await (await mcp(token, "tools/call", { name, arguments: args, _meta: { "nest/call": `${name}-${JSON.stringify(args)}` } })).json()) as { result: { isError?: boolean; content: { text: string }[]; structuredContent?: any } };
+
+    const sent = await call("send_message", { channel_id: other.id, content: "hi from Scout" });
+    expect(sent.result.isError).toBeUndefined();
+    expect(webhookPosts()[0]!.body).toMatchObject({ content: "hi from Scout", username: "Scout" });
+    // The same call key again (nest's retry) doesn't post twice.
+    await call("send_message", { channel_id: other.id, content: "hi from Scout" });
+    expect(webhookPosts()).toHaveLength(1);
+
+    const hidden = await call("read_messages", { channel_id: secret });
+    expect(hidden.result.isError).toBe(true);
+    expect(hidden.result.content[0]!.text).toMatch(/isn't public/);
+
+    // Once someone talks to it in #secret, it may read there.
+    await guild(env, g).onMessage(g, message(g, secret, { content: `<@&${row.role_id}> summarize`, mention_roles: [row.role_id!] }));
+    state.history.set(secret, [{ id: "2", channel_id: secret, author: { id: "8", username: "bob" }, content: "later" }, { id: "1", channel_id: secret, author: { id: "8", username: "bob" }, content: "first" }]);
+    const read = await call("read_messages", { channel_id: secret, limit: 5 });
+    expect(read.result.structuredContent.messages.map((m: { content: string }) => m.content)).toEqual(["first", "later"]);
+
+    const channels = await call("list_channels", {});
+    expect(channels.result.structuredContent.channels.map((c: { name: string }) => c.name).sort()).toEqual(["general", "random", "secret"]);
+  });
+
+  it("refuses an agent that isn't live in its guild", async () => {
+    const { g } = fresh();
+    const token = await identity({ sub: "agt_gone", labels: { app: "discord", guild: g, name: "Ghost" } });
+    expect((await mcp(token, "tools/call", { name: "list_agents", arguments: {} })).status).toBe(403);
+  });
+});
+
+describe("nest's events", () => {
+  it("refuses an unsigned event, and looks up an agent it doesn't know by its labels", async () => {
+    expect((await SELF.fetch(`${BOT}/hooks/nest`, { method: "POST", body: "{}" })).status).toBe(401);
+    state.agents.set("agt_stranger", { agent: "agt_stranger", owner: "cli_other", client: "cli_other", labels: { app: "discord", guild: "1" }, template: "x" });
+    expect((await nestEvent({ id: "s1", type: "agent.turn_completed", agent: "agt_stranger", text: "hi" })).status).toBe(200);
+    expect(callsTo("GET", "/v1/agents/agt_stranger")).toHaveLength(1);
+    await nestEvent({ id: "s2", type: "agent.turn_completed", agent: "agt_stranger", text: "hi" });
+    // Recorded as not the app's: not looked up again.
+    expect(callsTo("GET", "/v1/agents/agt_stranger")).toHaveLength(1);
+    expect(webhookPosts()).toHaveLength(0);
+    void CLIENT;
+  });
+
+  it("cleans up after an agent that ended itself", async () => {
+    const { g, general } = fresh();
+    const row = await spawn(g, general, "Scout");
+    await nestEvent({ id: "x1", type: "agent.exited", agent: row.agent_id, reason: "errored" });
+    await until(() => callsTo("DELETE", `/api/v10/guilds/${g}/roles/${row.role_id}`)[0]);
+    const notice = await until(() => webhookPosts()[0]);
+    expect(notice.body.content).toBe("*Scout has left (errored).*");
+    expect(await guild(env, g).list(g)).toEqual([]);
+  });
+});
+
+describe("the gateway", () => {
+  it("identifies, routes a ping from the one connection to its guild's agent, and resumes after a drop", async () => {
+    const { g, general } = fresh();
+    const row = await spawn(g, general, "Scout");
+    const admin = (path: string, method = "POST") => SELF.fetch(`${BOT}${path}`, { method, headers: { authorization: "Bearer admin-token" } });
+    expect((await admin("/admin/status", "GET")).status).toBe(200);
+    expect((await SELF.fetch(`${BOT}/admin/status`)).status).toBe(401);
+
+    await admin("/admin/gateway/start");
+    const ws = await until(() => state.gateway[0]);
+    expect(ws.url.search).toBe("?v=10&encoding=json");
+    await inGateway(() => ws.send({ op: OP.HELLO, d: { heartbeat_interval: 45_000 } }));
+    const identify = await until(() => ws.received.find((p) => p.op === OP.IDENTIFY));
+    expect(identify.d).toMatchObject({ token: "bot-token", intents: 33281 });
+    await inGateway(() => {
+      ws.send({ op: OP.DISPATCH, t: "READY", s: 1, d: { session_id: "sess1", resume_gateway_url: "wss://resume.discord.gg", user: { id: BOT_USER } } });
+      // A plain message stays in the gateway; a ping of Scout's role reaches Scout.
+      ws.send({ op: OP.DISPATCH, t: "MESSAGE_CREATE", s: 2, d: message(g, general, { id: "4001", content: "just chatting" }) });
+      ws.send({ op: OP.DISPATCH, t: "MESSAGE_CREATE", s: 3, d: message(g, general, { id: "4002", content: `<@&${row.role_id}> hi`, mention_roles: [row.role_id!] }) });
+    });
+    await until(() => inboxPosts(row.agent_id!).find((c) => c.body.request_id === "msg:4002"));
+    expect(inboxPosts(row.agent_id!).find((c) => c.body.request_id === "msg:4001")).toBeUndefined();
+
+    // Discord drops the connection: the bot resumes on the resume URL with the last seq.
+    await inGateway(() => ws.server.close(4000, "bye"));
+    const ws2 = await until(() => state.gateway[1]);
+    expect(ws2.url.host).toBe("resume.discord.gg");
+    await inGateway(() => ws2.send({ op: OP.HELLO, d: { heartbeat_interval: 45_000 } }));
+    const resume = await until(() => ws2.received.find((p) => p.op === OP.RESUME));
+    expect(resume.d).toEqual({ token: "bot-token", session_id: "sess1", seq: 3 });
+
+    const status = (await (await admin("/admin/gateway/stop")).json()) as { gateway: { enabled: boolean; connected: boolean } };
+    expect(status.gateway).toMatchObject({ enabled: false, connected: false });
+  });
+});
+
+describe("setup", () => {
+  it("writes the capability before the templates, registers the commands and starts the gateway", async () => {
+    const res = await SELF.fetch(`${BOT}/admin/setup`, { method: "POST", headers: { authorization: "Bearer admin-token" } });
+    expect(res.status).toBe(200);
+    const puts = callsTo("PUT", /^\/v1\/catalog\//).map((c) => c.url.pathname);
+    expect(puts[0]).toBe("/v1/catalog/capabilities/discord/discord");
+    expect(puts.slice(1).sort()).toEqual(["assistant", "engineer", "researcher", "scribe"].map((t) => `/v1/catalog/templates/discord/${t}`));
+    const cap = callsTo("PUT", "/v1/catalog/capabilities/discord/discord")[0]!.body;
+    expect(cap.mcp).toMatchObject({ url: `${BOT}/mcp`, when_tainted: "allow", read_only: ["read_messages", "list_channels", "list_agents"] });
+    const engineer = callsTo("PUT", "/v1/catalog/templates/discord/engineer")[0]!.body;
+    expect(engineer).toMatchObject({ hands: "required", credential: "claude_oauth_token", capabilities: ["nest", "timers", "hands", "discord/discord"] });
+    expect(callsTo("PUT", `/api/v10/applications/${APP_ID}/commands`)[0]!.body[0].name).toBe("agent");
+    await SELF.fetch(`${BOT}/admin/gateway/stop`, { method: "POST", headers: { authorization: "Bearer admin-token" } });
+  });
+});

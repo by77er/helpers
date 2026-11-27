@@ -1,0 +1,217 @@
+// Fakes of nest's client interface, Discord's REST API and Discord's Gateway, behind the global fetch that
+// the Worker and its Durable Objects share with the tests. Every call is recorded. Also: signers for
+// Discord's interactions, nest's events and nest's Nest-Identity tokens, with the per-run keys
+// vitest.config.ts makes.
+
+import { env } from "cloudflare:test";
+import { sign as signWebhook } from "../../src/nest-webhook";
+
+export const BOT = "https://bot.test";
+export const NEST = "https://nest.test";
+export const CLIENT = "cli_bot";
+export const APP_ID = "100";
+export const BOT_USER = "999";
+const VIEW = String(1 << 10);
+
+export interface Call {
+  method: string;
+  url: URL;
+  body: any;
+  headers: Headers;
+}
+
+export interface FakeChannel {
+  id: string;
+  type: number;
+  guild_id: string;
+  name: string;
+  parent_id?: string;
+  permission_overwrites?: { id: string; type: number; allow: string; deny: string }[];
+}
+
+let seq = 0;
+const next = (p: string) => `${p}${++seq}`;
+
+export const state = {
+  calls: [] as Call[],
+  agents: new Map<string, { agent: string; owner: string; client: string; labels: Record<string, string>; template: string; sandbox?: string }>(),
+  idem: new Map<string, string>(),
+  channels: new Map<string, FakeChannel>(),
+  history: new Map<string, unknown[]>(),
+  /** Webhook execute answers to fail with before succeeding (status, code, retry_after). */
+  failExecute: [] as { status: number; code?: number; retry_after?: number }[],
+  gateway: [] as GatewaySocket[],
+};
+
+export function reset(): void {
+  state.calls.length = 0;
+  state.failExecute.length = 0;
+  state.gateway.length = 0;
+}
+
+/** A text channel in `guild`; `hidden` denies @everyone the view. */
+export function channel(guild: string, id: string, name: string, o: { hidden?: boolean; type?: number; parent?: string } = {}): FakeChannel {
+  const c: FakeChannel = {
+    id, type: o.type ?? 0, guild_id: guild, name, ...(o.parent ? { parent_id: o.parent } : {}),
+    permission_overwrites: o.hidden ? [{ id: guild, type: 0, allow: "0", deny: VIEW }] : [],
+  };
+  state.channels.set(id, c);
+  return c;
+}
+
+export const callsTo = (method: string, path: RegExp | string) =>
+  state.calls.filter((c) => c.method === method && (typeof path === "string" ? c.url.pathname === path : path.test(c.url.pathname)));
+
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+const empty = () => new Response(null, { status: 204 });
+
+/** One connection to the fake Gateway: the test plays Discord's side. */
+export class GatewaySocket {
+  received: any[] = [];
+  closed: number | null = null;
+  constructor(
+    readonly url: URL,
+    readonly server: WebSocket,
+  ) {
+    server.accept();
+    server.addEventListener("message", (e) => this.received.push(JSON.parse(e.data as string)));
+    server.addEventListener("close", (e) => {
+      this.closed = e.code;
+    });
+  }
+  send(p: unknown): void {
+    this.server.send(JSON.stringify(p));
+  }
+}
+
+async function nest(method: string, url: URL, body: any, headers: Headers): Promise<Response> {
+  const p = url.pathname;
+  if (p === "/.well-known/jwks.json") return json({ keys: [{ ...JSON.parse(env.TEST_NEST_PUBLIC_KEY), kid: "k1" }] });
+  if (headers.get("authorization") !== `Bearer ${env.NEST_CLIENT_TOKEN}`) return json({ error: { code: "unauthorized", message: "", retryable: false } }, 401);
+  const key = headers.get("idempotency-key");
+  if (method === "POST" && p === "/v1/sandboxes") {
+    const id = (key && state.idem.get(key)) || next("sbx_");
+    if (key) state.idem.set(key, id);
+    return json({ sandbox: id, state: "placing" }, 201);
+  }
+  if (method === "POST" && p === "/v1/agents") {
+    const id = (key && state.idem.get(key)) || next("agt_");
+    if (key) state.idem.set(key, id);
+    const a = { agent: id, owner: CLIENT, client: CLIENT, labels: body.labels, template: body.template, ...(body.sandbox ? { sandbox: body.sandbox } : {}) };
+    state.agents.set(id, a);
+    return json({ ...a, state: "starting" }, 201);
+  }
+  let m = /^\/v1\/agents\/([^/]+)$/.exec(p);
+  if (method === "GET" && m) {
+    const a = state.agents.get(m[1]!);
+    return a ? json(a) : json({ error: { code: "unknown_agent", message: "", retryable: false } }, 404);
+  }
+  m = /^\/v1\/agents\/([^/]+)\/(inbox|stop|interrupt|asks\/[^/]+\/answer)$/.exec(p);
+  if (method === "POST" && m) {
+    if (!state.agents.has(m[1]!)) return json({ error: { code: "unknown_agent", message: "", retryable: false } }, 404);
+    return json({ ok: true });
+  }
+  if (method === "PUT" && p.startsWith("/v1/catalog/")) return json({ ok: true });
+  if (method === "PUT" && p === "/v1/clients/self/webhook") return json({ webhook: body.url, secret: "whsec_new" });
+  return json({ error: { code: "not_found", message: p, retryable: false } }, 404);
+}
+
+async function discord(method: string, url: URL, body: any): Promise<Response> {
+  const p = url.pathname.replace(/^\/api\/v10/, "");
+  let m: RegExpExecArray | null;
+  if ((m = /^\/channels\/(\d+)$/.exec(p)) && method === "GET") {
+    const c = state.channels.get(m[1]!);
+    return c ? json(c) : json({ code: 10003, message: "Unknown Channel" }, 404);
+  }
+  if ((m = /^\/channels\/(\d+)\/webhooks$/.exec(p))) {
+    if (method === "GET") return json([{ id: "77", application_id: "someone-else" }]);
+    return json({ id: next("8"), token: next("tok"), application_id: APP_ID, channel_id: m[1] });
+  }
+  if ((m = /^\/channels\/(\d+)\/messages$/.exec(p)) && method === "GET") return json(state.history.get(m[1]!) ?? []);
+  if (/^\/channels\/\d+\/messages\/\d+\/reactions\/.+\/@me$/.test(p) && method === "PUT") return empty();
+  if ((m = /^\/webhooks\/(\d+)\/([^/]+)$/.exec(p)) && method === "POST") {
+    const fail = state.failExecute.shift();
+    if (fail) return json({ code: fail.code ?? 0, message: "nope", ...(fail.retry_after !== undefined ? { retry_after: fail.retry_after } : {}) }, fail.status);
+    return json({ id: next("5"), channel_id: url.searchParams.get("thread_id") ?? "", content: body.content, webhook_id: m[1], author: { id: m[1], username: body.username } });
+  }
+  if (/^\/webhooks\/\d+\/[^/]+\/messages\/@original$/.test(p) && method === "PATCH") return json({ id: "1" });
+  if ((m = /^\/guilds\/(\d+)\/roles$/.exec(p))) {
+    if (method === "POST") return json({ id: next("3"), name: body.name });
+    return json([{ id: m[1], permissions: VIEW }]);
+  }
+  if (/^\/guilds\/\d+\/roles\/\d+$/.test(p) && method === "DELETE") return empty();
+  if ((m = /^\/guilds\/(\d+)$/.exec(p))) return json({ id: m[1], name: "Test Server" });
+  if ((m = /^\/guilds\/(\d+)\/channels$/.exec(p))) return json([...state.channels.values()].filter((c) => c.guild_id === m![1]));
+  if (/^\/applications\/\d+\/commands$/.test(p) && method === "PUT") return json(body);
+  return json({ code: 0, message: `fake has no ${method} ${p}` }, 404);
+}
+
+export function install(): void {
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = new Request(input as RequestInfo, init);
+    const url = new URL(req.url);
+    const text = req.method === "GET" || req.method === "HEAD" ? "" : await req.text();
+    let body: any = null;
+    try {
+      body = text ? JSON.parse(text) : null;
+    } catch {
+      body = text;
+    }
+    state.calls.push({ method: req.method, url, body, headers: req.headers });
+    if (url.host === "nest.test") return nest(req.method, url, body, req.headers);
+    if (url.host === "discord.com") return discord(req.method, url, body);
+    if (url.host.endsWith("discord.gg") && req.headers.get("upgrade") === "websocket") {
+      const pair = new WebSocketPair();
+      state.gateway.push(new GatewaySocket(url, pair[1]));
+      return new Response(null, { status: 101, webSocket: pair[0] });
+    }
+    throw new Error(`no fake for ${req.method} ${url}`);
+  }) as typeof fetch;
+}
+
+const b64url = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const b64urlJson = (v: unknown) => b64url(new TextEncoder().encode(JSON.stringify(v)));
+const hex = (b: ArrayBuffer) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
+
+/** An interaction as Discord sends it, signed. */
+export async function interact(body: unknown, o: { badSignature?: boolean } = {}): Promise<Response> {
+  const { SELF } = await import("cloudflare:test");
+  const text = JSON.stringify(body);
+  const ts = String(Math.floor(Date.now() / 1000));
+  const key = await crypto.subtle.importKey("jwk", JSON.parse(env.TEST_DISCORD_PRIVATE_KEY), { name: "Ed25519" }, false, ["sign"]);
+  let sig = hex(await crypto.subtle.sign({ name: "Ed25519" }, key, new TextEncoder().encode(ts + text)));
+  if (o.badSignature) sig = sig.replace(/^./, (c) => (c === "0" ? "1" : "0"));
+  return SELF.fetch(`${BOT}/interactions`, { method: "POST", body: text, headers: { "x-signature-ed25519": sig, "x-signature-timestamp": ts } });
+}
+
+export const member = (id: string, username: string, permissions = "0") => ({ user: { id, username }, permissions });
+
+/** `/agent <sub> …` in `guild`, from `who`. */
+export function command(guild: string, channelId: string, who: ReturnType<typeof member>, sub: string, options: Record<string, string> = {}) {
+  return interact({
+    type: 2, id: next("i"), token: next("itok"), application_id: APP_ID, guild_id: guild, channel_id: channelId, member: who,
+    data: { name: "agent", options: [{ type: 1, name: sub, options: Object.entries(options).map(([name, value]) => ({ name, type: 3, value })) }] },
+  });
+}
+
+/** One of nest's events, POSTed to /hooks/nest signed as nest signs it. */
+export async function nestEvent(event: Record<string, unknown>): Promise<Response> {
+  const { SELF } = await import("cloudflare:test");
+  const body = JSON.stringify(event);
+  const t = Date.now();
+  return SELF.fetch(`${BOT}/hooks/nest`, { method: "POST", body, headers: { "nest-signature": `t=${t},v1=${await signWebhook(env.NEST_WEBHOOK_SECRET!, t, body)}` } });
+}
+
+/** A Nest-Identity token for the bot's MCP server. */
+export async function identity(claims: Record<string, unknown>): Promise<string> {
+  const now = Math.floor(Date.now() / 1000);
+  const h = b64urlJson({ alg: "EdDSA", kid: "k1", typ: "JWT" });
+  const p = b64urlJson({ iss: NEST, aud: `${BOT}/mcp`, iat: now, exp: now + 300, owner: CLIENT, client: CLIENT, ...claims });
+  const key = await crypto.subtle.importKey("jwk", JSON.parse(env.TEST_NEST_PRIVATE_KEY), { name: "Ed25519" }, false, ["sign"]);
+  return `${h}.${p}.${b64url(new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, key, new TextEncoder().encode(`${h}.${p}`))))}`;
+}
+
+export async function mcp(token: string, method: string, params: Record<string, unknown> = {}): Promise<Response> {
+  const { SELF } = await import("cloudflare:test");
+  return SELF.fetch(`${BOT}/mcp`, { method: "POST", headers: { "nest-identity": token, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+}

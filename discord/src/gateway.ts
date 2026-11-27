@@ -1,0 +1,305 @@
+// GatewayDO: the app's one Discord Gateway connection, for every guild the bot is in. It does the IO for
+// GatewayCore (src/gateway-core.ts): the socket, the heartbeat timer, and the session it persists so a
+// restart (a deploy, an eviction) resumes and misses nothing. Each dispatch an agent could care about goes
+// to its guild's GuildDO, in order per guild. A watchdog alarm reconnects whenever the socket is gone.
+
+import { DurableObject } from "cloudflare:workers";
+import type { Message } from "./discord";
+import { type Env, guild } from "./env";
+import { type Action, GatewayCore, NO_SESSION, type Payload, RESUME_CLOSE, type Session } from "./gateway-core";
+
+/** The watchdog's period: it reconnects a lost socket within this. */
+export const WATCHDOG_MS = 30_000;
+/** How often the sequence number is persisted while events flow (on top of every new session). */
+const SEQ_PERSIST_MS = 10_000;
+
+export interface GatewayStatus {
+  enabled: boolean;
+  connected: boolean;
+  fatal: string | null;
+  session: boolean;
+  seq: number | null;
+  failures: number;
+  lastEventMs: number | null;
+  botUserId: string | null;
+}
+
+/** The fields of a message the app reads, so each RPC to a guild carries no more. */
+export function trimMessage(m: Message, depth = 0): Message {
+  return {
+    id: m.id,
+    channel_id: m.channel_id,
+    ...(m.guild_id ? { guild_id: m.guild_id } : {}),
+    author: { id: m.author.id, username: m.author.username, global_name: m.author.global_name ?? null, ...(m.author.bot ? { bot: true } : {}) },
+    ...(m.member?.nick ? { member: { nick: m.member.nick } } : {}),
+    content: m.content ?? "",
+    ...(m.webhook_id ? { webhook_id: m.webhook_id } : {}),
+    mention_roles: m.mention_roles ?? [],
+    attachments: (m.attachments ?? []).map((a) => ({ id: a.id, filename: a.filename, url: a.url, ...(a.content_type ? { content_type: a.content_type } : {}), ...(a.size ? { size: a.size } : {}) })),
+    ...(m.message_reference ? { message_reference: m.message_reference } : {}),
+    ...(depth === 0 && m.referenced_message ? { referenced_message: trimMessage(m.referenced_message, 1) } : {}),
+  };
+}
+
+/**
+ * Whether a message could be for an agent: it pings a role, or it replies to a webhook's message. The
+ * guild decides whether the role or the webhook is an agent's; everything else never leaves this object.
+ */
+export function mayConcernAgents(m: Message, botUserId: string | null): boolean {
+  if (!m.guild_id || m.author?.id === botUserId) return false;
+  return (m.mention_roles?.length ?? 0) > 0 || !!m.referenced_message?.webhook_id;
+}
+
+export class GatewayDO extends DurableObject<Env> {
+  private core: GatewayCore | null = null;
+  private ws: WebSocket | null = null;
+  private connecting = false;
+  private heartbeat: ReturnType<typeof setTimeout> | null = null;
+  private pending: ReturnType<typeof setTimeout> | null = null;
+  private enabled = false;
+  private fatal: string | null = null;
+  private botUserId: string | null = null;
+  private lastSeqWrite = 0;
+  private lastEventMs: number | null = null;
+  /** Each guild's deliveries, chained so they arrive in the gateway's order. */
+  private chains = new Map<string, Promise<void>>();
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      this.enabled = (await ctx.storage.get<boolean>("enabled")) ?? false;
+      this.fatal = (await ctx.storage.get<string>("fatal")) ?? null;
+      this.botUserId = (await ctx.storage.get<string>("bot_user")) ?? null;
+    });
+  }
+
+  private async coreOf(): Promise<GatewayCore | null> {
+    if (this.core) return this.core;
+    if (!this.env.DISCORD_BOT_TOKEN) return null;
+    const session = (await this.ctx.storage.get<Session>("session")) ?? NO_SESSION;
+    this.core = new GatewayCore({ token: this.env.DISCORD_BOT_TOKEN }, session);
+    return this.core;
+  }
+
+  /** Turn the connection on (and clear a fatal stop): from /admin/setup or /admin/gateway/start. */
+  async start(): Promise<GatewayStatus> {
+    this.enabled = true;
+    this.fatal = null;
+    await this.ctx.storage.put("enabled", true);
+    await this.ctx.storage.delete("fatal");
+    await this.ctx.storage.setAlarm(Date.now() + WATCHDOG_MS);
+    await this.ensure();
+    return this.status();
+  }
+
+  async stop(): Promise<GatewayStatus> {
+    this.enabled = false;
+    await this.ctx.storage.put("enabled", false);
+    await this.ctx.storage.deleteAlarm();
+    this.drop(1000);
+    return this.status();
+  }
+
+  status(): GatewayStatus {
+    return {
+      enabled: this.enabled,
+      connected: this.ws !== null,
+      fatal: this.fatal,
+      session: !!this.core?.session.sessionId,
+      seq: this.core?.session.seq ?? null,
+      failures: this.core?.failures ?? 0,
+      lastEventMs: this.lastEventMs,
+      botUserId: this.botUserId,
+    };
+  }
+
+  /** Connect if the connection should be up and isn't (the watchdog, the cron, a start). */
+  async ensure(): Promise<void> {
+    if (!this.enabled || this.fatal || this.ws || this.connecting || this.pending) return;
+    const core = await this.coreOf();
+    if (!core) return;
+    await this.openSocket(core.connectUrl());
+  }
+
+  override async alarm(): Promise<void> {
+    if (!this.enabled) return;
+    await this.ensure();
+    if (this.core) await this.persist();
+    await this.ctx.storage.setAlarm(Date.now() + WATCHDOG_MS);
+  }
+
+  private async persist(): Promise<void> {
+    if (!this.core) return;
+    this.lastSeqWrite = Date.now();
+    await this.ctx.storage.put("session", this.core.session);
+  }
+
+  private async openSocket(url: string): Promise<void> {
+    const core = await this.coreOf();
+    if (!core) return;
+    this.connecting = true;
+    let ws: WebSocket | null = null;
+    try {
+      // Workers open an outbound WebSocket with a fetch upgrade, on the https scheme.
+      const res = await fetch(url.replace(/^wss:/, "https:"), { headers: { upgrade: "websocket" } });
+      ws = res.webSocket;
+      if (!ws) throw new Error(`gateway answered ${res.status} without a socket`);
+      ws.accept();
+    } catch (e) {
+      console.error("gateway connect failed", String(e));
+      this.connecting = false;
+      this.apply(core.step({ kind: "closed", code: 1006 }));
+      return;
+    }
+    this.connecting = false;
+    this.ws = ws;
+    core.opened();
+    const socket = ws;
+    socket.addEventListener("message", (e) => this.onFrame(socket, e.data));
+    socket.addEventListener("close", (e) => this.onClose(socket, e.code));
+    socket.addEventListener("error", () => this.onClose(socket, 1006));
+  }
+
+  private onFrame(socket: WebSocket, data: unknown): void {
+    if (socket !== this.ws || !this.core) return;
+    let payload: Payload;
+    try {
+      payload = JSON.parse(typeof data === "string" ? data : new TextDecoder().decode(data as ArrayBuffer)) as Payload;
+    } catch {
+      return;
+    }
+    this.apply(this.core.step({ kind: "frame", payload }));
+    if (payload.op === 0 && Date.now() - this.lastSeqWrite > SEQ_PERSIST_MS) void this.persist();
+  }
+
+  private onClose(socket: WebSocket, code: number): void {
+    if (socket !== this.ws || !this.core) return;
+    this.ws = null;
+    this.clearHeartbeat();
+    console.log("gateway closed", code);
+    this.apply(this.core.step({ kind: "closed", code }));
+  }
+
+  private clearHeartbeat(): void {
+    if (this.heartbeat) clearTimeout(this.heartbeat);
+    this.heartbeat = null;
+  }
+
+  /** Close the socket we hold, if any, without feeding its close back to the core. */
+  private drop(code: number): void {
+    const ws = this.ws;
+    this.ws = null;
+    this.clearHeartbeat();
+    if (this.pending) clearTimeout(this.pending);
+    this.pending = null;
+    if (ws) {
+      try {
+        ws.close(code, "reconnecting");
+      } catch {
+        // already closed
+      }
+    }
+  }
+
+  private apply(actions: Action[]): void {
+    for (const a of actions) {
+      switch (a.kind) {
+        case "send":
+          try {
+            this.ws?.send(JSON.stringify(a.payload));
+          } catch (e) {
+            console.error("gateway send failed", String(e));
+          }
+          break;
+        case "heartbeat_in":
+          this.clearHeartbeat();
+          this.heartbeat = setTimeout(() => {
+            this.heartbeat = null;
+            if (this.core && this.ws) this.apply(this.core.step({ kind: "heartbeat_due" }));
+          }, a.ms);
+          break;
+        case "dispatch":
+          this.lastEventMs = Date.now();
+          this.route(a.t, a.d);
+          break;
+        case "reconnect":
+          this.drop(RESUME_CLOSE);
+          if (!this.enabled) break;
+          this.pending = setTimeout(() => {
+            this.pending = null;
+            void this.openSocket(a.url);
+          }, a.delayMs);
+          break;
+        case "fatal":
+          console.error("gateway stopped:", a.reason);
+          this.fatal = a.reason;
+          void this.ctx.storage.put("fatal", a.reason);
+          this.drop(1000);
+          break;
+        case "persist":
+          void this.persist();
+          break;
+      }
+    }
+  }
+
+  /** Hand `fn` to a guild's chain, so its deliveries keep the gateway's order. A failure is logged, not retried. */
+  private toGuild(id: string, fn: (g: ReturnType<typeof guild>) => Promise<unknown>): void {
+    const prev = this.chains.get(id) ?? Promise.resolve();
+    const next = prev.then(() => fn(guild(this.env, id))).then(
+      () => undefined,
+      (e) => console.error("guild delivery failed", id, String(e)),
+    );
+    this.chains.set(id, next);
+    void next.then(() => {
+      if (this.chains.get(id) === next) this.chains.delete(id);
+    });
+  }
+
+  private route(t: string, d: unknown): void {
+    const o = d as Record<string, unknown>;
+    switch (t) {
+      case "READY": {
+        const user = o.user as { id?: string } | undefined;
+        if (user?.id && user.id !== this.botUserId) {
+          this.botUserId = user.id;
+          void this.ctx.storage.put("bot_user", user.id);
+        }
+        break;
+      }
+      case "GUILD_CREATE":
+        if (typeof o.id === "string" && typeof o.name === "string") {
+          const name = o.name;
+          this.toGuild(o.id, (g) => g.noteGuild(o.id as string, name));
+        }
+        break;
+      case "GUILD_DELETE":
+        // `unavailable` means an outage, not a removal.
+        if (typeof o.id === "string" && o.unavailable !== true) this.toGuild(o.id, (g) => g.removedFromGuild(o.id as string));
+        break;
+      case "MESSAGE_CREATE": {
+        const m = d as Message;
+        if (!mayConcernAgents(m, this.botUserId)) break;
+        const msg = trimMessage(m);
+        this.toGuild(m.guild_id!, (g) => g.onMessage(m.guild_id!, msg));
+        break;
+      }
+      case "CHANNEL_DELETE":
+      case "THREAD_DELETE":
+        if (typeof o.guild_id === "string" && typeof o.id === "string") this.toGuild(o.guild_id, (g) => g.forgetChannel(o.guild_id as string, o.id as string));
+        break;
+      case "CHANNEL_UPDATE":
+        if (typeof o.guild_id === "string" && typeof o.id === "string") this.toGuild(o.guild_id, (g) => g.forgetChannel(o.guild_id as string, o.id as string, false));
+        break;
+      case "GUILD_ROLE_DELETE":
+        if (typeof o.guild_id === "string" && typeof o.role_id === "string") this.toGuild(o.guild_id, (g) => g.roleDeleted(o.guild_id as string, o.role_id as string));
+        break;
+      case "GUILD_ROLE_UPDATE":
+        // The @everyone role's permissions decide which channels agents may reach.
+        if (typeof o.guild_id === "string") this.toGuild(o.guild_id, (g) => g.forgetPermissions(o.guild_id as string));
+        break;
+      default:
+        break;
+    }
+  }
+}

@@ -1,0 +1,799 @@
+// GuildDO: one Discord server's agents. It holds which agents live here (each a nest agent, a mentionable
+// role and a webhook identity), routes the gateway's messages to the agents they ping or reply to, and
+// posts what agents say back through the channel's webhook, as the agent. Every side effect on nest or
+// Discord goes through a durable outbox (`jobs`) run by the alarm, retried with backoff and Discord's
+// rate-limit waits, so a message or a reply survives an eviction, a deploy or an outage on either side.
+
+import { DurableObject } from "cloudflare:workers";
+import { PREBUILT, templateName } from "./catalog";
+import { type Channel, type Discord, DiscordError, discordFrom, ERR, everyoneCanView, type Message, PERM, TEXT_TYPES, THREAD_TYPES } from "./discord";
+import { directory, type Env } from "./env";
+import { agentLabel, allowedMentions, avatarProblem, inboxText, isSilent, nameProblem, readableMentions, roleMentions, senderLabel, splitMessage } from "./format";
+import { APP_LABEL } from "./identity";
+import { type Nest, NestError, nestFrom } from "./nest";
+import type { NestEvent } from "./nest-webhook";
+
+/** Live agents a guild may have at once (nest's grant bounds the whole app too). */
+export const MAX_AGENTS = 10;
+/** Agent-to-agent pings relayed in a row before a human has to speak again. */
+export const MAX_HOPS = 3;
+/** Attempts of a job before it's given up (about an hour of backoff). */
+const MAX_ATTEMPTS = 12;
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
+/** How long a channel's or the @everyone role's permissions are trusted from cache. */
+const CACHE_MS = HOUR;
+
+export type AgentState = "spawning" | "live" | "ending";
+
+export type AgentRow = {
+  name: string;
+  template: string;
+  spawn_key: string;
+  state: AgentState;
+  agent_id: string | null;
+  sandbox_id: string | null;
+  role_id: string | null;
+  avatar_url: string | null;
+  /** Where the latest message to it came from: its replies go there. */
+  reply_channel: string | null;
+  /** Agent-to-agent hops behind the latest message to it (0: a person's). */
+  depth: number;
+  created_by: string;
+  created_by_name: string;
+  created_ms: number;
+};
+
+type ChannelRow = {
+  channel_id: string;
+  guild_id: string | null;
+  parent_id: string | null;
+  name: string | null;
+  type: number;
+  overwrites: string;
+  fetched_ms: number;
+};
+
+interface Interaction {
+  app: string;
+  token: string;
+}
+
+export type Job =
+  | { kind: "spawn"; name: string; spawner: { id: string; username: string }; instructions: string | null; channel_id: string; interaction: Interaction | null }
+  | { kind: "inbox"; agent_id: string; message: Message; from_agent: string | null }
+  | {
+      kind: "post";
+      agent_id: string;
+      name: string;
+      avatar_url: string | null;
+      channel_id: string;
+      content: string;
+      depth: number;
+      /** A note from the app (an error, a departure): pings nobody and is never relayed. */
+      notice?: boolean;
+      components?: unknown[];
+      sent: number;
+      posted: string[];
+    }
+  | { kind: "end"; agent_id: string | null; sandbox_id: string | null; name: string; role_id: string | null; by: string; interaction: Interaction | null }
+  | { kind: "delete_role"; role_id: string }
+  | { kind: "followup"; interaction: Interaction; content: string };
+
+/** A failure that won't get better by retrying. */
+class Permanent extends Error {}
+/** A failure to retry soon, whatever the attempt count says. */
+class Retry extends Error {}
+
+export type SpawnRequest = {
+  template: string;
+  name: string;
+  avatar_url: string | null;
+  instructions: string | null;
+  user: { id: string; username: string };
+  channel_id: string;
+  interaction: Interaction | null;
+};
+
+/** A tool's outcome; `result` is JSON text (what crosses the RPC is plain data). */
+export type McpOutcome = { forbidden: true } | { error: string } | { result: string };
+type ToolOutcome = { error: string } | { result: unknown };
+
+const backoff = (attempts: number) => Math.min(2_000 * 2 ** Math.max(0, attempts - 1), 5 * 60_000);
+
+export class GuildDO extends DurableObject<Env> {
+  private readonly sql: SqlStorage;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS agents (
+        name TEXT PRIMARY KEY COLLATE NOCASE, template TEXT NOT NULL, spawn_key TEXT NOT NULL, state TEXT NOT NULL,
+        agent_id TEXT UNIQUE, sandbox_id TEXT, role_id TEXT, avatar_url TEXT, reply_channel TEXT,
+        depth INTEGER NOT NULL DEFAULT 0, created_by TEXT NOT NULL, created_by_name TEXT NOT NULL, created_ms INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS webhooks (channel_id TEXT PRIMARY KEY, webhook_id TEXT NOT NULL UNIQUE, token TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS channels (
+        channel_id TEXT PRIMARY KEY, guild_id TEXT, parent_id TEXT, name TEXT, type INTEGER NOT NULL,
+        overwrites TEXT NOT NULL, fetched_ms INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS posted (message_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, ms INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS seen (event_id TEXT PRIMARY KEY, ms INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS mcp_calls (key TEXT PRIMARY KEY, result TEXT NOT NULL, ms INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS jobs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT UNIQUE, kind TEXT NOT NULL, payload TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0, due_ms INTEGER NOT NULL, last_error TEXT);
+    `);
+  }
+
+  // ---- state ----
+
+  private meta(key: string): string | null {
+    return this.sql.exec<{ value: string }>("SELECT value FROM meta WHERE key = ?", key).toArray()[0]?.value ?? null;
+  }
+
+  private setMeta(key: string, value: string | null): void {
+    if (value === null) this.sql.exec("DELETE FROM meta WHERE key = ?", key);
+    else this.sql.exec("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", key, value);
+  }
+
+  /** Every RPC names its guild: the object learns its own id from the first. */
+  private bind(guildId: string): void {
+    const known = this.meta("guild");
+    if (known === null) this.setMeta("guild", guildId);
+    else if (known !== guildId) throw new Error(`GuildDO for ${known} called for ${guildId}`);
+  }
+
+  private guildId(): string {
+    const g = this.meta("guild");
+    if (!g) throw new Permanent("guild not bound");
+    return g;
+  }
+
+  private agentByName(name: string): AgentRow | undefined {
+    return this.sql.exec<AgentRow>("SELECT * FROM agents WHERE name = ?", name).toArray()[0];
+  }
+
+  private agentById(agentId: string): AgentRow | undefined {
+    return this.sql.exec<AgentRow>("SELECT * FROM agents WHERE agent_id = ?", agentId).toArray()[0];
+  }
+
+  /** Agents that can take messages: created in nest and not being ended. */
+  private liveAgents(): AgentRow[] {
+    return this.sql.exec<AgentRow>("SELECT * FROM agents WHERE state = 'live' AND agent_id IS NOT NULL ORDER BY created_ms").toArray();
+  }
+
+  private isOurWebhook(webhookId: string): boolean {
+    return this.sql.exec("SELECT 1 FROM webhooks WHERE webhook_id = ?", webhookId).toArray().length > 0;
+  }
+
+  private nest(): Nest {
+    const n = nestFrom(this.env);
+    if (!n) throw new Retry("NEST_CLIENT_TOKEN isn't set");
+    return n;
+  }
+
+  private discord(): Discord {
+    const d = discordFrom(this.env);
+    if (!d) throw new Retry("DISCORD_BOT_TOKEN isn't set");
+    return d;
+  }
+
+  private labels(name: string): Record<string, string> {
+    return { app: APP_LABEL, guild: this.guildId(), name };
+  }
+
+  // ---- the outbox ----
+
+  private async enqueue(job: Job, key: string | null = null, delayMs = 0): Promise<void> {
+    const due = Date.now() + delayMs;
+    this.sql.exec("INSERT INTO jobs (key, kind, payload, due_ms) VALUES (?, ?, ?, ?) ON CONFLICT (key) DO NOTHING", key, job.kind, JSON.stringify(job), due);
+    const alarm = await this.ctx.storage.getAlarm();
+    if (alarm === null || alarm > due) await this.ctx.storage.setAlarm(due);
+  }
+
+  private async arm(): Promise<void> {
+    const next = this.sql.exec<{ d: number | null }>("SELECT MIN(due_ms) AS d FROM jobs").one().d;
+    if (next !== null) await this.ctx.storage.setAlarm(Math.max(next, Date.now()));
+  }
+
+  override async alarm(): Promise<void> {
+    const now = Date.now();
+    const jobs = this.sql.exec<{ id: number; payload: string; attempts: number }>("SELECT id, payload, attempts FROM jobs WHERE due_ms <= ? ORDER BY id LIMIT 25", now).toArray();
+    for (const j of jobs) await this.runJob(j.id, JSON.parse(j.payload) as Job, j.attempts);
+    this.prune(now);
+    await this.arm();
+  }
+
+  private async runJob(id: number, job: Job, attempts: number): Promise<void> {
+    try {
+      await this.run(id, job);
+      this.sql.exec("DELETE FROM jobs WHERE id = ?", id);
+    } catch (e) {
+      const permanent = e instanceof Permanent || ((e instanceof DiscordError || e instanceof NestError) && e.permanent);
+      const n = attempts + 1;
+      if (permanent || (n >= MAX_ATTEMPTS && !(e instanceof Retry))) {
+        console.error(`job ${job.kind} given up`, String(e));
+        this.sql.exec("DELETE FROM jobs WHERE id = ?", id);
+        try {
+          await this.failed(job, e);
+        } catch (f) {
+          console.error("failure handling failed", String(f));
+        }
+        return;
+      }
+      const wait = e instanceof DiscordError && e.retryAfterMs !== null ? e.retryAfterMs : backoff(n);
+      this.sql.exec("UPDATE jobs SET attempts = ?, due_ms = ?, last_error = ? WHERE id = ?", n, Date.now() + wait, String(e).slice(0, 500), id);
+    }
+  }
+
+  private progress(id: number, job: Job): void {
+    this.sql.exec("UPDATE jobs SET payload = ? WHERE id = ?", JSON.stringify(job), id);
+  }
+
+  private prune(now: number): void {
+    const last = Number(this.meta("pruned_ms") ?? 0);
+    if (now - last < HOUR) return;
+    this.setMeta("pruned_ms", String(now));
+    this.sql.exec("DELETE FROM posted WHERE ms < ?", now - 30 * DAY);
+    this.sql.exec("DELETE FROM seen WHERE ms < ?", now - 8 * DAY);
+    this.sql.exec("DELETE FROM mcp_calls WHERE ms < ?", now - DAY);
+    this.sql.exec("DELETE FROM channels WHERE fetched_ms < ?", now - DAY);
+  }
+
+  private async run(id: number, job: Job): Promise<void> {
+    switch (job.kind) {
+      case "spawn":
+        return this.runSpawn(job);
+      case "inbox":
+        return this.runInbox(job);
+      case "post":
+        return this.runPost(id, job);
+      case "end":
+        return this.runEnd(job);
+      case "delete_role":
+        try {
+          await this.discord().deleteRole(this.guildId(), job.role_id, "its nest agent ended");
+        } catch (e) {
+          if (!(e instanceof DiscordError && (e.code === ERR.UNKNOWN_ROLE || e.status === 404))) throw e;
+        }
+        return;
+      case "followup":
+        await this.discord().editOriginal(job.interaction.app, job.interaction.token, { content: job.content, allowed_mentions: { parse: [] } });
+        return;
+    }
+  }
+
+  /** A job given up: what's left is undone and whoever asked is told. */
+  private async failed(job: Job, e: unknown): Promise<void> {
+    if (job.kind !== "spawn") return;
+    const row = this.agentByName(job.name);
+    if (row && row.state === "spawning") {
+      this.sql.exec("DELETE FROM agents WHERE name = ?", job.name);
+      if (row.role_id) await this.enqueue({ kind: "delete_role", role_id: row.role_id });
+      if (row.agent_id) await this.enqueue({ kind: "end", agent_id: row.agent_id, sandbox_id: row.sandbox_id, name: row.name, role_id: null, by: "a failed spawn", interaction: null });
+      else if (row.sandbox_id) {
+        try {
+          await this.nest().destroySandbox(row.sandbox_id);
+        } catch {
+          // left to its idle TTL
+        }
+      }
+    }
+    if (job.interaction) await this.enqueue({ kind: "followup", interaction: job.interaction, content: `Couldn't spawn **${job.name}**: ${String(e instanceof Error ? e.message : e).slice(0, 300)}` });
+  }
+
+  // ---- spawning and ending ----
+
+  async spawn(guildId: string, r: SpawnRequest): Promise<{ ok: true } | { error: string }> {
+    this.bind(guildId);
+    const pre = PREBUILT[r.template];
+    if (!pre) return { error: `there's no agent template called ${r.template}` };
+    const bad = nameProblem(r.name) ?? (r.avatar_url ? avatarProblem(r.avatar_url) : null);
+    if (bad) return { error: bad };
+    if (r.instructions && r.instructions.length > 1500) return { error: "instructions are at most 1500 characters" };
+    if (this.agentByName(r.name)) return { error: `there's already an agent called ${r.name} here` };
+    const count = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM agents").one().n;
+    if (count >= MAX_AGENTS) return { error: `this server already has ${MAX_AGENTS} agents: end one first` };
+    this.sql.exec(
+      `INSERT INTO agents (name, template, spawn_key, state, avatar_url, reply_channel, depth, created_by, created_by_name, created_ms)
+       VALUES (?, ?, ?, 'spawning', ?, ?, 0, ?, ?, ?)`,
+      r.name, r.template, crypto.randomUUID(), r.avatar_url, r.channel_id, r.user.id, r.user.username, Date.now(),
+    );
+    await this.enqueue({ kind: "spawn", name: r.name, spawner: r.user, instructions: r.instructions, channel_id: r.channel_id, interaction: r.interaction });
+    return { ok: true };
+  }
+
+  private async guildName(): Promise<string> {
+    const known = this.meta("name");
+    if (known) return known;
+    const g = await this.discord().getGuild(this.guildId());
+    this.setMeta("name", g.name);
+    return g.name;
+  }
+
+  private async runSpawn(job: Extract<Job, { kind: "spawn" }>): Promise<void> {
+    let row = this.agentByName(job.name);
+    if (!row || row.state !== "spawning") return;
+    const pre = PREBUILT[row.template];
+    if (!pre) throw new Permanent(`unknown template ${row.template}`);
+    const guildId = this.guildId();
+    const nest = this.nest();
+    if (!row.role_id) {
+      const role = await this.discord().createRole(guildId, row.name, `nest agent spawned by ${job.spawner.username}`);
+      this.sql.exec("UPDATE agents SET role_id = ? WHERE name = ?", role.id, row.name);
+    }
+    row = this.agentByName(job.name)!;
+    if (pre.hands && !row.sandbox_id) {
+      const s = await nest.createSandbox({ labels: this.labels(row.name) }, `${row.spawn_key}/sandbox`);
+      this.sql.exec("UPDATE agents SET sandbox_id = ? WHERE name = ?", s.sandbox, row.name);
+      row = this.agentByName(job.name)!;
+    }
+    if (!row.agent_id) {
+      const a = await nest.createAgent(
+        { template: templateName(row.template), ...(row.sandbox_id ? { sandbox: row.sandbox_id } : {}), labels: this.labels(row.name), start: true },
+        `${row.spawn_key}/agent`,
+      );
+      this.sql.exec("UPDATE agents SET agent_id = ? WHERE name = ?", a.agent, row.name);
+      row = this.agentByName(job.name)!;
+    }
+    // Every retry records it again: a crash after the create mustn't leave nest's events unroutable.
+    await directory(this.env).record(row.agent_id!, guildId);
+    const where = (await this.channel(job.channel_id))?.name;
+    const intro = [
+      `You've joined the Discord server "${await this.guildName()}" as ${row.name}, a ${pre.title.toLowerCase()} agent.`,
+      `People reach you by pinging your role @${row.name} (<@&${row.role_id}>) or by replying to your messages.`,
+      `${job.spawner.username} (<@${job.spawner.id}>) spawned you${where ? ` in #${where}` : ""}${job.instructions ? `, with these instructions:\n${job.instructions}` : "."}`,
+      "Say hello there in a sentence or two.",
+    ].join("\n");
+    await nest.postInbox(row.agent_id!, intro, { from: senderLabel(job.spawner.username), requestId: `intro:${row.spawn_key}` });
+    this.sql.exec("UPDATE agents SET state = 'live' WHERE name = ? AND state = 'spawning'", row.name);
+    if (job.interaction) {
+      await this.enqueue({
+        kind: "followup",
+        interaction: job.interaction,
+        content: `**${row.name}** (${pre.title}) is here. Ping <@&${row.role_id}> or reply to its messages to talk to it.`,
+      });
+    }
+  }
+
+  async end(guildId: string, name: string, by: string, interaction: Interaction | null): Promise<{ ok: string } | { error: string }> {
+    this.bind(guildId);
+    const row = this.agentByName(name);
+    if (!row) return { error: `there's no agent called ${name} here` };
+    if (row.state === "ending") return { ok: `${row.name} is already leaving.` };
+    if (row.state === "spawning" && !row.agent_id) return { error: `${row.name} is still being spawned: try again in a moment` };
+    this.sql.exec("UPDATE agents SET state = 'ending' WHERE name = ?", row.name);
+    await this.enqueue({ kind: "end", agent_id: row.agent_id, sandbox_id: row.sandbox_id, name: row.name, role_id: row.role_id, by, interaction });
+    return { ok: `Ending **${row.name}**…` };
+  }
+
+  private async runEnd(job: Extract<Job, { kind: "end" }>): Promise<void> {
+    if (job.agent_id) {
+      try {
+        await this.nest().endAgent(job.agent_id, `ended from Discord by ${job.by}`);
+      } catch (e) {
+        if (!(e instanceof NestError && e.status === 404)) throw e;
+      }
+    }
+    this.sql.exec("DELETE FROM agents WHERE name = ? AND state = 'ending'", job.name);
+    if (job.role_id) await this.enqueue({ kind: "delete_role", role_id: job.role_id });
+    if (job.interaction) await this.enqueue({ kind: "followup", interaction: job.interaction, content: `**${job.name}** has left.` });
+  }
+
+  async interrupt(guildId: string, name: string): Promise<{ ok: string } | { error: string }> {
+    this.bind(guildId);
+    const row = this.agentByName(name);
+    if (!row?.agent_id || row.state !== "live") return { error: `there's no live agent called ${name} here` };
+    try {
+      await this.nest().interrupt(row.agent_id);
+    } catch (e) {
+      return { error: String(e instanceof Error ? e.message : e).slice(0, 300) };
+    }
+    return { ok: `Interrupted **${row.name}**.` };
+  }
+
+  list(guildId: string): AgentRow[] {
+    this.bind(guildId);
+    return this.sql.exec<AgentRow>("SELECT * FROM agents ORDER BY created_ms").toArray();
+  }
+
+  names(guildId: string, prefix: string): string[] {
+    this.bind(guildId);
+    return this.sql
+      .exec<{ name: string }>("SELECT name FROM agents WHERE name LIKE ? ESCAPE '\\' ORDER BY name LIMIT 25", `${prefix.replace(/[\\%_]/g, "\\$&")}%`)
+      .toArray()
+      .map((r) => r.name);
+  }
+
+  /**
+   * Answer an agent's ask from its Approve or Deny button. Whoever may: someone with Manage Server, or the
+   * person who spawned the agent.
+   */
+  async answerAsk(guildId: string, agentId: string, ask: string, approve: boolean, user: { id: string; permissions: string }): Promise<{ ok: string } | { error: string }> {
+    this.bind(guildId);
+    const row = this.agentById(agentId);
+    if (!row) return { error: "that agent isn't here any more" };
+    const perms = BigInt(user.permissions || "0");
+    if (!(perms & (PERM.MANAGE_GUILD | PERM.ADMINISTRATOR)) && user.id !== row.created_by) return { error: `only someone with Manage Server, or whoever spawned ${row.name}, can answer this` };
+    try {
+      await this.nest().answerAsk(agentId, ask, approve ? "approve" : "deny");
+    } catch (e) {
+      return { error: String(e instanceof Error ? e.message : e).slice(0, 300) };
+    }
+    return { ok: row.name };
+  }
+
+  // ---- gateway events ----
+
+  noteGuild(guildId: string, name: string): void {
+    this.bind(guildId);
+    this.setMeta("name", name);
+  }
+
+  /** The bot was removed: every agent here ends (its roles went with the bot's access). */
+  async removedFromGuild(guildId: string): Promise<void> {
+    this.bind(guildId);
+    for (const row of this.sql.exec<AgentRow>("SELECT * FROM agents WHERE state != 'ending'").toArray()) {
+      this.sql.exec("UPDATE agents SET state = 'ending' WHERE name = ?", row.name);
+      await this.enqueue({ kind: "end", agent_id: row.agent_id, sandbox_id: row.sandbox_id, name: row.name, role_id: null, by: "the bot's removal from the server", interaction: null });
+    }
+  }
+
+  forgetChannel(guildId: string, channelId: string, gone = true): void {
+    this.bind(guildId);
+    this.sql.exec("DELETE FROM channels WHERE channel_id = ?", channelId);
+    if (gone) this.sql.exec("DELETE FROM webhooks WHERE channel_id = ?", channelId);
+  }
+
+  forgetPermissions(guildId: string): void {
+    this.bind(guildId);
+    this.setMeta("everyone_perms_ms", null);
+  }
+
+  /** An agent's role was deleted by hand: pings can't reach it any more (replies to it still do). */
+  roleDeleted(guildId: string, roleId: string): void {
+    this.bind(guildId);
+    this.sql.exec("UPDATE agents SET role_id = NULL WHERE role_id = ?", roleId);
+  }
+
+  /**
+   * A message that pings a role or replies to a webhook's message (the gateway filters for those). Each
+   * live agent whose role it pings, or whose message it replies to, gets it in its inbox, and replies in
+   * its channel.
+   */
+  async onMessage(guildId: string, m: Message): Promise<number> {
+    this.bind(guildId);
+    if (m.author.bot || (m.webhook_id && this.isOurWebhook(m.webhook_id))) return 0;
+    const agents = this.liveAgents();
+    const targets = new Map<string, AgentRow>();
+    for (const a of agents) if (a.role_id && m.mention_roles?.includes(a.role_id)) targets.set(a.agent_id!, a);
+    const ref = m.referenced_message;
+    if (ref?.webhook_id && this.isOurWebhook(ref.webhook_id)) {
+      const by = this.sql.exec<{ agent_id: string }>("SELECT agent_id FROM posted WHERE message_id = ?", ref.id).toArray()[0];
+      const a = by && agents.find((x) => x.agent_id === by.agent_id);
+      if (a) targets.set(a.agent_id!, a);
+    }
+    for (const a of targets.values()) await this.deliver(a, m, null, 0);
+    return targets.size;
+  }
+
+  private async deliver(a: AgentRow, m: Message, fromAgent: string | null, depth: number): Promise<void> {
+    // A resumed gateway replays what came after its last persisted seq: each message reaches an agent once
+    // (nest dedups the post by its request id too).
+    const once = `msg:${m.id}:${a.agent_id}`;
+    if (this.sql.exec("SELECT 1 FROM seen WHERE event_id = ?", once).toArray().length) return;
+    this.sql.exec("INSERT INTO seen (event_id, ms) VALUES (?, ?)", once, Date.now());
+    this.sql.exec("UPDATE agents SET reply_channel = ?, depth = ? WHERE agent_id = ?", m.channel_id, depth, a.agent_id);
+    await this.enqueue({ kind: "inbox", agent_id: a.agent_id!, message: m, from_agent: fromAgent }, `inbox:${m.id}:${a.agent_id}`);
+  }
+
+  private async runInbox(job: Extract<Job, { kind: "inbox" }>): Promise<void> {
+    const row = this.agentById(job.agent_id);
+    if (!row || row.state === "ending") return;
+    const agents = this.liveAgents();
+    const m = job.message;
+    const ch = await this.channel(m.channel_id).catch(() => null);
+    const ref = m.referenced_message;
+    const repliedTo = ref
+      ? {
+          author: ref.webhook_id && this.isOurWebhook(ref.webhook_id) ? `${ref.author.username} (agent)` : (ref.author.global_name ?? ref.author.username),
+          content: readableMentions(ref.content, agents),
+        }
+      : null;
+    const text = inboxText(m, { channelName: ch?.name ?? null, agents, repliedTo, ...(job.from_agent ? { fromAgent: job.from_agent } : {}) });
+    try {
+      await this.nest().postInbox(job.agent_id, text, {
+        from: job.from_agent ? agentLabel(job.from_agent) : senderLabel(m.author.username),
+        requestId: `msg:${m.id}`,
+      });
+    } catch (e) {
+      // An agent that ended under us takes no more messages.
+      if (e instanceof NestError && e.status === 404) return;
+      throw e;
+    }
+  }
+
+  // ---- nest's events ----
+
+  async onNestEvent(guildId: string, e: NestEvent): Promise<void> {
+    this.bind(guildId);
+    if (this.sql.exec("SELECT 1 FROM seen WHERE event_id = ?", e.id).toArray().length) return;
+    this.sql.exec("INSERT INTO seen (event_id, ms) VALUES (?, ?)", e.id, Date.now());
+    const row = this.agentById(e.agent);
+    if (!row) return;
+    const key = `evt:${e.id}`;
+    switch (e.type) {
+      case "agent.turn_completed":
+        if (isSilent(e.text) || !row.reply_channel || row.state === "ending") return;
+        await this.enqueuePost(row, row.reply_channel, e.text!.trim(), row.depth + 1, key);
+        return;
+      case "agent.ask": {
+        if (!row.reply_channel) return;
+        const q = (e.question ?? "").replace(/```/g, "ʼʼʼ").slice(0, 1600);
+        const content = `🔐 **${row.name}** is waiting for approval:\n\`\`\`\n${q}\n\`\`\`\nSomeone with Manage Server, or <@${row.created_by}>, can answer.`;
+        const components = [
+          {
+            type: 1,
+            components: [
+              { type: 2, style: 3, label: "Approve", custom_id: `ask:y:${e.agent}:${e.ask}` },
+              { type: 2, style: 4, label: "Deny", custom_id: `ask:n:${e.agent}:${e.ask}` },
+            ],
+          },
+        ];
+        await this.enqueuePost(row, row.reply_channel, content, MAX_HOPS + 1, key, { notice: true, components });
+        return;
+      }
+      case "agent.error":
+        if (!row.reply_channel) return;
+        await this.enqueuePost(row, row.reply_channel, `⚠️ ${e.code ?? "error"}: ${(e.message ?? "").slice(0, 500)}`, MAX_HOPS + 1, key, { notice: true });
+        return;
+      case "agent.exited":
+        // Ended from here, the row went with the end; otherwise it ended itself or nest ended it.
+        this.sql.exec("DELETE FROM agents WHERE agent_id = ?", e.agent);
+        if (row.role_id) await this.enqueue({ kind: "delete_role", role_id: row.role_id });
+        if (row.reply_channel && row.state !== "ending") {
+          await this.enqueuePost(row, row.reply_channel, `*${row.name} has left${e.reason ? ` (${e.reason})` : ""}.*`, MAX_HOPS + 1, key, { notice: true });
+        }
+        return;
+    }
+  }
+
+  private async enqueuePost(row: AgentRow, channel: string, content: string, depth: number, key: string | null, o: { notice?: boolean; components?: unknown[] } = {}): Promise<void> {
+    await this.enqueue(
+      {
+        kind: "post", agent_id: row.agent_id!, name: row.name, avatar_url: row.avatar_url, channel_id: channel, content, depth,
+        ...(o.notice ? { notice: true } : {}), ...(o.components ? { components: o.components } : {}), sent: 0, posted: [],
+      },
+      key,
+    );
+  }
+
+  // ---- posting as an agent ----
+
+  private async channel(id: string): Promise<ChannelRow | null> {
+    const cached = this.sql.exec<ChannelRow>("SELECT * FROM channels WHERE channel_id = ?", id).toArray()[0];
+    if (cached && Date.now() - cached.fetched_ms < CACHE_MS) return cached;
+    let c: Channel;
+    try {
+      c = await this.discord().getChannel(id);
+    } catch (e) {
+      if (e instanceof DiscordError && e.permanent) return null;
+      throw e;
+    }
+    const row: ChannelRow = {
+      channel_id: c.id, guild_id: c.guild_id ?? null, parent_id: c.parent_id ?? null, name: c.name ?? null, type: c.type,
+      overwrites: JSON.stringify(c.permission_overwrites ?? []), fetched_ms: Date.now(),
+    };
+    this.sql.exec(
+      `INSERT INTO channels (channel_id, guild_id, parent_id, name, type, overwrites, fetched_ms) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (channel_id) DO UPDATE SET guild_id = excluded.guild_id, parent_id = excluded.parent_id, name = excluded.name,
+         type = excluded.type, overwrites = excluded.overwrites, fetched_ms = excluded.fetched_ms`,
+      row.channel_id, row.guild_id, row.parent_id, row.name, row.type, row.overwrites, row.fetched_ms,
+    );
+    return row;
+  }
+
+  private async everyonePerms(): Promise<bigint> {
+    const at = Number(this.meta("everyone_perms_ms") ?? 0);
+    const cached = this.meta("everyone_perms");
+    if (cached !== null && Date.now() - at < CACHE_MS) return BigInt(cached);
+    const g = this.guildId();
+    const everyone = (await this.discord().guildRoles(g)).find((r) => r.id === g);
+    const perms = everyone?.permissions ?? "0";
+    this.setMeta("everyone_perms", perms);
+    this.setMeta("everyone_perms_ms", String(Date.now()));
+    return BigInt(perms);
+  }
+
+  /**
+   * Whether an agent may read or post in a channel: it must be in this guild, and either be where the
+   * agent was last talked to, or be one everyone in the server can see. So nobody can use an agent to read
+   * a private channel they aren't in.
+   */
+  private async reachable(row: AgentRow, channelId: string): Promise<ChannelRow | string> {
+    const ch = await this.channel(channelId);
+    if (!ch || ch.guild_id !== this.guildId()) return "that isn't a channel of this server (or the bot can't see it)";
+    if (!TEXT_TYPES.has(ch.type)) return "that isn't a text channel";
+    if (channelId === row.reply_channel) return ch;
+    if (ch.type === 12) return "that's a private thread you weren't talked to in";
+    const base = THREAD_TYPES.has(ch.type) && ch.parent_id ? await this.channel(ch.parent_id) : ch;
+    if (!base) return "that channel's parent is gone";
+    const visible = everyoneCanView(this.guildId(), await this.everyonePerms(), { id: base.channel_id, type: base.type, permission_overwrites: JSON.parse(base.overwrites) });
+    return visible ? ch : "that channel isn't public, and you weren't talked to there";
+  }
+
+  /** The app's webhook for a channel (a thread's is its parent's), made the first time. */
+  private async webhookFor(channelId: string): Promise<{ hook: { id: string; token: string }; threadId?: string }> {
+    const ch = await this.channel(channelId);
+    if (!ch) throw new Permanent(`channel ${channelId} is gone or hidden from the bot`);
+    if (ch.type === 15) throw new Permanent("a forum takes messages only in its posts (threads)");
+    const thread = THREAD_TYPES.has(ch.type);
+    const target = thread ? ch.parent_id : ch.channel_id;
+    if (!target) throw new Permanent(`thread ${channelId} has no parent`);
+    const known = this.sql.exec<{ webhook_id: string; token: string }>("SELECT webhook_id, token FROM webhooks WHERE channel_id = ?", target).toArray()[0];
+    const out = (hook: { id: string; token: string }) => ({ hook, ...(thread ? { threadId: channelId } : {}) });
+    if (known) return out({ id: known.webhook_id, token: known.token });
+    const d = this.discord();
+    const existing = (await d.channelWebhooks(target)).find((w) => w.application_id === this.env.DISCORD_APPLICATION_ID && w.token);
+    const hook = existing ?? (await d.createWebhook(target, "nest agents"));
+    if (!hook.token) throw new Permanent("Discord gave the webhook no token");
+    this.sql.exec(
+      "INSERT INTO webhooks (channel_id, webhook_id, token) VALUES (?, ?, ?) ON CONFLICT (channel_id) DO UPDATE SET webhook_id = excluded.webhook_id, token = excluded.token",
+      target, hook.id, hook.token,
+    );
+    return out({ id: hook.id, token: hook.token });
+  }
+
+  /**
+   * Post `content` as the agent, resuming after the parts already `sent` (a retried job sends no part
+   * twice). Answers the posted message ids, and relays pings of other agents.
+   */
+  private async postAs(p: Extract<Job, { kind: "post" }>, save: () => void): Promise<string[]> {
+    const parts = splitMessage(p.content);
+    const { hook, threadId } = await this.webhookFor(p.channel_id);
+    const roles = this.liveAgents().map((a) => a.role_id).filter((r): r is string => !!r);
+    for (let i = p.sent; i < parts.length; i++) {
+      const content = parts[i]!;
+      let m: Message;
+      try {
+        m = await this.discord().executeWebhook(
+          hook,
+          {
+            content,
+            username: p.name,
+            ...(p.avatar_url ? { avatar_url: p.avatar_url } : {}),
+            allowed_mentions: p.notice ? { parse: [] } : allowedMentions(content, roles),
+            ...(p.components && i === parts.length - 1 ? { components: p.components } : {}),
+          },
+          threadId,
+        );
+      } catch (e) {
+        if (e instanceof DiscordError && e.code === ERR.UNKNOWN_WEBHOOK) {
+          // Deleted by hand: the next attempt makes a new one.
+          this.sql.exec("DELETE FROM webhooks WHERE webhook_id = ?", hook.id);
+          throw new Retry("the channel's webhook was deleted");
+        }
+        throw e;
+      }
+      this.sql.exec("INSERT OR IGNORE INTO posted (message_id, agent_id, ms) VALUES (?, ?, ?)", m.id, p.agent_id, Date.now());
+      p.sent = i + 1;
+      p.posted.push(m.id);
+      save();
+    }
+    if (!p.notice) await this.relay(p);
+    return p.posted;
+  }
+
+  /** Agents an agent's post pings get it, within MAX_HOPS of the last person's message. */
+  private async relay(p: Extract<Job, { kind: "post" }>): Promise<void> {
+    if (p.depth > MAX_HOPS || p.posted.length === 0) return;
+    const pinged = roleMentions(p.content);
+    for (const a of this.liveAgents()) {
+      if (a.agent_id === p.agent_id || !a.role_id || !pinged.includes(a.role_id)) continue;
+      const m: Message = {
+        id: p.posted[0]!, channel_id: p.channel_id, author: { id: "0", username: p.name }, content: p.content, mention_roles: [], attachments: [],
+      };
+      await this.deliver(a, m, p.name, p.depth);
+    }
+  }
+
+  private async runPost(id: number, job: Extract<Job, { kind: "post" }>): Promise<void> {
+    await this.postAs(job, () => this.progress(id, job));
+  }
+
+  // ---- the agents' tools (src/mcp.ts) ----
+
+  async mcpCall(guildId: string, caller: { agent: string; name: string }, tool: string, args: Record<string, unknown>, callKey: string | null): Promise<McpOutcome> {
+    this.bind(guildId);
+    const row = this.agentById(caller.agent);
+    if (!row || row.state !== "live") return { forbidden: true };
+    if (callKey) {
+      const done = this.sql.exec<{ result: string }>("SELECT result FROM mcp_calls WHERE key = ?", callKey).toArray()[0];
+      if (done) return JSON.parse(done.result) as McpOutcome;
+    }
+    let out: McpOutcome;
+    try {
+      const r = await this.tool(row, tool, args);
+      out = "result" in r ? { result: JSON.stringify(r.result) } : r;
+    } catch (e) {
+      if (e instanceof DiscordError || e instanceof NestError || e instanceof Permanent || e instanceof Retry) out = { error: e.message.slice(0, 500) };
+      else throw e;
+    }
+    if (callKey && "result" in out) this.sql.exec("INSERT OR REPLACE INTO mcp_calls (key, result, ms) VALUES (?, ?, ?)", callKey, JSON.stringify(out), Date.now());
+    return out;
+  }
+
+  private async tool(row: AgentRow, tool: string, args: Record<string, unknown>): Promise<ToolOutcome> {
+    const str = (k: string) => (typeof args[k] === "string" ? (args[k] as string) : null);
+    const snowflake = (k: string) => {
+      const v = str(k);
+      return v && /^\d{1,25}$/.test(v) ? v : null;
+    };
+    switch (tool) {
+      case "send_message": {
+        const channel = snowflake("channel_id");
+        const content = str("content")?.trim();
+        if (!channel || !content) return { error: "send_message needs channel_id and content" };
+        const ch = await this.reachable(row, channel);
+        if (typeof ch === "string") return { error: ch };
+        const p: Extract<Job, { kind: "post" }> = {
+          kind: "post", agent_id: row.agent_id!, name: row.name, avatar_url: row.avatar_url, channel_id: channel, content: content.slice(0, 8000), depth: row.depth + 1, sent: 0, posted: [],
+        };
+        const ids = await this.postAs(p, () => undefined);
+        return { result: { message_ids: ids } };
+      }
+      case "add_reaction": {
+        const channel = snowflake("channel_id");
+        const message = snowflake("message_id");
+        const emoji = str("emoji");
+        if (!channel || !message || !emoji) return { error: "add_reaction needs channel_id, message_id and emoji" };
+        const ch = await this.reachable(row, channel);
+        if (typeof ch === "string") return { error: ch };
+        await this.discord().react(channel, message, emoji.replace(/^<a?:|>$/g, ""));
+        return { result: { ok: true } };
+      }
+      case "read_messages": {
+        const channel = snowflake("channel_id");
+        if (!channel) return { error: "read_messages needs channel_id" };
+        const ch = await this.reachable(row, channel);
+        if (typeof ch === "string") return { error: ch };
+        const limit = typeof args.limit === "number" ? Math.max(1, Math.min(100, Math.floor(args.limit))) : 30;
+        const before = snowflake("before");
+        const msgs = await this.discord().messages(channel, { limit, ...(before ? { before } : {}) });
+        const agents = this.liveAgents();
+        return {
+          result: {
+            channel: { id: ch.channel_id, name: ch.name },
+            messages: msgs.reverse().map((m) => ({
+              id: m.id,
+              at: m.timestamp ?? null,
+              author: m.webhook_id && this.isOurWebhook(m.webhook_id) ? `${m.author.username} (agent)` : `${m.member?.nick ?? m.author.global_name ?? m.author.username} (<@${m.author.id}>)`,
+              content: readableMentions(m.content, agents),
+              ...(m.attachments?.length ? { attachments: m.attachments.map((a) => ({ name: a.filename, url: a.url })) } : {}),
+              ...(m.message_reference?.message_id ? { reply_to: m.message_reference.message_id } : {}),
+            })),
+          },
+        };
+      }
+      case "list_channels": {
+        const g = this.guildId();
+        const perms = await this.everyonePerms();
+        const channels = (await this.discord().guildChannels(g)).filter(
+          (c) => [0, 5, 15].includes(c.type) && (c.id === row.reply_channel || everyoneCanView(g, perms, c)),
+        );
+        return { result: { channels: channels.map((c) => ({ id: c.id, name: c.name ?? null, topic: c.topic ?? null, ...(c.type === 15 ? { forum: true } : {}) })) } };
+      }
+      case "list_agents":
+        return {
+          result: {
+            agents: this.liveAgents()
+              .filter((a) => a.agent_id !== row.agent_id)
+              .map((a) => ({ name: a.name, kind: a.template, ...(a.role_id ? { mention: `<@&${a.role_id}>` } : {}) })),
+          },
+        };
+      default:
+        return { error: `no tool ${tool}` };
+    }
+  }
+}
