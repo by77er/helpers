@@ -175,3 +175,77 @@ describe("the page", () => {
     expect(res.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
   });
 });
+
+describe("connections", () => {
+  type View = { connections: { entry: string; name: string; kind: string; mode: string; status: string }[]; agents: { name: string; state: string; connections: string[] }[] };
+  const view = async (g: string, cookie: string) => (await (await get(`/api/guilds/${g}`, cookie)).json()) as View;
+
+  it("connects an OAuth service as a capability nest keeps the tokens for, sends you to sign in, and shows when it's connected", async () => {
+    const { g, user, code } = await world();
+    const cookie = await signIn(code, user);
+    const res = await send("POST", `/api/guilds/${g}/connections`, cookie, { name: "Linear", url: "https://mcp.linear.test/mcp", kind: "oauth", mode: "approve" });
+    expect(res.status).toBe(201);
+    const r = (await res.json()) as { entry: string; authorize_url: string };
+    expect(r.entry).toMatch(/^c[a-z0-9]{7}$/);
+    expect(r.authorize_url).toContain(encodeURIComponent(`discord/${r.entry}`));
+    const cap = state.catalog.capabilities.get(`discord/${r.entry}`);
+    expect(cap.mcp).toEqual({ url: "https://mcp.linear.test/mcp", auth: { authorize: true }, when_tainted: "approve" });
+    expect(cap.prompt).toContain(`Linear (mcp.linear.test)`);
+    expect(cap.prompt).toContain(`discord-${r.entry}_*`);
+    expect((await view(g, cookie)).connections).toMatchObject([{ entry: r.entry, name: "Linear", kind: "oauth", status: "unauthorized" }]);
+    // The person approved it on the service's page; nest holds the tokens now.
+    state.nestOAuth.set(`discord/${r.entry}`, "authorized");
+    expect((await view(g, cookie)).connections[0]!.status).toBe("authorized");
+    // Signing in again starts a new flow.
+    const again = await send("POST", `/api/guilds/${g}/connections/${r.entry}/authorize`, cookie);
+    expect(((await again.json()) as { authorize_url: string }).authorize_url).toContain("as.test");
+  });
+
+  it("stores an API key as a write-only secret in nest, named by the capability, and never answers it", async () => {
+    const { g, user, code } = await world();
+    const cookie = await signIn(code, user);
+    const key = `key-${Math.random()}`;
+    const r = (await (await send("POST", `/api/guilds/${g}/connections`, cookie, { name: "Search", url: "https://mcp.search.test/", kind: "key", key, mode: "allow" })).json()) as { entry: string; authorize_url: null };
+    expect(r.authorize_url).toBeNull();
+    expect(state.secrets.get(`key-${r.entry}`)).toBe(key);
+    expect(state.catalog.capabilities.get(`discord/${r.entry}`).mcp).toEqual({ url: "https://mcp.search.test/", auth: { secret: `key-${r.entry}` }, when_tainted: "allow" });
+    const text = await (await get(`/api/guilds/${g}`, cookie)).text();
+    expect(text).not.toContain(key);
+    expect(JSON.parse(text).connections[0]).toMatchObject({ kind: "key", status: "ready", mode: "allow" });
+  });
+
+  it("refuses a URL that isn't https, a key connection without its key, and a write from another origin", async () => {
+    const { g, user, code } = await world();
+    const cookie = await signIn(code, user);
+    expect((await send("POST", `/api/guilds/${g}/connections`, cookie, { name: "X", url: "http://mcp.x.test/", kind: "oauth" })).status).toBe(400);
+    expect((await send("POST", `/api/guilds/${g}/connections`, cookie, { name: "X", url: "https://mcp.x.test/", kind: "key" })).status).toBe(400);
+    expect((await send("POST", `/api/guilds/${g}/connections`, cookie, { name: "X", url: "https://mcp.x.test/", kind: "oauth" }, "https://evil.test")).status).toBe(403);
+    expect(state.catalog.capabilities.size === 0 || [...state.catalog.capabilities.values()].every((c) => c.mcp?.url !== "http://mcp.x.test/")).toBe(true);
+  });
+
+  it("gives agents spawned afterwards the server's connections through a template of the server's own", async () => {
+    const { g, general, user, code } = await world();
+    const cookie = await signIn(code, user);
+    const r = (await (await send("POST", `/api/guilds/${g}/connections`, cookie, { name: "Linear", url: "https://mcp.linear.test/mcp", kind: "oauth" })).json()) as { entry: string };
+    await send("POST", `/api/guilds/${g}/agents`, cookie, { template: "scribe", name: "Quill", channel_id: general });
+    const live = await until(async () => (await view(g, cookie)).agents.find((a) => a.state === "live"));
+    expect(live.connections).toEqual([r.entry]);
+    const create = callsTo("POST", "/v1/agents").find((c) => c.body.labels.guild === g)!;
+    expect(create.body.template).toBe(`discord/g${g}-scribe`);
+    expect(state.catalog.templates.get(`discord/g${g}-scribe`).capabilities).toEqual(["nest", "timers", "discord/discord", `discord/${r.entry}`]);
+  });
+
+  it("removes a connection: the server's templates first (nest refuses to delete a capability one lists), then the capability and its key", async () => {
+    const { g, general, user, code } = await world();
+    const cookie = await signIn(code, user);
+    const r = (await (await send("POST", `/api/guilds/${g}/connections`, cookie, { name: "Search", url: "https://mcp.search.test/", kind: "key", key: "k", mode: "allow" })).json()) as { entry: string };
+    await send("POST", `/api/guilds/${g}/agents`, cookie, { template: "assistant", name: "Ada", channel_id: general });
+    await until(async () => (await view(g, cookie)).agents.find((a) => a.state === "live"));
+    const res = await send("DELETE", `/api/guilds/${g}/connections/${r.entry}`, cookie);
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect(state.catalog.capabilities.has(`discord/${r.entry}`)).toBe(false);
+    expect(state.secrets.has(`key-${r.entry}`)).toBe(false);
+    for (const [name, tpl] of state.catalog.templates) if (name.startsWith(`discord/g${g}-`)) expect(tpl.capabilities).not.toContain(`discord/${r.entry}`);
+    expect((await view(g, cookie)).connections).toEqual([]);
+  });
+});

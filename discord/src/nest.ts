@@ -126,6 +126,45 @@ export class Nest {
     return this.call("PUT", `/v1/catalog/${kind}/${encodeURIComponent(ns!)}/${encodeURIComponent(entry!)}`, body);
   }
 
+  /** Delete a catalog entry of the client's own; one already gone is fine. Deleting an `{authorize}` capability revokes its tokens (nest). */
+  async deleteCatalog(kind: "templates" | "capabilities", name: string): Promise<void> {
+    const [ns, entry] = name.split("/");
+    try {
+      await this.call("DELETE", `/v1/catalog/${kind}/${encodeURIComponent(ns!)}/${encodeURIComponent(entry!)}`);
+    } catch (e) {
+      if (!(e instanceof NestError && e.status === 404)) throw e;
+    }
+  }
+
+  /** Store or replace one of the client's write-only secrets. */
+  async putSecret(name: string, value: string, description: string): Promise<void> {
+    await this.call("PUT", `/v1/clients/self/secrets/${encodeURIComponent(name)}`, { value, description });
+  }
+
+  async deleteSecret(name: string): Promise<void> {
+    try {
+      await this.call("DELETE", `/v1/clients/self/secrets/${encodeURIComponent(name)}`);
+    } catch (e) {
+      if (!(e instanceof NestError && e.status === 404)) throw e;
+    }
+  }
+
+  /**
+   * Start authorizing an `{authorize}` capability of the client's namespace (nest:
+   * docs/control-plane/api/clients/#mcp-credentials): the URL to send a person to. They approve there and land
+   * on nest's callback page.
+   */
+  oauthStart(name: string): Promise<{ authorize_url: string; expires_ms: number; issuer?: string }> {
+    const [ns, entry] = name.split("/");
+    return this.call("POST", `/v1/catalog/capabilities/${encodeURIComponent(ns!)}/${encodeURIComponent(entry!)}/oauth`);
+  }
+
+  /** Its authorization's state (`authorized`, `reauthorize`, `unauthorized`), never a token. */
+  oauthStatus(name: string): Promise<{ status: string; issuer?: string; scope?: string | null; reason?: string | null }> {
+    const [ns, entry] = name.split("/");
+    return this.call("GET", `/v1/catalog/capabilities/${encodeURIComponent(ns!)}/${encodeURIComponent(entry!)}/oauth`);
+  }
+
   /** Set the client's webhook. nest shows its signing secret once, in this answer. */
   setWebhook(url: string): Promise<{ secret?: string; [k: string]: unknown }> {
     return this.call("PUT", "/v1/clients/self/webhook", { url });

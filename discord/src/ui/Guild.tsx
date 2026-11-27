@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { type Agent, api, type GuildView, type Me } from "./api";
 import { Link, Monogram, SectionHead } from "./App";
+import { Connections } from "./Connections";
 
 const ago = (ms: number) => {
   const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
@@ -50,7 +51,8 @@ export function Guild({ id, go }: { id: string; go: (to: string) => void; me: Me
     void load();
   }, [load]);
 
-  const changing = !!view?.agents.some((a) => a.state !== "live");
+  // Read again soon while an agent is spawning or leaving, or a connection waits for its sign-in (in another tab).
+  const changing = !!view?.agents.some((a) => a.state !== "live") || !!view?.connections.some((c) => c.status === "unauthorized" || c.status === "reauthorize");
   useEffect(() => {
     const t = setInterval(() => {
       if (document.visibilityState === "visible") void load();
@@ -94,7 +96,11 @@ export function Guild({ id, go }: { id: string; go: (to: string) => void; me: Me
         )}
       </section>
       <section className="section">
-        <SectionHead n="02" title="Spawn an agent" />
+        <SectionHead n="02" title="Connections" meta={`${view.connections.length}`} />
+        <Connections guild={id} view={view} reload={load} />
+      </section>
+      <section className="section">
+        <SectionHead n="03" title="Spawn an agent" />
         <SpawnForm guild={id} view={view} reload={load} />
       </section>
     </>
@@ -110,6 +116,8 @@ function AgentRow({ guild, agent: a, view, reload }: { guild: string; agent: Age
   const s = status(a);
   const title = view.templates.find((t) => t.id === a.template)?.title ?? a.template;
   const channel = view.channels.find((c) => c.id === a.channel_id)?.name;
+  // Its connections that still exist, by name.
+  const uses = a.connections.map((e) => view.connections.find((c) => c.entry === e)?.name).filter((n): n is string => !!n);
 
   const act = async (fn: () => Promise<unknown>, after: "view" | "keep" = "view") => {
     setBusy(true);
@@ -141,6 +149,7 @@ function AgentRow({ guild, agent: a, view, reload }: { guild: string; agent: Age
           {a.hands ? " · own sandbox" : ""}
           {channel ? ` · last in #${channel}` : ""} · by {a.created_by} · {ago(a.created_ms)}
           {!a.role_id && a.state === "live" ? " · role deleted" : ""}
+          {uses.length > 0 ? ` · uses ${uses.join(", ")}` : ""}
         </div>
         {mode === "edit" && (
           <form

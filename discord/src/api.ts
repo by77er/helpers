@@ -56,15 +56,20 @@ export async function handleApi(request: Request, env: Env, path: string): Promi
     });
   }
 
-  const m = /^\/api\/guilds\/(\d{1,25})(\/agents(?:\/([^/]+)(\/interrupt)?)?)?$/.exec(path);
-  if (!m) return problem(404, "no such route");
-  const g = manageable.find((x) => x.id === m[1]);
+  const conn = /^\/api\/guilds\/(\d{1,25})\/connections(?:\/(c[a-z0-9]{1,16})(\/authorize)?)?$/.exec(path);
+  const agents = /^\/api\/guilds\/(\d{1,25})(\/agents(?:\/([^/]+)(\/interrupt)?)?)?$/.exec(path);
+  const guildId = conn?.[1] ?? agents?.[1];
+  if (!guildId) return problem(404, "no such route");
+  const g = manageable.find((x) => x.id === guildId);
   // Not one of theirs and not one they manage: the same answer, so ids reveal nothing.
   if (!g) return problem(404, "no such server");
   if (!(await directory(env).botGuilds()).includes(g.id)) return problem(409, "the bot isn't in this server yet");
   const stub = guild(env, g.id);
-  const name = m[3] ? decodeURIComponent(m[3]) : null;
   const by = { id: v.id, username: v.username };
+
+  if (conn) return connections(request, stub, g.id, conn[2] ?? null, !!conn[3], by);
+  const m = agents!;
+  const name = m[3] ? decodeURIComponent(m[3]) : null;
 
   if (!m[2] && request.method === "GET") return json(await overview(env, g));
 
@@ -116,14 +121,42 @@ async function textChannels(env: Env, guildId: string): Promise<{ id: string; na
     .map((c) => ({ id: c.id, name: c.name ?? c.id }));
 }
 
+/**
+ * A server's connections to external services (`/api/guilds/<id>/connections[/<entry>[/authorize]]`): add one
+ * (an MCP server's URL, signed in with OAuth or an API key), sign one in again, take one out.
+ */
+async function connections(request: Request, stub: ReturnType<typeof guild>, guildId: string, entry: string | null, authorize: boolean, by: { id: string; username: string }): Promise<Response> {
+  if (!entry && request.method === "POST") {
+    const b = await body(request);
+    if (!b) return problem(400, "a JSON object, please");
+    const kind = b.kind === "key" ? "key" : b.kind === "oauth" ? "oauth" : null;
+    if (!kind) return problem(400, "kind is oauth or key");
+    const r = await stub.addConnection(guildId, {
+      name: str(b.name) ?? "", url: str(b.url) ?? "", kind, key: typeof b.key === "string" ? b.key.trim() : null, mode: b.mode === "allow" ? "allow" : "approve",
+    }, by);
+    if (!("entry" in r)) return problem(400, r.error);
+    return json(r, 201);
+  }
+  if (entry && authorize && request.method === "POST") {
+    const r = await stub.authorizeConnection(guildId, entry);
+    return "error" in r ? problem(400, r.error) : json(r);
+  }
+  if (entry && !authorize && request.method === "DELETE") {
+    const r = await stub.removeConnection(guildId, entry);
+    return "error" in r ? problem(502, r.error) : json(r);
+  }
+  return problem(405, "not allowed");
+}
+
 async function overview(env: Env, g: UserGuild) {
-  const [agents, channels] = await Promise.all([guild(env, g.id).overview(g.id), textChannels(env, g.id)]);
+  const [agents, channels, connections] = await Promise.all([guild(env, g.id).overview(g.id), textChannels(env, g.id), guild(env, g.id).connections(g.id)]);
   return {
     guild: { id: g.id, name: g.name, icon_url: icon(g) },
     agents: agents.map((a) => ({
       name: a.name, template: a.template, state: a.state, nest_state: a.nest_state, hands: a.hands, role_id: a.role_id, avatar_url: a.avatar_url,
-      instructions: a.instructions, created_by: a.created_by_name, created_ms: a.created_ms, channel_id: a.reply_channel,
+      instructions: a.instructions, created_by: a.created_by_name, created_ms: a.created_ms, channel_id: a.reply_channel, connections: a.connections,
     })),
+    connections,
     templates: Object.entries(PREBUILT).map(([id, p]) => ({ id, title: p.title, description: p.description, hands: p.hands })),
     channels,
   };

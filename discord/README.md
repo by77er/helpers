@@ -70,10 +70,30 @@ Sign in with Discord at the Worker's URL and configure agents from the web: `/` 
   - interrupts an agent and ends it.
 
   Writes must come from the dashboard's own origin.
+- **Connections:** external services for the server's agents ([below](#connections)).
 - **The page** (`src/ui/`) is Vite + React with no UI library. Its look is editorial and minimal: warm paper and ink, Newsreader for headings and names, JetBrains Mono for labels, hairline rules, numbered sections, and one muted accent. It follows the system's light or dark scheme and works at phone width.
   - Fonts are self-hosted.
   - The built page runs under a strict CSP: everything from its own origin except images, which may be any https URL because agent avatars are. No asset is inlined.
   - The Worker serves it, with every path going through the Worker first.
+
+## Connections
+
+A server's admins connect external services for its agents on the dashboard (`02 Connections`). A connection is a remote MCP server (Linear's, Notion's, your own), signed in one of two ways:
+- **OAuth:** you approve access on the service's own page, in a new tab. nest runs the flow (discovery, PKCE, its client ID metadata document or registration) and keeps the tokens in its broker, refreshing them as needed. Neither this app nor the agents ever see them.
+- **API key:** the key is stored in nest as the app's write-only secret. It goes out only as the bearer of that server's requests.
+
+How it's built (nest: `docs/control-plane/api/clients/#mcp-credentials`):
+- **Each connection** is an mcp capability in the app's namespace, `discord/c<id>`, with a credential of the app's own: `{authorize: true}` or `{secret: "key-c<id>"}`. Its tools reach agents as `discord-c<id>_<tool>`, and its description names the service.
+- **The server's agents** are spawned from templates of its own, `discord/g<server>-<kind>`: the prebuilt template plus the server's connections. A spawn picks its template once and keeps it, so a retried create sends nest the same request.
+- **An agent gets the connections that exist when it's spawned.** nest copies an agent's capabilities at spawn, so a running agent doesn't gain a later one. End and spawn it again for that (it starts a fresh conversation). Each agent row shows which connections it uses.
+- **"Ask in Discord before each action"** (the default) makes every call that isn't read-only an approval: the agent's ask is posted with Approve and Deny buttons. Every agent reads strangers' messages, so nest counts its session as tainted, and without this setting a call goes through unasked (`when_tainted: allow`).
+- **Removing a connection:**
+  1. The server's templates are written without it.
+  2. The capability is deleted; nest revokes its OAuth tokens, here and at the service where it can.
+  3. Its key is deleted.
+
+  Agents that had it lose it at once. A failed step leaves the connection marked as being removed; trying again finishes it.
+- **Limits:** at most 8 connections per server. The operator's grant decides which services can be connected (`mcp_urls`) and how many keys can be stored (`secrets`).
 
 ## Prebuilt agents
 
@@ -116,6 +136,8 @@ Limits: 10 agents per server (`MAX_AGENTS` in `src/guild.ts`), within the nest g
                "mcp_urls": ["https://<this worker>/mcp"], "max_agents": 50, "max_sandboxes": 10}}'
    ```
    The client's name must be `discord`, because it's the catalog namespace (`NAMESPACE` in `src/catalog.ts`). The token is shown once.
+
+   For connections, the grant also lists the MCP servers a server's admins may connect, exact or as a prefix ending in `/` (for example `"https://mcp.linear.app/"`), and `"secrets": {"max_count": 20, "max_bytes": 4096}` for API keys. A connection to a server outside `mcp_urls` is refused. Connections need a nest with client-owned MCP credentials.
 3. **Deploy the Worker:**
    ```sh
    npm ci

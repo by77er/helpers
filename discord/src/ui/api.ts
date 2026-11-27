@@ -19,6 +19,20 @@ export interface Agent {
   created_by: string;
   created_ms: number;
   channel_id: string | null;
+  /** The connections it was spawned with (entries). */
+  connections: string[];
+}
+
+export interface Connection {
+  entry: string;
+  name: string;
+  url: string;
+  kind: "oauth" | "key";
+  mode: "approve" | "allow";
+  status: "ready" | "authorized" | "unauthorized" | "reauthorize" | "unknown";
+  detail: string | null;
+  created_by: string;
+  created_ms: number;
 }
 
 export interface Template {
@@ -33,6 +47,7 @@ export interface GuildView {
   agents: Agent[];
   templates: Template[];
   channels: { id: string; name: string }[];
+  connections: Connection[];
 }
 
 export class ApiError extends Error {
@@ -67,4 +82,8 @@ export const api = {
   end: (id: string, name: string) => call<{ ok: true }>("DELETE", agentPath(id, name)),
   interrupt: (id: string, name: string) => call<{ ok: true }>("POST", `${agentPath(id, name)}/interrupt`),
   logout: () => call<null>("POST", "/auth/logout"),
+  connect: (id: string, b: { name: string; url: string; kind: "oauth" | "key"; key?: string; mode: "approve" | "allow" }) =>
+    call<{ entry: string; authorize_url: string | null; error?: string }>("POST", `/api/guilds/${id}/connections`, b),
+  authorize: (id: string, entry: string) => call<{ authorize_url: string }>("POST", `/api/guilds/${id}/connections/${entry}/authorize`),
+  disconnect: (id: string, entry: string) => call<{ ok: true }>("DELETE", `/api/guilds/${id}/connections/${entry}`),
 };

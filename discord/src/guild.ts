@@ -5,7 +5,7 @@
 // rate-limit waits, so a message or a reply survives an eviction, a deploy or an outage on either side.
 
 import { DurableObject } from "cloudflare:workers";
-import { PREBUILT, templateName } from "./catalog";
+import { connectionBody, connectionCapability, connectionSecret, guildTemplateName, PREBUILT, template, templateName } from "./catalog";
 import { type Channel, type Discord, DiscordError, discordFrom, ERR, everyoneCanView, type Message, PERM, TEXT_TYPES, THREAD_TYPES } from "./discord";
 import { directory, type Env } from "./env";
 import { agentLabel, allowedMentions, avatarProblem, inboxText, isSilent, nameProblem, readableMentions, roleMentions, senderLabel, splitMessage } from "./format";
@@ -44,10 +44,36 @@ export type AgentRow = {
   created_ms: number;
   /** What its spawner (or a later edit) told it, if anything. */
   instructions: string | null;
+  /** The template its spawn chose: a guild template once the guild has connections (null until chosen). */
+  spawn_template: string | null;
+  /** The connections it was spawned with, as JSON: entries (null: none). */
+  connections: string | null;
 };
 
+export type ConnectionRow = {
+  entry: string;
+  name: string;
+  url: string;
+  kind: "oauth" | "key";
+  mode: "approve" | "allow";
+  state: "active" | "removing";
+  created_by: string;
+  created_ms: number;
+};
+
+/** What the dashboard shows of a connection: its row, and whether it can be used now. */
+export type ConnectionView = Omit<ConnectionRow, "state"> & { status: "ready" | "authorized" | "unauthorized" | "reauthorize" | "unknown"; detail: string | null };
+
+/** Connections a guild may have at once. */
+export const MAX_CONNECTIONS = 8;
+
 /** An agent as the dashboard shows it: the guild's record and nest's state of it. */
-export type AgentOverview = Omit<AgentRow, "spawn_key" | "sandbox_id" | "depth"> & { nest_state: string | null; hands: boolean };
+export type AgentOverview = Omit<AgentRow, "spawn_key" | "sandbox_id" | "depth" | "spawn_template" | "connections"> & {
+  nest_state: string | null;
+  hands: boolean;
+  /** The connections it was spawned with (entries). */
+  connections: string[];
+};
 
 type ChannelRow = {
   channel_id: string;
@@ -108,6 +134,9 @@ export type SpawnRequest = {
 export type McpOutcome = { forbidden: true } | { error: string } | { result: string };
 type ToolOutcome = { error: string } | { result: unknown };
 
+/** nest's refusal, as a person reads it. */
+const nestProblem = (e: unknown): string => (e instanceof NestError ? e.message.replace(/^nest \d+ [a-z_]+: /, "") : String(e instanceof Error ? e.message : e)).slice(0, 300);
+
 const backoff = (attempts: number) => Math.min(2_000 * 2 ** Math.max(0, attempts - 1), 5 * 60_000);
 
 export class GuildDO extends DurableObject<Env> {
@@ -137,6 +166,15 @@ export class GuildDO extends DurableObject<Env> {
     // Added with the dashboard: a table made by the first release has no instructions column.
     const cols = this.sql.exec<{ name: string }>("PRAGMA table_info(agents)").toArray().map((c) => c.name);
     if (!cols.includes("instructions")) this.sql.exec("ALTER TABLE agents ADD COLUMN instructions TEXT");
+    // Added with connections: the template a spawn chose (fixed at its first attempt, so a retry sends nest the
+    // same create) and the connections it gave the agent.
+    if (!cols.includes("spawn_template")) this.sql.exec("ALTER TABLE agents ADD COLUMN spawn_template TEXT");
+    if (!cols.includes("connections")) this.sql.exec("ALTER TABLE agents ADD COLUMN connections TEXT");
+    // A connection: an external service's MCP server, a capability of the app's (`discord/<entry>`) with its
+    // own credential in nest. `removing`: being taken out; no new spawn gets it.
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS connections (
+      entry TEXT PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL, kind TEXT NOT NULL, mode TEXT NOT NULL,
+      state TEXT NOT NULL DEFAULT 'active', created_by TEXT NOT NULL, created_ms INTEGER NOT NULL)`);
   }
 
   // ---- state ----
@@ -373,9 +411,19 @@ export class GuildDO extends DurableObject<Env> {
       this.sql.exec("UPDATE agents SET sandbox_id = ? WHERE spawn_key = ?", s.sandbox, key);
       row = current()!;
     }
+    if (!row.spawn_template) {
+      // The guild's connections, as they are now, go into a template of the guild's own. Chosen once and kept:
+      // a retry of the create must send nest the same request (its Idempotency-Key binds the body).
+      const conns = this.activeConnections().map((c) => c.entry);
+      const tpl = conns.length ? guildTemplateName(guildId, row.template) : templateName(row.template);
+      if (conns.length) await nest.putCatalog("templates", tpl, template(pre, conns));
+      if (!current()) return;
+      this.sql.exec("UPDATE agents SET spawn_template = ?, connections = ? WHERE spawn_key = ?", tpl, JSON.stringify(conns), key);
+      row = current()!;
+    }
     if (!row.agent_id) {
       const a = await nest.createAgent(
-        { template: templateName(row.template), ...(row.sandbox_id ? { sandbox: row.sandbox_id } : {}), labels: this.labels(row.name), start: true },
+        { template: row.spawn_template!, ...(row.sandbox_id ? { sandbox: row.sandbox_id } : {}), labels: this.labels(row.name), start: true },
         `${key}/agent`,
       );
       // Recorded whatever happened meanwhile, so an end that's waiting finds it.
@@ -471,8 +519,8 @@ export class GuildDO extends DurableObject<Env> {
             // shown as unknown
           }
         }
-        const { spawn_key: _k, sandbox_id: _s, depth: _d, ...rest } = r;
-        return { ...rest, nest_state, hands: !!PREBUILT[r.template]?.hands };
+        const { spawn_key: _k, sandbox_id: _s, depth: _d, spawn_template: _t, connections, ...rest } = r;
+        return { ...rest, nest_state, hands: !!PREBUILT[r.template]?.hands, connections: connections ? (JSON.parse(connections) as string[]) : [] };
       }),
     );
   }
@@ -545,6 +593,118 @@ export class GuildDO extends DurableObject<Env> {
       verdict = `Not answered: ${e.message.slice(0, 200)}`;
     }
     await this.enqueue({ kind: "followup", interaction: job.interaction, content: `${job.content.slice(0, 1800)}\n${verdict}`, components: [] });
+  }
+
+  // ---- connections (external services for the guild's agents) ----
+
+  private activeConnections(): ConnectionRow[] {
+    return this.sql.exec<ConnectionRow>("SELECT * FROM connections WHERE state = 'active' ORDER BY created_ms").toArray();
+  }
+
+  /** The guild's connections, with whether each can be used now (nest's OAuth state for an OAuth one). */
+  async connections(guildId: string): Promise<ConnectionView[]> {
+    this.bind(guildId);
+    const rows = this.sql.exec<ConnectionRow>("SELECT * FROM connections ORDER BY created_ms").toArray();
+    let nest: Nest | null = null;
+    try {
+      nest = this.nest();
+    } catch {
+      // no token: unknown
+    }
+    return Promise.all(rows.map(async ({ state: _s, ...c }): Promise<ConnectionView> => {
+      if (c.kind === "key") return { ...c, status: "ready", detail: null };
+      if (!nest) return { ...c, status: "unknown", detail: null };
+      try {
+        const st = await nest.oauthStatus(connectionCapability(c.entry));
+        const status = st.status === "authorized" || st.status === "reauthorize" ? st.status : "unauthorized";
+        return { ...c, status, detail: st.reason ?? null };
+      } catch (e) {
+        return { ...c, status: "unknown", detail: String(e instanceof Error ? e.message : e).slice(0, 200) };
+      }
+    }));
+  }
+
+  /**
+   * Connect an external service's MCP server for the guild's agents: a capability of the app's with a
+   * credential of its own in nest. An API key is stored as the app's secret; an OAuth one answers the URL a
+   * person approves it at. Nothing is recorded unless nest took the capability.
+   */
+  async addConnection(
+    guildId: string,
+    c: { name: string; url: string; kind: "oauth" | "key"; key: string | null; mode: "approve" | "allow" },
+    by: { id: string; username: string },
+  ): Promise<{ entry: string; authorize_url: string | null; error?: string } | { error: string }> {
+    this.bind(guildId);
+    const name = c.name.replace(/\s+/g, " ").trim();
+    if (!name || name.length > 40) return { error: "a connection's name is 1-40 characters" };
+    let url: URL;
+    try {
+      url = new URL(c.url);
+    } catch {
+      return { error: "that isn't a URL" };
+    }
+    if (url.protocol !== "https:" || url.username || url.password || url.hash) return { error: "the MCP server's URL must be https, with no credentials or fragment" };
+    if (c.kind === "key" && (!c.key || c.key.length > 4096)) return { error: "an API key connection needs its key (at most 4096 characters)" };
+    if (this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM connections").one().n >= MAX_CONNECTIONS) return { error: `this server already has ${MAX_CONNECTIONS} connections` };
+    const entry = `c${crypto.randomUUID().replace(/-/g, "").slice(0, 7)}`;
+    const spec = { entry, name, url: url.href, kind: c.kind, mode: c.mode, created_by: by.username };
+    const nest = this.nest();
+    try {
+      if (c.kind === "key") await nest.putSecret(connectionSecret(entry), c.key!, `${name} for a Discord server's agents`);
+      await nest.putCatalog("capabilities", connectionCapability(entry), connectionBody(spec));
+    } catch (e) {
+      if (c.kind === "key") await nest.deleteSecret(connectionSecret(entry)).catch(() => undefined);
+      return { error: nestProblem(e) };
+    }
+    this.sql.exec(
+      "INSERT INTO connections (entry, name, url, kind, mode, state, created_by, created_ms) VALUES (?, ?, ?, ?, ?, 'active', ?, ?)",
+      entry, name, url.href, c.kind, c.mode, by.username, Date.now(),
+    );
+    if (c.kind === "key") return { entry, authorize_url: null };
+    // Recorded either way: a failed start is retried from the dashboard (`authorizeConnection`).
+    try {
+      return { entry, authorize_url: (await nest.oauthStart(connectionCapability(entry))).authorize_url };
+    } catch (e) {
+      return { entry, authorize_url: null, error: nestProblem(e) };
+    }
+  }
+
+  /** Start (again) authorizing an OAuth connection: the URL to approve it at. */
+  async authorizeConnection(guildId: string, entry: string): Promise<{ authorize_url: string } | { error: string }> {
+    this.bind(guildId);
+    const c = this.sql.exec<ConnectionRow>("SELECT * FROM connections WHERE entry = ? AND state = 'active'", entry).toArray()[0];
+    if (!c || c.kind !== "oauth") return { error: "no such OAuth connection here" };
+    try {
+      return { authorize_url: (await this.nest().oauthStart(connectionCapability(entry))).authorize_url };
+    } catch (e) {
+      return { error: nestProblem(e) };
+    }
+  }
+
+  /**
+   * Take a connection out: no new agent gets it from now on, the guild's templates are written without it, and
+   * its capability goes (nest revokes its OAuth tokens with it), then its key. Agents spawned with it lose it at
+   * once, since their calls need what was just deleted. A failure leaves it `removing`, and trying again finishes.
+   */
+  async removeConnection(guildId: string, entry: string): Promise<{ ok: true } | { error: string }> {
+    this.bind(guildId);
+    const c = this.sql.exec<ConnectionRow>("SELECT * FROM connections WHERE entry = ?", entry).toArray()[0];
+    if (!c) return { error: "no such connection here" };
+    this.sql.exec("UPDATE connections SET state = 'removing' WHERE entry = ?", entry);
+    const nest = this.nest();
+    try {
+      // Every guild template lists the active connections only (nest refuses to delete a capability a template lists).
+      const remaining = this.activeConnections().map((x) => x.entry);
+      for (const [kind, p] of Object.entries(PREBUILT)) {
+        await nest.putCatalog("templates", guildTemplateName(guildId, kind), template(p, remaining));
+      }
+      await nest.deleteCatalog("capabilities", connectionCapability(entry));
+      if (c.kind === "key") await nest.deleteSecret(connectionSecret(entry));
+    } catch (e) {
+      return { error: nestProblem(e) };
+    }
+    this.sql.exec("DELETE FROM connections WHERE entry = ?", entry);
+    return { ok: true };
   }
 
   // ---- gateway events ----

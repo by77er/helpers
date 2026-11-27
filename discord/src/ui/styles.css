@@ -613,3 +613,64 @@ textarea:focus {
     padding-top: 0;
   }
 }
+
+/* Two or three choices side by side, one chosen: a ruled pair of tabs. */
+
+.segmented {
+  display: inline-flex;
+  border: 1px solid var(--rule);
+  border-radius: 999px;
+  padding: 2px;
+  gap: 2px;
+  margin-bottom: 0.45rem;
+}
+
+.segmented label {
+  position: relative;
+  padding: 0.45rem 0.95rem;
+  border-radius: 999px;
+  font: 400 0.8rem/1 var(--mono);
+  color: var(--ink-2);
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.segmented label.chosen {
+  background: var(--ink);
+  color: var(--paper);
+}
+
+.segmented input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.segmented label:has(input:focus-visible) {
+  outline: 1.5px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.kind .hint {
+  display: block;
+}
+
+/* A checkbox with its explanation. */
+
+.check {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.65rem;
+  font-size: 0.95rem;
+  cursor: pointer;
+}
+
+.check input {
+  width: auto;
+  margin: 0.3rem 0 0;
+  accent-color: var(--ink);
+}
+
+.check .hint {
+  display: block;
+}

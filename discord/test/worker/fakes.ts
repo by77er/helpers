@@ -41,6 +41,12 @@ export const state = {
   /** Webhook execute answers to fail with before succeeding (status, code, retry_after). */
   failExecute: [] as { status: number; code?: number; retry_after?: number }[],
   gateway: [] as GatewaySocket[],
+  /** nest's catalog of the client's namespace: templates and capabilities as written. */
+  catalog: { templates: new Map<string, any>(), capabilities: new Map<string, any>() },
+  /** The client's secrets' values, by name (nest never answers them; the tests read them here). */
+  secrets: new Map<string, string>(),
+  /** nest's OAuth state of each `{authorize}` capability, by catalog name. */
+  nestOAuth: new Map<string, "unauthorized" | "authorized" | "reauthorize">(),
   /** While set, nest holds every agent create until it resolves (a slow nest). */
   holdCreates: null as Promise<void> | null,
   /** Servers the bot is in (`GET /users/@me/guilds` with the bot's token). */
@@ -126,7 +132,48 @@ async function nest(method: string, url: URL, body: any, headers: Headers): Prom
     if (!state.agents.has(m[1]!)) return json({ error: { code: "unknown_agent", message: "", retryable: false } }, 404);
     return json({ ok: true });
   }
-  if (method === "PUT" && p.startsWith("/v1/catalog/")) return json({ ok: true });
+  m = /^\/v1\/catalog\/(templates|capabilities)\/([^/]+)\/([^/]+)(\/oauth)?$/.exec(p);
+  if (m) {
+    const kind = m[1] as "templates" | "capabilities";
+    const name = `${m[2]}/${m[3]}`;
+    if (m[4]) {
+      const cap = state.catalog.capabilities.get(name);
+      if (method === "DELETE") {
+        state.nestOAuth.delete(name);
+        return json({ revoked: [] });
+      }
+      if (!cap) return json({ error: { code: "not_found", message: `no mcp capability ${name}`, retryable: false } }, 404);
+      if (!cap.mcp?.auth?.authorize) return json({ error: { code: "invalid_message", message: `${name}'s auth isn't {authorize: true}`, retryable: false } }, 409);
+      if (method === "GET") return json({ ref: `client-oauth:${CLIENT}:${m[3]}`, status: state.nestOAuth.get(name) ?? "unauthorized" });
+      return json({ authorize_url: `https://as.test/authorize?for=${encodeURIComponent(name)}`, expires_ms: Date.now() + 600_000 });
+    }
+    if (method === "PUT") {
+      if (kind === "templates") {
+        for (const c of body.capabilities as string[]) {
+          if (c.includes("/") && c !== "discord/discord" && !state.catalog.capabilities.has(c)) return json({ error: { code: "invalid_message", message: `unknown capability ${c}`, retryable: false } }, 400);
+        }
+      }
+      state.catalog[kind].set(name, body);
+      return json(body);
+    }
+    if (method === "DELETE") {
+      if (!state.catalog[kind].has(name)) return json({ error: { code: "not_found", message: name, retryable: false } }, 404);
+      if (kind === "capabilities") {
+        for (const [t, tpl] of state.catalog.templates) if ((tpl.capabilities as string[]).includes(name)) return json({ error: { code: "conflict", message: `template ${t} lists ${name}`, retryable: false } }, 409);
+        state.nestOAuth.delete(name);
+      }
+      state.catalog[kind].delete(name);
+      return new Response(null, { status: 204 });
+    }
+  }
+  m = /^\/v1\/clients\/self\/secrets\/([^/]+)$/.exec(p);
+  if (m) {
+    if (method === "PUT") {
+      state.secrets.set(m[1]!, body.value);
+      return json({ name: m[1], size: body.value.length });
+    }
+    if (method === "DELETE") return state.secrets.delete(m[1]!) ? new Response(null, { status: 204 }) : json({ error: { code: "not_found", message: m[1], retryable: false } }, 404);
+  }
   if (method === "PUT" && p === "/v1/clients/self/webhook") return json({ webhook: body.url, secret: "whsec_new" });
   return json({ error: { code: "not_found", message: p, retryable: false } }, 404);
 }
