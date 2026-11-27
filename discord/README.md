@@ -185,11 +185,18 @@ Every step is idempotent, and no value is printed.
 | `DISCORD_PUBLIC_KEY` | the application's public key |
 | `DISCORD_CLIENT_SECRET` | the OAuth2 client secret (the dashboard's sign-in) |
 | `ADMIN_TOKEN` | any long random string, for the bot's `/admin/*` |
-| `NEST_CLIENT_TOKEN` **or** `NEST_ADMIN_TOKEN` | how the bot gets into nest; see below |
+| `NEST_CLIENT_TOKEN` or `NEST_ADMIN_TOKEN` | optional: how the bot gets into nest, if not through the "nest client" workflow; see below |
 
-**Getting into nest, one of two ways:**
-- **`NEST_CLIENT_TOKEN` (least privilege, recommended):** the operator makes the client once with `scripts/nest-client.mjs`, and stores the token it prints as this secret. The workflow never holds nest's admin token. Changing the grant (adding a service) is the operator's: run the script again.
-- **`NEST_ADMIN_TOKEN` (fully automatic):** the workflow makes the client on its first run and puts its token straight into the Worker, then updates the grant from `NEST_MCP_SERVICES` and the limits on every run. This environment then holds nest's operator token, so protect it accordingly.
+**Getting into nest, one of three ways:**
+- **The "nest client (discord)" workflow (recommended; nothing to run on your machine):** a second GitHub environment, `nest-admin`, holds `NEST_ADMIN_TOKEN` and `CLOUDFLARE_API_TOKEN`; give it required reviewers. After the bot's first deploy, run the workflow from the Actions tab (the GitHub app works too).
+  - It makes the client, or updates its grant: the services and limits are the run's inputs.
+  - It puts the client's token straight into the Worker, then starts a deploy, which finishes the setup.
+  - The `discord` environment never holds nest's admin token, and the deploy uses the token the Worker already has.
+  - Run it again to add a service or change a limit; tick "rotate" for a new token.
+- **`NEST_CLIENT_TOKEN`:** the operator makes the client with `scripts/nest-client.mjs` on a machine of their own, and stores the token it prints as this secret of the `discord` environment.
+- **`NEST_ADMIN_TOKEN` in the `discord` environment:** fully automatic. Every deploy makes or updates the client, from `NEST_MCP_SERVICES` and the limits. The `discord` environment then holds nest's operator token.
+
+Until the Worker has a client token, a deploy deploys the code and stops before nest's webhook and setup, with a warning saying to run the workflow.
 
 **Still by hand, once, in the Discord developer portal:**
 - create the application and its bot;

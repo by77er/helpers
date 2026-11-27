@@ -3,12 +3,14 @@
 // the deploy workflow). Each step is idempotent, so every deploy runs them all:
 // 1. The Worker's secrets: DISCORD_BOT_TOKEN, DISCORD_PUBLIC_KEY, DISCORD_CLIENT_SECRET, ADMIN_TOKEN, in one
 //    `wrangler secret bulk` (JSON on stdin).
-// 2. The nest API client, one of two ways:
+// 2. The nest API client, one of three ways:
 //    - NEST_CLIENT_TOKEN (least privilege: the operator made the client, with scripts/nest-client.mjs): it goes
 //      into the Worker's secret as it is, and the grant is the operator's to change.
 //    - NEST_ADMIN_TOKEN (fully automatic): scripts/nest-client.mjs makes the client the first time, its token
 //      straight into the Worker's NEST_CLIENT_TOKEN, and afterwards updates its grant (services from
 //      NEST_MCP_SERVICES, limits from NEST_MAX_AGENTS, NEST_MAX_SANDBOXES, NEST_MAX_KEYS).
+//    - Neither: the token is already in the Worker, put there by the "nest client (discord)" workflow (which
+//      holds the admin token in an environment of its own). Without it, steps 3 and 4 wait, with a warning.
 // 3. nest's events webhook, once: only while the Worker has no NEST_WEBHOOK_SECRET, it asks nest for one
 //    (POST /admin/nest-webhook) and stores the secret nest shows once.
 // 4. POST /admin/setup: the catalog, the slash commands, Discord's interactions URL, the gateway.
@@ -57,7 +59,6 @@ async function adminCall(io, bot, path, adminToken) {
 export async function provision(io) {
   const env = io.env;
   const missing = WORKER_SECRETS.filter((k) => !env[k]);
-  if (!env.NEST_CLIENT_TOKEN && !env.NEST_ADMIN_TOKEN) missing.push("NEST_CLIENT_TOKEN (or NEST_ADMIN_TOKEN)");
   if (missing.length) throw new Error(`set ${missing.join(", ")} (the GitHub environment's secrets)`);
   const mask = (v) => {
     if (env.GITHUB_ACTIONS === "true") io.out(`::add-mask::${v}`);
@@ -74,8 +75,17 @@ export async function provision(io) {
   io.err("2/4 The nest API client");
   if (env.NEST_CLIENT_TOKEN) {
     io.err("NEST_CLIENT_TOKEN given: the Worker uses it; the client's grant is the operator's (scripts/nest-client.mjs).");
-  } else {
+  } else if (env.NEST_ADMIN_TOKEN) {
     await makeClient(io, env);
+  } else {
+    // Neither: the client's token may already be in the Worker (the "nest client" workflow puts it there).
+    const held = JSON.parse((await wrangler(io.spawn, io.cwd, ["secret", "list", "--format", "json"])) || "[]");
+    if (!held.some((x) => x.name === "NEST_CLIENT_TOKEN")) {
+      const note = "The Worker has no nest client token yet: run the \"nest client (discord)\" workflow (Actions tab), which makes the client and deploys again. Steps 3 and 4 wait for it.";
+      io.out(env.GITHUB_ACTIONS === "true" ? `::warning::${note}` : note);
+      return 0;
+    }
+    io.err("The Worker already holds its nest client token (the \"nest client\" workflow's).");
   }
   await webhookAndSetup(io, env, bot, mask);
   return 0;

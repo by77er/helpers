@@ -132,9 +132,17 @@ describe("provision", () => {
     expect(r.calls.some((c) => c.path === "/admin/setup")).toBe(true);
   });
 
-  it("refuses before touching anything when a secret is missing", async () => {
+  it("with neither nest token: uses the client token the nest client workflow put in the Worker, or waits for it with a warning", async () => {
     const { NEST_ADMIN_TOKEN: _, ...rest } = SECRETS;
-    await expect(go({ env: rest })).rejects.toThrow("NEST_CLIENT_TOKEN (or NEST_ADMIN_TOKEN)");
+    const ready = await go({ env: rest, held: ["NEST_CLIENT_TOKEN"] });
+    expect(ready.calls.some((c) => c.host === "nest.test")).toBe(false);
+    expect(ready.calls.some((c) => c.path === "/admin/setup")).toBe(true);
+    const waiting = await go({ env: { ...rest, GITHUB_ACTIONS: "true" }, held: [] });
+    expect(waiting.out.join("\n")).toMatch(/^::warning::.*nest client \(discord\)/m);
+    expect(waiting.calls.some((c) => c.host === "bot.test")).toBe(false);
+  });
+
+  it("refuses before touching anything when a secret is missing", async () => {
     const { ADMIN_TOKEN: __, ...noAdmin } = SECRETS;
     await expect(go({ env: noAdmin })).rejects.toThrow("ADMIN_TOKEN");
   });

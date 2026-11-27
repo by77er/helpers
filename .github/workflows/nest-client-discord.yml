@@ -1,0 +1,86 @@
+name: nest client (discord)
+
+# Makes (or updates) the Discord bot's API client in nest and puts its token straight into the bot Worker's
+# NEST_CLIENT_TOKEN secret, then starts a deploy, which finishes the setup (discord/README.md#deploy-from-github).
+# Run it by hand (Actions → this workflow → Run workflow), after the bot has been deployed once.
+#
+# Its environment, `nest-admin`, holds nest's admin token apart from the everyday `discord` one: give it
+# required reviewers, so each run waits for your approval.
+on:
+  workflow_dispatch:
+    inputs:
+      services:
+        description: MCP servers admins may connect (exact URLs, or prefixes ending in /), separated by spaces
+        required: false
+        default: ""
+      replace_services:
+        description: Set the services to exactly those above, instead of adding them
+        type: boolean
+        default: false
+      max_agents:
+        description: Live agents at once (blank keeps the grant's, or 50 for a new client)
+        required: false
+        default: ""
+      max_sandboxes:
+        description: Live sandboxes at once (blank keeps the grant's, or 10)
+        required: false
+        default: ""
+      max_keys:
+        description: API keys connections may store (blank keeps the grant's, or 20)
+        required: false
+        default: ""
+      rotate:
+        description: Give an existing client a new token (the old one stops working)
+        type: boolean
+        default: false
+
+concurrency:
+  group: deploy-discord
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  client:
+    runs-on: ubuntu-latest
+    environment: nest-admin
+    defaults:
+      run:
+        working-directory: discord
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: discord/package-lock.json
+      - run: npm ci
+      - name: Make or update the client; its token into the Worker
+        env:
+          NEST_ADMIN_TOKEN: ${{ secrets.NEST_ADMIN_TOKEN }}
+          SERVICES: ${{ inputs.services }}
+          REPLACE_SERVICES: ${{ inputs.replace_services }}
+          MAX_AGENTS: ${{ inputs.max_agents }}
+          MAX_SANDBOXES: ${{ inputs.max_sandboxes }}
+          MAX_KEYS: ${{ inputs.max_keys }}
+          ROTATE: ${{ inputs.rotate }}
+        # Inputs reach the script as arguments built from the environment, never pasted into the shell's text.
+        run: |
+          set -euf -o pipefail
+          args=(--to-wrangler)
+          for s in $SERVICES; do args+=(--service "$s"); done
+          if [ "$REPLACE_SERVICES" = "true" ]; then args+=(--replace-services); fi
+          if [ -n "$MAX_AGENTS" ]; then args+=(--max-agents "$MAX_AGENTS"); fi
+          if [ -n "$MAX_SANDBOXES" ]; then args+=(--max-sandboxes "$MAX_SANDBOXES"); fi
+          if [ -n "$MAX_KEYS" ]; then args+=(--max-keys "$MAX_KEYS"); fi
+          if [ "$ROTATE" = "true" ]; then args+=(--rotate); fi
+          node scripts/nest-client.mjs "${args[@]}"
+      - name: Deploy again, which finishes the setup with the client's token
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.ref_name }}
+        run: gh workflow run deploy-discord.yml --ref "$REF"
