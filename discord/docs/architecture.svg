@@ -78,12 +78,12 @@
   <text class="s" x="812" y="103">durable Claude Code brains</text>
 
   <rect class="box" x="798" y="190" width="234" height="56" rx="6"/>
-  <text class="t" x="812" y="214">Catalog</text>
-  <text class="s" x="812" y="233">templates, connection capabilities</text>
+  <text class="t" x="812" y="214">Broker</text>
+  <text class="s" x="812" y="233">OAuth tokens, API keys</text>
 
   <rect class="box" x="798" y="310" width="234" height="56" rx="6"/>
-  <text class="t" x="812" y="334">Broker</text>
-  <text class="s" x="812" y="353">OAuth tokens, API keys</text>
+  <text class="t" x="812" y="334">Catalog</text>
+  <text class="s" x="812" y="353">templates, connection capabilities</text>
 
   <rect class="box" x="798" y="470" width="234" height="56" rx="6"/>
   <text class="t" x="812" y="494">Connected services</text>
@@ -107,18 +107,18 @@
   <text class="l" x="488" y="446">and connections</text>
 
   <!-- Worker ↔ nest -->
-  <path class="a" d="M642 196 H700 V92 H796"/>
+  <path class="a" d="M642 190 H700 V88 H796"/>
   <text class="l" x="706" y="70">create, inbox,</text>
   <text class="l" x="706" y="84">end, answer</text>
-  <path class="a" d="M798 108 H740 V330 H644"/>
-  <text class="l" x="746" y="286">events,</text>
-  <text class="l" x="746" y="300">tool calls</text>
-  <path class="a" d="M642 222 H796"/>
-  <text class="l" x="748" y="214">writes</text>
+  <path class="a" d="M798 104 H740 V250 H644"/>
+  <text class="l" x="672" y="268">events,</text>
+  <text class="l" x="672" y="282">tool calls</text>
+  <path class="a" d="M642 338 H796"/>
+  <text class="l" x="740" y="330">writes</text>
 
   <!-- inside nest -->
-  <path class="a" d="M915 310 V118"/>
-  <text class="l" x="922" y="290">bearer per call</text>
+  <path class="a" d="M915 190 V118"/>
+  <text class="l" x="922" y="160">bearer per call</text>
   <path class="a" d="M1032 92 C1054 92 1054 494 1034 494"/>
   <text class="l" x="972" y="440">MCP calls</text>
 </svg>

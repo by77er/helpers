@@ -1,0 +1,15 @@
+name: docs
+
+on:
+  pull_request:
+    paths: ["**/*.svg", "scripts/check-diagrams.py", ".github/workflows/docs.yml"]
+  push:
+    branches: [main]
+    paths: ["**/*.svg", "scripts/check-diagrams.py", ".github/workflows/docs.yml"]
+
+jobs:
+  diagrams:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -I scripts/check-diagrams.py
