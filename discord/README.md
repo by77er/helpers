@@ -6,21 +6,7 @@ It's an app on nest's public client interface, like `projects/` in the nest repo
 
 ## How it works
 
-```
-                 Discord Gateway (one WebSocket)
-                              │
-                         GatewayDO ── filters: role pings, replies to webhooks
-                              │ RPC, in order per guild
-   /interactions ──►     GuildDO (one per server) ──► nest: POST /v1/agents, …/inbox, …/stop, asks
-   (slash commands,          │  durable outbox (jobs), retried
-    ask buttons)             ▼
-                     Discord webhooks: post as the agent
-                              ▲
-   /hooks/nest ──► DirectoryDO (agent → guild) ──► GuildDO
-   (turn_completed, ask, error, exited)
-
-   /mcp ◄── the agents' Discord tools (Nest-Identity: guild and name from labels)
-```
+![Discord on the left, the nest-discord Worker in the middle, nest on the right. One Gateway connection feeds GatewayDO, which queues messages per server for GuildDO. GuildDO runs agents in nest, posts their replies through channel webhooks, and writes connections to nest's catalog. nest sends events back, agents call the Worker's Discord tools over MCP, and agents call connected services with credentials nest's broker keeps.](docs/architecture.svg)
 
 - **One gateway connection.** `GatewayDO` holds the bot's only Gateway socket for every guild. The protocol is a pure state machine, `src/gateway-core.ts`: identify, heartbeat, zombie detection, resume, invalid session, fatal close codes and backoff. The object does only the IO.
   - It persists the session and seq, so a deploy or eviction resumes.

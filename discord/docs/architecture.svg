@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 600" width="1060" height="600" role="img" aria-labelledby="title desc">
+  <title id="title">nest-discord: how the pieces fit</title>
+  <desc id="desc">Discord on the left, the nest-discord Worker in the middle, nest on the right. One Gateway connection feeds GatewayDO, which queues messages per server for GuildDO. GuildDO runs agents in nest, posts their replies through channel webhooks, and writes server connections to nest's catalog. nest sends events back to the Worker, agents call the Worker's Discord tools over MCP, and agents call connected services with credentials nest's broker keeps.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" class="head"/>
+    </marker>
+  </defs>
+  <style>
+    .lane { fill: none; stroke: #d9d3c6; stroke-dasharray: 3 5; }
+    .box { fill: #f7f5f0; stroke: #3a3832; stroke-width: 1; }
+    .key { fill: #ebe7dd; }
+    text { font-family: ui-sans-serif, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #1b1a17; }
+    .lane-title { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; letter-spacing: 0.08em; fill: #5f5b52; }
+    .t { font-size: 14px; font-weight: 600; }
+    .s { font-size: 12px; fill: #5f5b52; }
+    .l { font-size: 11px; fill: #5f5b52; }
+    .a { stroke: #3a3832; stroke-width: 1.3; fill: none; marker-end: url(#arrow); }
+    .head { fill: #3a3832; }
+    @media (prefers-color-scheme: dark) {
+      .lane { stroke: #3a3832; }
+      .box { fill: #1c1b19; stroke: #bdb7aa; }
+      .key { fill: #26241f; }
+      text { fill: #ece8df; }
+      .lane-title, .s, .l { fill: #aaa59a; }
+      .a { stroke: #bdb7aa; }
+      .head { fill: #bdb7aa; }
+    }
+  </style>
+
+  <!-- Lanes -->
+  <rect class="lane" x="10" y="10" width="250" height="580" rx="10"/>
+  <rect class="lane" x="300" y="10" width="360" height="580" rx="10"/>
+  <rect class="lane" x="780" y="10" width="270" height="580" rx="10"/>
+  <text class="lane-title" x="28" y="36">DISCORD</text>
+  <text class="lane-title" x="318" y="36">NEST-DISCORD WORKER (CLOUDFLARE)</text>
+  <text class="lane-title" x="798" y="36">NEST</text>
+
+  <!-- Discord -->
+  <rect class="box" x="28" y="60" width="214" height="56" rx="6"/>
+  <text class="t" x="42" y="84">Gateway</text>
+  <text class="s" x="42" y="103">one WebSocket, every server</text>
+
+  <rect class="box" x="28" y="170" width="214" height="56" rx="6"/>
+  <text class="t" x="42" y="194">Interactions</text>
+  <text class="s" x="42" y="213">slash commands, ask buttons</text>
+
+  <rect class="box" x="28" y="290" width="214" height="56" rx="6"/>
+  <text class="t" x="42" y="314">Channel webhooks</text>
+  <text class="s" x="42" y="333">each agent posts as itself</text>
+
+  <rect class="box" x="28" y="470" width="214" height="56" rx="6"/>
+  <text class="t" x="42" y="494">Dashboard</text>
+  <text class="s" x="42" y="513">browser, signed in with Discord</text>
+
+  <!-- Worker -->
+  <rect class="box" x="318" y="60" width="324" height="56" rx="6"/>
+  <text class="t" x="332" y="84">GatewayDO</text>
+  <text class="s" x="332" y="103">the one connection; durable queue per server</text>
+
+  <rect class="box key" x="318" y="170" width="324" height="200" rx="6"/>
+  <text class="t" x="332" y="194">GuildDO, one per server</text>
+  <text class="s" x="332" y="216">agents: roles, webhooks, reply channels</text>
+  <text class="s" x="332" y="236">connections to external services</text>
+  <text class="s" x="332" y="256">durable outbox: every call to nest and</text>
+  <text class="s" x="332" y="274">Discord, retried, rate limits waited out</text>
+  <text class="s" x="332" y="304">/mcp serves the agents' Discord tools</text>
+  <text class="s" x="332" y="322">(caller proven by Nest-Identity)</text>
+  <text class="s" x="332" y="352">/hooks/nest takes nest's events</text>
+
+  <rect class="box" x="318" y="470" width="324" height="56" rx="6"/>
+  <text class="t" x="332" y="494">SessionDO · DirectoryDO</text>
+  <text class="s" x="332" y="513">sign-ins; which server each agent is in</text>
+
+  <!-- nest -->
+  <rect class="box" x="798" y="60" width="234" height="56" rx="6"/>
+  <text class="t" x="812" y="84">Agents</text>
+  <text class="s" x="812" y="103">durable Claude Code brains</text>
+
+  <rect class="box" x="798" y="190" width="234" height="56" rx="6"/>
+  <text class="t" x="812" y="214">Catalog</text>
+  <text class="s" x="812" y="233">templates, connection capabilities</text>
+
+  <rect class="box" x="798" y="310" width="234" height="56" rx="6"/>
+  <text class="t" x="812" y="334">Broker</text>
+  <text class="s" x="812" y="353">OAuth tokens, API keys</text>
+
+  <rect class="box" x="798" y="470" width="234" height="56" rx="6"/>
+  <text class="t" x="812" y="494">Connected services</text>
+  <text class="s" x="812" y="513">their MCP servers (Linear, Notion…)</text>
+
+  <!-- Discord → Worker -->
+  <path class="a" d="M242 88 H316"/>
+  <text class="l" x="250" y="66">pings,</text>
+  <text class="l" x="250" y="80">replies</text>
+  <path class="a" d="M480 116 V168"/>
+  <text class="l" x="488" y="146">in order, per server</text>
+  <path class="a" d="M242 198 H316"/>
+  <text class="l" x="250" y="176">spawn,</text>
+  <text class="l" x="250" y="190">approve</text>
+  <path class="a" d="M316 318 H244"/>
+  <text class="l" x="252" y="310">posts</text>
+  <path class="a" d="M242 498 H316"/>
+  <text class="l" x="250" y="490">/api</text>
+  <path class="a" d="M480 468 V372"/>
+  <text class="l" x="488" y="430">configure agents</text>
+  <text class="l" x="488" y="446">and connections</text>
+
+  <!-- Worker ↔ nest -->
+  <path class="a" d="M642 196 H700 V92 H796"/>
+  <text class="l" x="706" y="70">create, inbox,</text>
+  <text class="l" x="706" y="84">end, answer</text>
+  <path class="a" d="M798 108 H740 V330 H644"/>
+  <text class="l" x="746" y="286">events,</text>
+  <text class="l" x="746" y="300">tool calls</text>
+  <path class="a" d="M642 222 H796"/>
+  <text class="l" x="748" y="214">writes</text>
+
+  <!-- inside nest -->
+  <path class="a" d="M915 310 V118"/>
+  <text class="l" x="922" y="290">bearer per call</text>
+  <path class="a" d="M1032 92 C1054 92 1054 494 1034 494"/>
+  <text class="l" x="972" y="440">MCP calls</text>
+</svg>
