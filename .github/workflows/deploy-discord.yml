@@ -1,0 +1,61 @@
+name: deploy discord
+
+# Deploys the Discord bot (discord/) to Cloudflare from the `discord` GitHub environment, then makes it ready:
+# its secrets, the nest API client, nest's webhook and setup (discord/README.md#deploy-from-github). Each step
+# is idempotent, so every run does them all.
+on:
+  push:
+    branches: [main]
+    paths: ["discord/**", ".github/workflows/deploy-discord.yml"]
+  workflow_dispatch:
+
+# One deploy at a time; a newer push waits rather than cancelling one halfway through its secrets.
+concurrency:
+  group: deploy-discord
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: discord
+    defaults:
+      run:
+        working-directory: discord
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: discord/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - name: wrangler.jsonc from the environment's variables
+        run: node scripts/configure.mjs
+        env:
+          NEST_CONTROL_PLANE: ${{ vars.NEST_CONTROL_PLANE }}
+          NEST_CELL: ${{ vars.NEST_CELL }}
+          PUBLIC_BASE_URL: ${{ vars.PUBLIC_BASE_URL }}
+          DISCORD_APPLICATION_ID: ${{ vars.DISCORD_APPLICATION_ID }}
+      - name: Build and deploy
+        run: npm run deploy
+      - name: Secrets, the nest client, nest's webhook, setup
+        run: node scripts/provision.mjs
+        env:
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          DISCORD_PUBLIC_KEY: ${{ secrets.DISCORD_PUBLIC_KEY }}
+          DISCORD_CLIENT_SECRET: ${{ secrets.DISCORD_CLIENT_SECRET }}
+          ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+          NEST_CLIENT_TOKEN: ${{ secrets.NEST_CLIENT_TOKEN }}
+          NEST_ADMIN_TOKEN: ${{ secrets.NEST_ADMIN_TOKEN }}
+          NEST_MCP_SERVICES: ${{ vars.NEST_MCP_SERVICES }}
+          NEST_MAX_AGENTS: ${{ vars.NEST_MAX_AGENTS }}
+          NEST_MAX_SANDBOXES: ${{ vars.NEST_MAX_SANDBOXES }}
+          NEST_MAX_KEYS: ${{ vars.NEST_MAX_KEYS }}

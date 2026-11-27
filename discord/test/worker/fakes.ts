@@ -225,6 +225,7 @@ async function discord(method: string, url: URL, body: any, headers: Headers): P
   if ((m = /^\/guilds\/(\d+)$/.exec(p))) return json({ id: m[1], name: "Test Server" });
   if ((m = /^\/guilds\/(\d+)\/channels$/.exec(p))) return json([...state.channels.values()].filter((c) => c.guild_id === m![1]));
   if (/^\/applications\/\d+\/commands$/.test(p) && method === "PUT") return json(body);
+  if (p === "/applications/@me" && method === "PATCH") return json({ id: APP_ID, ...body });
   return json({ code: 0, message: `fake has no ${method} ${p}` }, 404);
 }
 

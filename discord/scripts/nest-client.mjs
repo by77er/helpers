@@ -242,6 +242,8 @@ export async function run(io) {
     return 0;
   }
   if (typeof newToken !== "string" || !newToken) throw new Error("nest's answer held no token");
+  // Under GitHub Actions, masked before anything could show it.
+  if (io.env.GITHUB_ACTIONS === "true") io.out(`::add-mask::${newToken}`);
   if (o.toWrangler) {
     await wranglerPut(io.spawn, io.cwd, "NEST_CLIENT_TOKEN", newToken);
     io.err("Its token is in the Worker's NEST_CLIENT_TOKEN secret.");

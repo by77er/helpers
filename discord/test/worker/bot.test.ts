@@ -391,6 +391,9 @@ describe("setup", () => {
     const engineer = callsTo("PUT", "/v1/catalog/templates/discord/engineer")[0]!.body;
     expect(engineer).toMatchObject({ hands: "required", credential: "claude_oauth_token", capabilities: ["nest", "timers", "hands", "discord/discord"] });
     expect(callsTo("PUT", `/api/v10/applications/${APP_ID}/commands`)[0]!.body[0].name).toBe("agent");
+    // Discord's interactions point at this Worker.
+    expect(callsTo("PATCH", "/api/v10/applications/@me")[0]!.body).toEqual({ interactions_endpoint_url: `${BOT}/interactions` });
+    expect(((await res.json()) as { interactions: { set: boolean } }).interactions.set).toBe(true);
     await SELF.fetch(`${BOT}/admin/gateway/stop`, { method: "POST", headers: { authorization: "Bearer admin-token" } });
   });
 });

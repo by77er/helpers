@@ -91,8 +91,20 @@ async function admin(request: Request, env: Env, path: string): Promise<Response
       for (const [name, body] of Object.entries(catalog.capabilities)) await nest.putCatalog("capabilities", name, body);
       for (const [name, body] of Object.entries(catalog.templates)) await nest.putCatalog("templates", name, body);
       await discord.putCommands(env.DISCORD_APPLICATION_ID, COMMANDS);
+      // Discord sends its interactions here from now on (it checks the URL with a signed ping first). A refusal
+      // doesn't fail the setup: the answer says why, and the developer portal can set it by hand.
+      const endpoint = `${env.PUBLIC_BASE_URL}/interactions`;
+      let interactions: { endpoint: string; set: boolean; error?: string };
+      try {
+        await discord.setInteractionsEndpoint(endpoint);
+        interactions = { endpoint, set: true };
+      } catch (e) {
+        interactions = { endpoint, set: false, error: String(e instanceof Error ? e.message : e).slice(0, 300) };
+      }
       const status = await gateway(env).start();
-      return json({ catalog: { capabilities: Object.keys(catalog.capabilities), templates: Object.keys(catalog.templates) }, commands: COMMANDS.map((c) => c.name), gateway: status });
+      return json({
+        catalog: { capabilities: Object.keys(catalog.capabilities), templates: Object.keys(catalog.templates) }, commands: COMMANDS.map((c) => c.name), interactions, gateway: status,
+      });
     }
     case "POST /admin/nest-webhook": {
       // nest shows the signing secret once: put it with `wrangler secret put NEST_WEBHOOK_SECRET`.

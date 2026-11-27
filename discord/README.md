@@ -157,6 +157,51 @@ Admin routes all take `Authorization: Bearer $ADMIN_TOKEN`:
 - `GET /admin/status`: the gateway's state;
 - `POST /admin/gateway/start` and `POST /admin/gateway/stop`: turn the gateway on or off. Start also clears a fatal stop, such as a bad token (close 4004) or disallowed intents (4014).
 
+## Deploy from GitHub
+
+`.github/workflows/deploy-discord.yml` deploys on every push to `main` that touches `discord/`, or when run by hand. Everything comes from one GitHub environment, `discord` (Settings → Environments; limit it to the `main` branch). Each run:
+1. runs typecheck and tests;
+2. writes `wrangler.jsonc` from the variables (`scripts/configure.mjs`);
+3. builds and deploys;
+4. runs `scripts/provision.mjs`, which sets the Worker's secrets, makes or updates the nest client, registers nest's webhook once, and runs setup (the catalog, the slash commands, Discord's interactions URL, the gateway).
+
+Every step is idempotent, and no value is printed.
+
+**Variables:**
+
+| Name | What |
+|---|---|
+| `NEST_CONTROL_PLANE` | nest's base URL |
+| `NEST_CELL` | the cell agents run in |
+| `PUBLIC_BASE_URL` | this bot's URL (`https://nest-discord.<subdomain>.workers.dev`, or a custom domain) |
+| `DISCORD_APPLICATION_ID` | the developer portal's Application ID |
+| `CLOUDFLARE_ACCOUNT_ID` | the Cloudflare account to deploy to |
+| `NEST_MCP_SERVICES` | optional: the MCP servers admins may connect, separated by spaces, commas or lines (only with `NEST_ADMIN_TOKEN`) |
+| `NEST_MAX_AGENTS`, `NEST_MAX_SANDBOXES`, `NEST_MAX_KEYS` | optional: the grant's limits (only with `NEST_ADMIN_TOKEN`) |
+
+**Secrets:**
+
+| Name | What |
+|---|---|
+| `CLOUDFLARE_API_TOKEN` | a token from the "Edit Cloudflare Workers" template |
+| `DISCORD_BOT_TOKEN` | the bot's token |
+| `DISCORD_PUBLIC_KEY` | the application's public key |
+| `DISCORD_CLIENT_SECRET` | the OAuth2 client secret (the dashboard's sign-in) |
+| `ADMIN_TOKEN` | any long random string, for the bot's `/admin/*` |
+| `NEST_CLIENT_TOKEN` **or** `NEST_ADMIN_TOKEN` | how the bot gets into nest; see below |
+
+**Getting into nest, one of two ways:**
+- **`NEST_CLIENT_TOKEN` (least privilege, recommended):** the operator makes the client once with `scripts/nest-client.mjs`, and stores the token it prints as this secret. The workflow never holds nest's admin token. Changing the grant (adding a service) is the operator's: run the script again.
+- **`NEST_ADMIN_TOKEN` (fully automatic):** the workflow makes the client on its first run and puts its token straight into the Worker, then updates the grant from `NEST_MCP_SERVICES` and the limits on every run. This environment then holds nest's operator token, so protect it accordingly.
+
+**Still by hand, once, in the Discord developer portal:**
+- create the application and its bot;
+- turn on the Message Content intent;
+- add the OAuth2 redirect `https://<bot>/auth/callback`;
+- invite the bot with the link in [Setup](#setup).
+
+The interactions URL is set by the workflow through Discord's API. If Discord refuses it, the run's log says so, and you can set it in the portal.
+
 ## Develop
 
 ```sh

@@ -203,6 +203,15 @@ export class Discord {
     await this.call("PUT", `/channels/${channel}/messages/${message}/reactions/${encodeURIComponent(emoji)}/@me`);
   }
 
+  /**
+   * Point the application's interactions at `url` (Edit Current Application). Discord checks the URL at once
+   * by sending it a signed PING, which the Worker must answer.
+   * https://discord.com/developers/docs/resources/application#edit-current-application
+   */
+  async setInteractionsEndpoint(url: string): Promise<void> {
+    await this.call("PATCH", "/applications/@me", { interactions_endpoint_url: url });
+  }
+
   /** Replace the slash commands, globally. */
   putCommands(app: string, commands: unknown[]): Promise<unknown> {
     return this.call("PUT", `/applications/${app}/commands`, commands);
