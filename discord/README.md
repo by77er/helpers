@@ -114,35 +114,40 @@ Limits: 10 agents per server (`MAX_AGENTS` in `src/guild.ts`), within the nest g
    - Under OAuth2, add the redirect `https://<worker>/auth/callback` and note the client secret (for the dashboard's sign-in).
    - Under Bot, enable the **Message Content** privileged intent. Without it, pings arrive without their text. Bots in fewer than 100 servers don't need verification for it.
    - Note the Application ID, the Public Key and the bot token.
-2. **nest API client.** The operator creates it:
-   ```sh
-   curl -X POST "$NEST/v1/admin/clients" -H "authorization: Bearer $ADMIN" -d '{
-     "name": "discord",
-     "grant": {"cells": ["use1"], "credentials": ["claude_oauth_token"],
-               "mcp_urls": ["https://<this worker>/mcp"], "max_agents": 50, "max_sandboxes": 10}}'
-   ```
-   The client's name must be `discord`, because it's the catalog namespace (`NAMESPACE` in `src/catalog.ts`). The token is shown once.
-
-   For connections, the grant also lists the MCP servers a server's admins may connect, exact or as a prefix ending in `/` (for example `"https://mcp.linear.app/"`), and `"secrets": {"max_count": 20, "max_bytes": 4096}` for API keys. A connection to a server outside `mcp_urls` is refused. Connections need a nest with client-owned MCP credentials.
-3. **Deploy the Worker:**
+2. **Configure the Worker:** in `wrangler.jsonc`, set `NEST_CONTROL_PLANE`, `NEST_CELL`, `PUBLIC_BASE_URL` and `DISCORD_APPLICATION_ID`.
+3. **The nest API client.** `scripts/nest-client.mjs` makes it (or updates an existing one) with the operator's admin token, and puts its token straight into the Worker's `NEST_CLIENT_TOKEN` secret:
    ```sh
    npm ci
-   # Set NEST_CONTROL_PLANE, NEST_CELL, PUBLIC_BASE_URL and DISCORD_APPLICATION_ID in wrangler.jsonc.
-   for s in NEST_CLIENT_TOKEN DISCORD_BOT_TOKEN DISCORD_PUBLIC_KEY DISCORD_CLIENT_SECRET ADMIN_TOKEN; do npx wrangler secret put $s; done
+   NEST_ADMIN_TOKEN=<operator admin token> npm run nest-client -- --to-wrangler \
+     --service https://mcp.linear.app/ --service https://mcp.notion.com/mcp
+   ```
+   - It reads the nest URL, cell and bot URL from `wrangler.jsonc`; `--nest`, `--cell` and `--bot` override them. The admin token is read from the environment only, so it stays out of shell history.
+   - The grant it writes:
+     - `cells`: the cell;
+     - `credentials`: `claude_oauth_token`;
+     - `mcp_urls`: the bot's own `/mcp`, and each `--service`;
+     - up to 50 agents (`--max-agents`), 10 sandboxes (`--max-sandboxes`) and 20 API keys (`--max-keys`).
+   - **`--service`:** an MCP server a server's admins may connect, exact or as a prefix ending in `/`. A connection to anything else is refused. Connections need a nest with client-owned MCP credentials.
+   - **Run it again** to add services or change limits. It updates the existing client's grant, keeping what's there; `--replace-services` sets the services to exactly those given. The client's token is unchanged unless you pass `--rotate`.
+   - **Other options:** `--dry-run` shows the request and sends nothing. Without `--to-wrangler`, the token is printed once on stdout. `--help` lists every option.
+   - The client is always named `discord`, because that's the catalog namespace (`NAMESPACE` in `src/catalog.ts`).
+4. **Deploy the Worker:**
+   ```sh
+   for s in DISCORD_BOT_TOKEN DISCORD_PUBLIC_KEY DISCORD_CLIENT_SECRET ADMIN_TOKEN; do npx wrangler secret put $s; done
    npm run deploy   # vite build, then wrangler deploy
    ```
-4. **nest's events.** Ask nest for the webhook, then store its secret:
+5. **nest's events.** Ask nest for the webhook, then store its secret:
    ```sh
    curl -X POST https://<worker>/admin/nest-webhook -H "authorization: Bearer $ADMIN_TOKEN"
    npx wrangler secret put NEST_WEBHOOK_SECRET   # paste the secret from the answer
    ```
-5. **Interactions endpoint.** In the developer portal, under General Information, set it to `https://<worker>/interactions`. Discord verifies it right away; the Worker answers its signed ping.
-6. **Setup.** This writes the catalog into nest (the capability, then the templates), registers the slash commands and starts the gateway:
+6. **Interactions endpoint.** In the developer portal, under General Information, set it to `https://<worker>/interactions`. Discord verifies it right away; the Worker answers its signed ping.
+7. **Setup.** This writes the catalog into nest (the capability, then the templates), registers the slash commands and starts the gateway:
    ```sh
    curl -X POST https://<worker>/admin/setup -H "authorization: Bearer $ADMIN_TOKEN"
    ```
    It's idempotent: run it again after changing the catalog or the commands.
-7. **Invite the bot:**
+8. **Invite the bot:**
    ```
    https://discord.com/oauth2/authorize?client_id=<APP_ID>&scope=bot+applications.commands&permissions=275683281984
    ```

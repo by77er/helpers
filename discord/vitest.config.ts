@@ -19,7 +19,7 @@ const jwk = async (k: CryptoKey) => {
 export default defineConfig({
   test: {
     projects: [
-      { test: { name: "unit", environment: "node", include: ["test/unit/**/*.test.ts"] } },
+      { test: { name: "unit", environment: "node", include: ["test/unit/**/*.test.{ts,mjs}"] } },
       {
         plugins: [
           cloudflareTest({

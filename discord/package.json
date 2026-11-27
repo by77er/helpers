@@ -8,7 +8,8 @@
     "build": "vite build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "deploy": "vite build && wrangler deploy"
+    "deploy": "vite build && wrangler deploy",
+    "nest-client": "node scripts/nest-client.mjs"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "1.63.1",
