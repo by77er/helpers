@@ -79,6 +79,9 @@ export const PREBUILT: Record<string, Prebuilt> = {
   },
 };
 
+/** A prebuilt template by its kind: own keys only (`constructor`, typed into the slash command, is none). */
+export const prebuilt = (kind: string): Prebuilt | undefined => (Object.hasOwn(PREBUILT, kind) ? PREBUILT[kind] : undefined);
+
 export const templateName = (entry: string) => `${NAMESPACE}/${entry}`;
 export const CAPABILITY = `${NAMESPACE}/discord`;
 
@@ -185,7 +188,7 @@ export const TEMPLATE_LIMITS = { title: 40, description: 120, instructions: 4000
 
 /** A prebuilt template as a server template's starting point. */
 export function prebuiltSpec(kind: string): TemplateSpec | null {
-  const p = PREBUILT[kind];
+  const p = prebuilt(kind);
   if (!p) return null;
   return { title: p.title, description: p.description, instructions: p.prompt, model: "default", web: true, tasks: true, timers: true, sandbox: p.hands, connections: [] };
 }
@@ -231,7 +234,7 @@ export function templateId(title: string, taken: (id: string) => boolean): strin
   let base = title.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 16).replace(/-+$/, "");
   if (!/^[a-z]/.test(base)) base = `t${base}`.slice(0, 16);
   if (base.length < 2) base = `${base}t`;
-  const free = (id: string) => !PREBUILT[id] && !taken(id);
+  const free = (id: string) => !prebuilt(id) && !taken(id);
   if (free(base)) return base;
   for (let n = 2; ; n++) if (free(`${base}-${n}`)) return `${base}-${n}`;
 }

@@ -7,7 +7,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { agentAvatarSeed, avatarUrl } from "./avatar";
 import {
-  connectionBody, connectionCapability, connectionSecret, customTemplate, guildTemplateName, PREBUILT, readTemplateSpec, spawnOverrides, template, templateId, templateName,
+  connectionBody, connectionCapability, connectionSecret, customTemplate, guildTemplateName, PREBUILT, prebuilt, readTemplateSpec, spawnOverrides, template, templateId, templateName,
   type TemplateSpec, versionChange, versionTemplateName,
 } from "./catalog";
 import { type Channel, type Discord, DiscordError, discordFrom, ERR, everyoneCanView, type Message, PERM, TEXT_TYPES, THREAD_TYPES } from "./discord";
@@ -78,7 +78,12 @@ export type ConnectionRow = {
 };
 
 /** What the dashboard shows of a connection: its row, and whether it can be used now. */
-export type ConnectionView = Omit<ConnectionRow, "state"> & { status: "ready" | "authorized" | "unauthorized" | "reauthorize" | "unknown"; detail: string | null };
+export type ConnectionView = Omit<ConnectionRow, "state"> & {
+  status: "ready" | "authorized" | "unauthorized" | "reauthorize" | "unknown";
+  detail: string | null;
+  /** Its removal started and didn't finish: no template may list it (Remove again finishes it). */
+  removing: boolean;
+};
 
 /** Connections a guild may have at once. */
 export const MAX_CONNECTIONS = 8;
@@ -94,6 +99,7 @@ export type AgentOverview = Omit<AgentRow, "spawn_key" | "sandbox_id" | "depth" 
   /** For a server template: its latest version, and what moving to it takes (`same`: nothing; null: a prebuilt). */
   template_latest: number | null;
   template_change: "same" | "instructions" | "respawn" | null;
+  template_gone: boolean;
 };
 
 type ChannelRow = {
@@ -121,6 +127,8 @@ export type Job =
       interaction: Interaction | null;
       /** Ended and spawned again, from its template's latest version: a fresh conversation, the same role. */
       respawn?: true;
+      /** The agent it replaces: replies to that one's messages reach this one. */
+      previous?: string;
     }
   /** Delete the nest templates of versions nothing needs any more. */
   | { kind: "gc_templates" }
@@ -382,7 +390,17 @@ export class GuildDO extends DurableObject<Env> {
   /** A job given up: what's left is undone and whoever asked is told. */
   private async failed(job: Job, e: unknown): Promise<void> {
     if (job.kind !== "spawn") return;
+    const why = String(e instanceof Error ? e.message : e).slice(0, 300);
     const row = this.agentByName(job.name);
+    // Said where it would have introduced itself, when no interaction will say it (a respawn, the dashboard).
+    if (!job.interaction && job.channel_id && row?.state === "spawning") {
+      await this.enqueue({
+        kind: "post", agent_id: row.agent_id ?? "", name: row.name, avatar_url: row.avatar_url, channel_id: job.channel_id,
+        content: `*Couldn't ${job.respawn ? "respawn" : "spawn"} ${row.name}: ${why}*`, depth: MAX_HOPS + 1, notice: true, sent: 0, posted: [],
+      });
+    }
+    // Its version may be left in nest by nothing else.
+    if (row?.template_version) await this.enqueue({ kind: "gc_templates" }, "gc_templates");
     if (row && row.state === "spawning") {
       this.sql.exec("DELETE FROM agents WHERE name = ?", job.name);
       if (row.role_id) await this.enqueue({ kind: "delete_role", role_id: row.role_id });
@@ -395,7 +413,7 @@ export class GuildDO extends DurableObject<Env> {
         }
       }
     }
-    if (job.interaction) await this.enqueue({ kind: "followup", interaction: job.interaction, content: `Couldn't spawn **${job.name}**: ${String(e instanceof Error ? e.message : e).slice(0, 300)}` });
+    if (job.interaction) await this.enqueue({ kind: "followup", interaction: job.interaction, content: `Couldn't spawn **${job.name}**: ${why}` });
   }
 
   // ---- spawning and ending ----
@@ -420,10 +438,11 @@ export class GuildDO extends DurableObject<Env> {
   }
 
   /** A template to spawn from, by a prebuilt's kind or a server template's id or name: its id and current version (null: a prebuilt). */
-  private resolveTemplate(ref: string): { id: string; version: number | null } | null {
-    if (PREBUILT[ref]) return { id: ref, version: null };
+  private resolveTemplate(ref: string, o: { byName: boolean } = { byName: true }): { id: string; version: number | null } | null {
+    if (prebuilt(ref)) return { id: ref, version: null };
     const byId = this.sql.exec<TemplateRow>("SELECT * FROM templates WHERE id = ? AND state = 'active' AND current > 0", ref).toArray()[0];
     if (byId) return { id: byId.id, version: byId.current };
+    if (!o.byName) return null;
     const lower = ref.trim().toLowerCase();
     const pre = Object.entries(PREBUILT).find(([, p]) => p.title.toLowerCase() === lower);
     if (pre) return { id: pre[0], version: null };
@@ -433,7 +452,7 @@ export class GuildDO extends DurableObject<Env> {
 
   /** What an agent's template is, as of the version it runs: its name, whether it has hands, and its spec for a server template. */
   private kindOf(row: Pick<AgentRow, "template" | "template_version">): { title: string; hands: boolean; spec: TemplateSpec | null } | null {
-    const pre = PREBUILT[row.template];
+    const pre = prebuilt(row.template);
     if (pre) return { title: pre.title, hands: pre.hands, spec: null };
     const spec = row.template_version ? this.spec(row.template, row.template_version) : null;
     return spec ? { title: spec.title, hands: spec.sandbox, spec } : null;
@@ -490,7 +509,7 @@ export class GuildDO extends DurableObject<Env> {
       } else {
         conns = this.activeConnections().map((c) => c.entry);
         tpl = conns.length ? guildTemplateName(guildId, row.template) : templateName(row.template);
-        if (conns.length) await nest.putCatalog("templates", tpl, template(PREBUILT[row.template]!, conns));
+        if (conns.length) await nest.putCatalog("templates", tpl, template(prebuilt(row.template)!, conns));
       }
       if (!current()) return;
       this.sql.exec("UPDATE agents SET spawn_template = ?, connections = ? WHERE spawn_key = ?", tpl, JSON.stringify(conns), key);
@@ -515,6 +534,8 @@ export class GuildDO extends DurableObject<Env> {
     }
     // Every retry records it again: a crash after the create mustn't leave nest's events unroutable.
     await directory(this.env).record(row.agent_id!, guildId);
+    // Respawned: replies to what the agent it replaces posted reach it.
+    if (job.previous) this.sql.exec("UPDATE posted SET agent_id = ? WHERE agent_id = ?", row.agent_id, job.previous);
     // Its template's version is in nest only until the create: whatever's no longer needed goes.
     if (kind.spec) await this.enqueue({ kind: "gc_templates" }, "gc_templates");
     const where = job.channel_id ? (await this.channel(job.channel_id))?.name : undefined;
@@ -615,6 +636,8 @@ export class GuildDO extends DurableObject<Env> {
         return {
           ...rest, nest_state, hands: !!kind?.hands, connections: connections ? (JSON.parse(connections) as string[]) : [],
           template_title: kind?.title ?? r.template, template_latest: latest?.version ?? null, template_change: latest?.change ?? null,
+          // A server template that was deleted: no respawn from it.
+          template_gone: !!r.template_version && !latest,
         };
       }),
     );
@@ -705,8 +728,9 @@ export class GuildDO extends DurableObject<Env> {
   /** For an agent on a server template: the template's latest version and what moving to it takes. */
   private latestChange(row: Pick<AgentRow, "template" | "template_version">): { version: number; change: "same" | "instructions" | "respawn" } | null {
     if (!row.template_version) return null;
-    const t = this.sql.exec<TemplateRow>("SELECT * FROM templates WHERE id = ?", row.template).toArray()[0];
-    if (!t || t.current <= row.template_version) return t ? { version: t.current, change: "same" } : null;
+    const t = this.sql.exec<TemplateRow>("SELECT * FROM templates WHERE id = ? AND state = 'active'", row.template).toArray()[0];
+    if (!t) return null;
+    if (t.current <= row.template_version) return { version: t.current, change: "same" };
     const from = this.spec(row.template, row.template_version);
     const to = this.spec(row.template, t.current);
     return { version: t.current, change: from && to ? versionChange(from, to) : "respawn" };
@@ -740,40 +764,64 @@ export class GuildDO extends DurableObject<Env> {
   }
 
   /**
-   * Save a template: a new one (`id` null), or a new version of one. The version is written to nest before it's
-   * recorded, so nest's refusal (a model it won't take, a connection outside the app's grant) is the answer and
-   * nothing changes. Saving what the latest version already says makes no version.
+   * Save a template: a new one (`id` null), or a new version of one edited from version `base`. The version is
+   * written to nest before it's recorded, so nest's refusal (a model it won't take, a connection outside the
+   * app's grant) is the answer and nothing changes. Saving what the latest version already says makes no version.
+   * An edit from a version that's no longer the latest, or while another save of the template is under way, is
+   * refused: it would silently undo someone else's change.
    */
-  async saveTemplate(guildId: string, id: string | null, input: unknown, by: { id: string; username: string }): Promise<{ id: string; version: number } | { error: string }> {
+  async saveTemplate(
+    guildId: string, id: string | null, input: unknown, base: number | null, by: { id: string; username: string },
+  ): Promise<{ id: string; version: number } | { error: string; conflict?: true }> {
     this.bind(guildId);
     const read = readTemplateSpec(input, this.activeConnections().map((c) => c.entry));
     if ("error" in read) return read;
-    const spec = read.spec;
-    let t: TemplateRow | undefined;
+    if (id !== null && base === null) return { error: "say which version you edited (base_version)" };
+    return this.writeVersion(guildId, id, read.spec, base, by);
+  }
+
+  /** The save itself, for a spec already checked (`saveTemplate`, or a connection's removal). */
+  private async writeVersion(
+    guildId: string, id: string | null, spec: TemplateSpec, base: number | null, by: { id: string; username: string },
+  ): Promise<{ id: string; version: number } | { error: string; conflict?: true }> {
+    const title = spec.title.toLowerCase();
+    const clash = Object.values(PREBUILT).some((p) => p.title.toLowerCase() === title) ||
+      this.activeTemplates().some((t) => t.id !== id && this.spec(t.id, t.current)?.title.toLowerCase() === title);
+    if (clash) return { error: `there's already a template called ${spec.title} here` };
+    let isNew = false;
     if (id === null) {
-      if (this.activeTemplates().length >= MAX_TEMPLATES) return { error: `this server already has ${MAX_TEMPLATES} templates: delete one first` };
+      // Counting the ones being made too, so saves at once can't pass the limit together.
+      if (this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM templates WHERE state = 'active'").one().n >= MAX_TEMPLATES) {
+        return { error: `this server already has ${MAX_TEMPLATES} templates: delete one first` };
+      }
       const taken = (x: string) => this.sql.exec("SELECT 1 FROM templates WHERE id = ?", x).toArray().length > 0;
       id = templateId(spec.title, taken);
       this.sql.exec("INSERT INTO templates (id, state, current, created_by, created_ms) VALUES (?, 'active', 0, ?, ?)", id, by.username, Date.now());
+      isNew = true;
     } else {
-      t = this.sql.exec<TemplateRow>("SELECT * FROM templates WHERE id = ? AND state = 'active' AND current > 0", id).toArray()[0];
+      const t = this.sql.exec<TemplateRow>("SELECT * FROM templates WHERE id = ? AND state = 'active' AND current > 0", id).toArray()[0];
       if (!t) return { error: "there's no such template here" };
+      if (t.current !== base) return { error: `someone saved a newer version (v${t.current}) since: reload and edit that`, conflict: true };
+      // A save under way holds a version past the latest; one older than a minute was cut off (an eviction).
+      const busy = this.sql.exec("SELECT 1 FROM template_versions WHERE id = ? AND version > ? AND ms > ?", id, t.current, Date.now() - 60_000).toArray().length > 0;
+      if (busy) return { error: "this template is being saved right now: try again in a moment", conflict: true };
       const latest = this.spec(id, t.current);
       if (latest && JSON.stringify(latest) === JSON.stringify(spec)) return { id, version: t.current };
     }
-    // The next version, reserved before the write (two saves at once get two numbers).
-    const version = this.sql.exec<{ n: number | null }>("SELECT MAX(version) AS n FROM template_versions WHERE id = ?", id).one().n ?? 0;
-    const n = version + 1;
+    // The next version, reserved before the write; a cut-off one's number is reused.
+    this.sql.exec("DELETE FROM template_versions WHERE id = ? AND in_nest = 0 AND version > (SELECT current FROM templates WHERE id = ?)", id, id);
+    const n = (this.sql.exec<{ n: number | null }>("SELECT MAX(version) AS n FROM template_versions WHERE id = ?", id).one().n ?? 0) + 1;
     this.sql.exec("INSERT INTO template_versions (id, version, spec, in_nest, by, ms) VALUES (?, ?, ?, 0, ?, ?)", id, n, JSON.stringify(spec), by.username, Date.now());
     try {
       await this.nest().putCatalog("templates", versionTemplateName(guildId, id, n), customTemplate(spec));
     } catch (e) {
       this.sql.exec("DELETE FROM template_versions WHERE id = ? AND version = ?", id, n);
-      if (!t) this.sql.exec("DELETE FROM templates WHERE id = ? AND current = 0", id);
+      if (isNew) this.sql.exec("DELETE FROM templates WHERE id = ? AND current = 0", id);
       return { error: nestProblem(e) };
     }
     this.sql.exec("UPDATE template_versions SET in_nest = 1 WHERE id = ? AND version = ?", id, n);
-    this.sql.exec("UPDATE templates SET current = MAX(current, ?) WHERE id = ?", n, id);
+    // Only from the version it was based on (another writer can't have moved it: the reservation kept them out).
+    this.sql.exec("UPDATE templates SET current = ? WHERE id = ? AND current = ?", n, id, isNew ? 0 : base);
     await this.enqueue({ kind: "gc_templates" }, "gc_templates");
     return { id, version: n };
   }
@@ -797,12 +845,18 @@ export class GuildDO extends DurableObject<Env> {
     const needed = (id: string, version: number) =>
       this.sql.exec("SELECT 1 FROM templates WHERE id = ? AND state = 'active' AND current = ?", id, version).toArray().length > 0 ||
       this.sql.exec("SELECT 1 FROM agents WHERE template = ? AND template_version = ? AND agent_id IS NULL AND state = 'spawning'", id, version).toArray().length > 0;
-    const written = this.sql.exec<VersionRow>("SELECT * FROM template_versions WHERE in_nest = 1").toArray();
-    for (const v of written) {
-      if (needed(v.id, v.version)) continue;
-      await this.nest().deleteCatalog("templates", versionTemplateName(this.guildId(), v.id, v.version));
-      // A spawn that wrote it again meanwhile keeps it.
-      if (!needed(v.id, v.version)) this.sql.exec("UPDATE template_versions SET in_nest = 0 WHERE id = ? AND version = ?", v.id, v.version);
+    // Pass after pass until one deletes nothing: a save or a delete while this job awaits nest can't queue another
+    // run (this one's row holds the key), so this run picks up what it changed. The last pass has no await, so
+    // nothing changes between it and the job's end.
+    for (let deleted = true; deleted; ) {
+      deleted = false;
+      for (const v of this.sql.exec<VersionRow>("SELECT * FROM template_versions WHERE in_nest = 1").toArray()) {
+        if (needed(v.id, v.version)) continue;
+        await this.nest().deleteCatalog("templates", versionTemplateName(this.guildId(), v.id, v.version));
+        deleted = true;
+        // A spawn that wrote it again meanwhile keeps it.
+        if (!needed(v.id, v.version)) this.sql.exec("UPDATE template_versions SET in_nest = 0 WHERE id = ? AND version = ?", v.id, v.version);
+      }
     }
   }
 
@@ -834,7 +888,8 @@ export class GuildDO extends DurableObject<Env> {
     this.bind(guildId);
     const row = this.agentByName(name);
     if (!row?.agent_id || row.state !== "live") return { error: `there's no live agent called ${name} here` };
-    const kind = this.resolveTemplate(row.template);
+    // By its id only: a newer template that took the deleted one's name isn't this one.
+    const kind = this.resolveTemplate(row.template, { byName: false });
     if (!kind) return { error: `${row.name}'s template was deleted: end it, or spawn a new agent from another template` };
     // One synchronous step: the old agent's row goes (its end job ends it in nest, keeping the role), and the new
     // one takes the name and the role.
@@ -845,7 +900,7 @@ export class GuildDO extends DurableObject<Env> {
       row.name, kind.id, kind.version, crypto.randomUUID(), row.role_id, row.avatar_url, row.reply_channel, row.created_by, row.created_by_name, Date.now(), row.instructions,
     );
     await this.enqueue({ kind: "end", agent_id: row.agent_id, sandbox_id: row.sandbox_id, name: row.name, spawn_key: row.spawn_key, role_id: null, by: `a respawn by ${by.username}`, interaction: null });
-    await this.enqueue({ kind: "spawn", name: row.name, spawner: by, instructions: row.instructions, channel_id: row.reply_channel ?? "", interaction: null, respawn: true });
+    await this.enqueue({ kind: "spawn", name: row.name, spawner: by, instructions: row.instructions, channel_id: row.reply_channel ?? "", interaction: null, respawn: true, previous: row.agent_id });
     return { ok: true };
   }
 
@@ -865,7 +920,8 @@ export class GuildDO extends DurableObject<Env> {
     } catch {
       // no token: unknown
     }
-    return Promise.all(rows.map(async ({ state: _s, ...c }): Promise<ConnectionView> => {
+    return Promise.all(rows.map(async ({ state, ...row }): Promise<ConnectionView> => {
+      const c = { ...row, removing: state === "removing" };
       if (c.kind === "key") return { ...c, status: "ready", detail: null };
       if (!nest) return { ...c, status: "unknown", detail: null };
       try {
@@ -954,11 +1010,15 @@ export class GuildDO extends DurableObject<Env> {
       }
       // A server template that uses it gets a version without it; then every version of any template that's still
       // in nest and lists it leaves nest (a spawn waiting on one of those fails, and says why).
-      for (const t of this.activeTemplates()) {
-        const spec = this.spec(t.id, t.current)!;
-        if (!spec.connections.some((x) => x.entry === entry)) continue;
-        const r = await this.saveTemplate(guildId, t.id, { ...spec, connections: spec.connections.filter((x) => x.entry !== entry) }, { id: "", username: `removing ${c.name}` });
-        if ("error" in r) return r;
+      // Each read again just before its save (an earlier save awaited nest), and saved without any connection
+      // that isn't active (this one, or another being removed).
+      for (const { id } of this.activeTemplates()) {
+        const t = this.sql.exec<TemplateRow>("SELECT * FROM templates WHERE id = ? AND state = 'active'", id).toArray()[0];
+        const spec = t && this.spec(id, t.current);
+        if (!t || !spec || !spec.connections.some((x) => x.entry === entry)) continue;
+        const active = new Set(this.activeConnections().map((x) => x.entry));
+        const r = await this.writeVersion(guildId, id, { ...spec, connections: spec.connections.filter((x) => active.has(x.entry)) }, t.current, { id: "", username: `removing ${c.name}` });
+        if ("error" in r) return { error: `couldn't take ${c.name} out of the template ${spec.title}: ${r.error}` };
       }
       for (const v of this.sql.exec<VersionRow>("SELECT * FROM template_versions WHERE in_nest = 1").toArray()) {
         if (!(JSON.parse(v.spec) as TemplateSpec).connections.some((x) => x.entry === entry)) continue;

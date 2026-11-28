@@ -113,12 +113,16 @@ Beside the four prebuilt kinds, a server's admins write templates of their own o
   - nest copies a template into an agent at spawn, so a running agent keeps its version. Its row shows when its template moved on.
   - **Update instructions** tells it its template's new instructions as a message, when they're all that changed.
   - **Respawn** ends it and spawns it again from the latest version, under the same name and role, keeping its avatar, instructions and spawner. It starts a fresh conversation. A prebuilt agent's respawn gets the server's connections as they are now.
+    - Replies to the old agent's messages reach the new one.
+    - A respawn that fails says so in the agent's channel, as does a dashboard spawn that fails.
+- **Edits take turns:** an edit names the version it was made from (`base_version`). nest-discord refuses it (409) if someone saved a newer one since, or while another save of the template is under way, so nobody's change is silently undone.
 - **In nest:**
   - A version stays in nest only while it's its template's latest, or a spawn from it hasn't created its agent yet. A cleanup job deletes the others (`gc_templates` in `src/guild.ts`).
   - "Ask every call" becomes an `ask` rule in the spawn's overrides (`discord-c<id>_*`), which a client's spawn may add since it only takes permissions away. A call it matches is posted with Approve and Deny buttons, reads included.
   - A connection's own "Ask in Discord before each action" setting stays server-wide: it lives on the connection's nest capability.
 - **Deleting a template:** nothing new spawns from it. Its agents keep running (a respawn is refused), and its versions leave nest.
 - **Removing a connection** first saves a new version, without it, of every template that uses it. Then it deletes from nest every version still there that lists it, and only then the capability.
+- **Names** are unique in the server, prebuilt ones included (ignoring case), so a template's name picks it in `/agent spawn`.
 - **Ids** come from the name: lowercase letters, digits and `-`, unique in the server, never a prebuilt's (`assistant-2`).
 - **Limits:** 25 templates per server (`MAX_TEMPLATES`).
 - **Not built:** picking single tools of a connection. nest's spawn overrides can narrow tools, but nest doesn't list a capability's tools to a client, so the dashboard couldn't offer them.

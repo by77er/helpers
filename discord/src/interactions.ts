@@ -102,8 +102,20 @@ export async function interaction(i: Interaction, env: Env): Promise<Response> {
         const state = a.state === "live" ? "" : ` · ${a.state}`;
         return `• ${ping} · ${title}${state} · spawned by <@${a.created_by}> <t:${Math.floor(a.created_ms / 1000)}:R>`;
       });
-      const templates = choices.map((c) => `\`${c.value}\` ${c.name}`).join("\n");
-      return reply(`${lines.length ? lines.join("\n") : "No agents here yet."}\n\n**Templates**\n${templates}`);
+      // Inside Discord's 2,000 characters whatever the server has: the agents (at most 10), then as many
+      // template ids as fit, and how many more /agent spawn's autocomplete has.
+      const head = `${lines.length ? lines.join("\n") : "No agents here yet."}\n\n**Templates** (see them in /agent spawn)\n`;
+      const ids: string[] = [];
+      for (const [k, c] of choices.entries()) {
+        const more = choices.length - k;
+        const next = [...ids, `\`${c.value}\``].join(", ");
+        if (head.length + next.length + ` and ${more} more`.length > 1900) {
+          ids.push(`and ${more} more`);
+          break;
+        }
+        ids.push(`\`${c.value}\``);
+      }
+      return reply(`${head}${ids.join(", ")}`.slice(0, 2000));
     }
     case "end": {
       const r = await g.end(i.guild_id, opt("name") ?? "", user.username, { app: i.application_id, token: i.token });

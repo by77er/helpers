@@ -151,7 +151,7 @@ function TemplateRow({ guild, t, view, reload }: { guild: string; t: Template; v
 function TemplateForm({
   guild, view, editing, onDone, onCancel,
 }: { guild: string; view: GuildView; editing?: Template; onDone: () => Promise<void>; onCancel: () => void }) {
-  const usable = view.connections;
+  const usable = view.connections.filter((c) => !c.removing);
   const [spec, setSpec] = useState<TemplateSpec>(() => {
     const s = editing?.spec ?? view.templates.find((t) => t.kind === "prebuilt")?.spec ?? BLANK;
     // Only connections the server still has.
@@ -181,7 +181,7 @@ function TemplateForm({
         setBusy(true);
         setError(null);
         try {
-          await api.saveTemplate(guild, spec, editing?.id);
+          await api.saveTemplate(guild, spec, editing ? { id: editing.id, base: editing.version ?? 0 } : undefined);
           await onDone();
         } catch (err) {
           setError(err instanceof Error ? err.message : String(err));

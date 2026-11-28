@@ -2,10 +2,10 @@
 // nest, spawns from a version (with its ask rules), agents that show they're behind and are updated or
 // respawned, deletion, a connection's removal, and versions leaving nest once nothing needs them.
 
-import { env, SELF } from "cloudflare:test";
+import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { directory, guild } from "../../src/env";
-import { APP_ID, BOT, callsTo, channel, command, install, interact, member, reset, signIn, state } from "./fakes";
+import { APP_ID, BOT, callsTo, channel, command, install, interact, member, nestEvent, reset, signIn, state } from "./fakes";
 
 beforeAll(install);
 beforeEach(reset);
@@ -33,6 +33,10 @@ const until = <T>(fn: () => T | undefined | false | Promise<T | undefined | fals
     if (!v) throw new Error("not yet");
     return v;
   }, { timeout: 5000, interval: 20 });
+
+/** No cleanup job waits or runs in the guild's outbox. */
+const gcDone = (g: string) =>
+  runInDurableObject(guild(env, g), (_o, st) => st.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM jobs WHERE kind = 'gc_templates'").one().n === 0);
 
 type Agent = { name: string; state: string; template: string; template_title: string; template_version: number | null; template_latest: number | null; template_change: string | null };
 type Tpl = { id: string; kind: string; title: string; version: number | null; agents?: number; behind?: number; spec: { connections: { entry: string; ask: boolean }[] } };
@@ -87,9 +91,9 @@ describe("a server's own templates", () => {
     const rolesMade = callsTo("POST", `/api/v10/guilds/${g}/roles`).length;
 
     // The same spec again makes no version.
-    expect(await (await send("PUT", `${path}/support-desk`, cookie, { ...SPEC, connections: [] })).json()).toEqual({ id: "support-desk", version: 1 });
+    expect(await (await send("PUT", `${path}/support-desk`, cookie, { ...SPEC, connections: [], base_version: 1 })).json()).toEqual({ id: "support-desk", version: 1 });
     // New instructions alone: an update by message.
-    expect(await (await send("PUT", `${path}/support-desk`, cookie, { ...SPEC, instructions: "Answer in #support and #help.", connections: [] })).json()).toEqual({ id: "support-desk", version: 2 });
+    expect(await (await send("PUT", `${path}/support-desk`, cookie, { ...SPEC, instructions: "Answer in #support and #help.", connections: [], base_version: 1 })).json()).toEqual({ id: "support-desk", version: 2 });
     expect((await view(g, cookie)).agents[0]).toMatchObject({ template_version: 1, template_latest: 2, template_change: "instructions" });
     expect((await view(g, cookie)).templates.find((t) => t.id === "support-desk")).toMatchObject({ agents: 1, behind: 1 });
     expect((await send("POST", `/api/guilds/${g}/agents/Helper/update`, cookie)).status).toBe(200);
@@ -98,7 +102,7 @@ describe("a server's own templates", () => {
     expect((await view(g, cookie)).agents[0]).toMatchObject({ template_version: 2, template_change: "same" });
 
     // Another model: only a respawn moves an agent to it.
-    expect(await (await send("PUT", `${path}/support-desk`, cookie, { ...SPEC, model: "opus", instructions: "Answer in #support and #help.", connections: [] })).json()).toEqual({ id: "support-desk", version: 3 });
+    expect(await (await send("PUT", `${path}/support-desk`, cookie, { ...SPEC, model: "opus", instructions: "Answer in #support and #help.", connections: [], base_version: 2 })).json()).toEqual({ id: "support-desk", version: 3 });
     expect((await view(g, cookie)).agents[0]!.template_change).toBe("respawn");
     expect((await send("POST", `/api/guilds/${g}/agents/Helper/update`, cookie)).status).toBe(400);
     expect((await send("POST", `/api/guilds/${g}/agents/Helper/respawn`, cookie)).status).toBe(202);
@@ -126,8 +130,9 @@ describe("a server's own templates", () => {
     await send("POST", `/api/guilds/${g}/agents`, cookie, { template: "support-desk", name: "Helper", channel_id: general });
     await until(() => callsTo("POST", "/v1/agents").filter((c) => c.body.labels?.guild === g).length === 3);
     // v2 while the spawn from v1 waits to retry: cleaning up (which runs at once) must leave v1.
-    await send("PUT", `/api/guilds/${g}/templates/support-desk`, cookie, { ...SPEC, instructions: "Newer.", connections: [] });
-    await new Promise((r) => setTimeout(r, 500));
+    expect((await send("PUT", `/api/guilds/${g}/templates/support-desk`, cookie, { ...SPEC, instructions: "Newer.", connections: [], base_version: 1 })).status).toBe(200);
+    // The cleanup ran (its job is done) and kept v1.
+    await until(() => gcDone(g));
     expect(state.catalog.templates.has(`discord/g${g}-support-desk-v1`)).toBe(true);
     const live = await until(async () => (await guild(env, g).list(g)).find((a) => a.state === "live"));
     expect(live.template_version).toBe(1);
@@ -141,9 +146,12 @@ describe("a server's own templates", () => {
     expect((await send("POST", path, cookie, { ...SPEC, title: "" })).status).toBe(400);
     expect((await send("POST", path, cookie, { ...SPEC, instructions: "x".repeat(4001) })).status).toBe(400);
     expect((await send("POST", path, cookie, { ...SPEC, connections: [{ entry: "cnope123", ask: false }] })).status).toBe(400);
-    expect((await send("PUT", `${path}/nope`, cookie, SPEC)).status).toBe(400);
-    expect(await (await send("POST", path, cookie, { ...SPEC, title: "Assistant" })).json()).toEqual({ id: "assistant-2", version: 1 });
-    expect(await (await send("POST", path, cookie, { ...SPEC, title: "Assistant!" })).json()).toEqual({ id: "assistant-3", version: 1 });
+    expect((await send("PUT", `${path}/nope`, cookie, { ...SPEC, base_version: 1 })).status).toBe(400);
+    // A prebuilt's name, or another template's, would make picking by name ambiguous.
+    expect((await send("POST", path, cookie, { ...SPEC, title: "assistant" })).status).toBe(400);
+    expect(await (await send("POST", path, cookie, { ...SPEC, title: "Assistant!" })).json()).toEqual({ id: "assistant-2", version: 1 });
+    expect((await send("POST", path, cookie, { ...SPEC, title: "ASSISTANT!" })).status).toBe(400);
+    expect(await (await send("POST", path, cookie, { ...SPEC, title: "Assistant?" })).json()).toEqual({ id: "assistant-3", version: 1 });
   });
 
   it("deletes a template: nothing new spawns from it, its agents keep running, and its versions leave nest", async () => {
@@ -186,5 +194,78 @@ describe("a server's own templates", () => {
     expect(await complete("sup")).toEqual([{ name: "Support desk: Answers questions from the docs.", value: "support-desk" }]);
     expect((await command(g, general, member("7", "alice", "32"), "spawn", { template: "Support desk", name: "Desk" })).status).toBe(200);
     await until(async () => (await guild(env, g).list(g)).find((a) => a.name === "Desk" && a.state === "live" && a.template === "support-desk"));
+  });
+
+  it("refuses an edit from a version that's no longer the latest, or one that doesn't say which it edited", async () => {
+    const { g, cookie } = await world();
+    const path = `/api/guilds/${g}/templates`;
+    await send("POST", path, cookie, { ...SPEC, connections: [] });
+    expect((await send("PUT", `${path}/support-desk`, cookie, { ...SPEC, instructions: "A." })).status).toBe(400);
+    expect((await send("PUT", `${path}/support-desk`, cookie, { ...SPEC, instructions: "A.", base_version: 1 })).status).toBe(200);
+    // A second editor still on v1: their save would undo v2.
+    const stale = await send("PUT", `${path}/support-desk`, cookie, { ...SPEC, instructions: "B.", base_version: 1 });
+    expect(stale.status).toBe(409);
+    expect(((await stale.json()) as { error: string }).error).toContain("v2");
+    expect((await view(g, cookie)).templates.find((t) => t.id === "support-desk")).toMatchObject({ version: 2 });
+  });
+
+  it("takes no inherited name for a prebuilt template", async () => {
+    const { g, general, cookie } = await world();
+    await connect(g, cookie, "Linear", "oauth");
+    for (const t of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
+      const r = (await (await command(g, general, member("7", "alice", "32"), "spawn", { template: t, name: `X${t.length}` })).json()) as { data: { content: string } };
+      expect(r.data.content).toContain("no agent template called");
+      expect((await send("POST", `/api/guilds/${g}/agents`, cookie, { template: t, name: "Y", channel_id: general })).status).toBe(400);
+    }
+    expect([...state.catalog.templates.keys()].filter((k) => k.startsWith(`discord/g${g}-`))).toEqual([]);
+  });
+
+  it("keeps /agent list inside Discord's 2,000 characters with a full server", async () => {
+    const { g, general, cookie } = await world();
+    for (let i = 0; i < 25; i++) {
+      const r = await send("POST", `/api/guilds/${g}/templates`, cookie, { ...SPEC, title: `A rather long template name ${String(i).padStart(2, "0")}x`, description: "d".repeat(120), connections: [] });
+      expect(r.status).toBe(201);
+    }
+    expect((await send("POST", `/api/guilds/${g}/templates`, cookie, { ...SPEC, title: "One too many", connections: [] })).status).toBe(400);
+    const r = (await (await command(g, general, member("7", "alice", "32"), "list")).json()) as { data: { content: string } };
+    expect(r.data.content.length).toBeLessThanOrEqual(2000);
+    expect(r.data.content).toContain("`assistant`");
+  });
+
+  it("routes replies to a respawned agent's earlier messages to it", async () => {
+    const { g, general, cookie } = await world();
+    await send("POST", `/api/guilds/${g}/templates`, cookie, { ...SPEC, connections: [] });
+    await send("POST", `/api/guilds/${g}/agents`, cookie, { template: "support-desk", name: "Helper", channel_id: general });
+    const first = await until(async () => (await guild(env, g).list(g)).find((a) => a.state === "live"));
+    await guild(env, g).onMessage(g, { id: `${g}m1`, channel_id: general, guild_id: g, author: { id: "8", username: "bob" }, content: "hi", mention_roles: [first.role_id!], attachments: [] } as never);
+    expect((await nestEvent({ id: `${g}e1`, type: "agent.turn_completed", agent: first.agent_id, turn: "t1", text: "Hello." })).status).toBe(200);
+    const post = await until(() => callsTo("POST", /^\/api\/v10\/webhooks\/\d+\/[^/]+$/).find((c) => c.body.content === "Hello." && c.url.searchParams.get("wait")));
+    const hookId = /webhooks\/(\d+)\//.exec(post.url.pathname)![1]!;
+    const said = await until(() => runInDurableObject(guild(env, g), (_o, st) => st.storage.sql.exec<{ message_id: string }>("SELECT message_id FROM posted").toArray()[0]?.message_id));
+    expect((await send("POST", `/api/guilds/${g}/agents/Helper/respawn`, cookie)).status).toBe(202);
+    const second = await until(async () => (await guild(env, g).list(g)).find((a) => a.state === "live" && a.agent_id !== first.agent_id));
+    const reply = { id: `${g}m2`, channel_id: general, guild_id: g, author: { id: "8", username: "bob" }, content: "and?", mention_roles: [], attachments: [],
+      referenced_message: { id: said, channel_id: general, webhook_id: hookId, author: { id: hookId, username: "Helper" }, content: "Hello.", mention_roles: [], attachments: [] } };
+    expect(await guild(env, g).onMessage(g, reply as never)).toBe(1);
+    await until(() => callsTo("POST", `/v1/agents/${second.agent_id}/inbox`).find((c) => c.body.request_id === `msg:${g}m2`));
+  });
+
+  it("says in the channel when a respawn fails, and offers no respawn once its template is deleted", async () => {
+    const { g, general, cookie } = await world();
+    await send("POST", `/api/guilds/${g}/templates`, cookie, { ...SPEC, connections: [] });
+    await send("POST", `/api/guilds/${g}/agents`, cookie, { template: "support-desk", name: "Helper", channel_id: general });
+    const first = await until(async () => (await guild(env, g).list(g)).find((a) => a.state === "live"));
+    await guild(env, g).onMessage(g, { id: `${g}m1`, channel_id: general, guild_id: g, author: { id: "8", username: "bob" }, content: "hi", mention_roles: [first.role_id!], attachments: [] } as never);
+    state.refuseCreates = "max_agents reached";
+    expect((await send("POST", `/api/guilds/${g}/agents/Helper/respawn`, cookie)).status).toBe(202);
+    const notice = await until(() => callsTo("POST", /^\/api\/v10\/webhooks\//).find((c) => typeof c.body.content === "string" && c.body.content.startsWith("*Couldn't respawn Helper")));
+    expect(notice.body).toMatchObject({ username: "Helper", allowed_mentions: { parse: [] } });
+    expect(notice.body.content).toContain("max_agents reached");
+    state.refuseCreates = null;
+
+    await send("POST", `/api/guilds/${g}/agents`, cookie, { template: "support-desk", name: "Desk", channel_id: general });
+    await until(async () => (await guild(env, g).list(g)).find((a) => a.name === "Desk" && a.state === "live"));
+    expect((await send("DELETE", `/api/guilds/${g}/templates/support-desk`, cookie)).status).toBe(200);
+    expect((await view(g, cookie)).agents.find((a) => a.name === "Desk")).toMatchObject({ template_gone: true, template_latest: null });
   });
 });

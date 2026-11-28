@@ -91,6 +91,7 @@ function ConnectionRow({ guild, c, reload }: { guild: string; c: Connection; rel
           </span>
         </div>
         <div className="row-meta label quiet">
+          {c.removing ? "removal unfinished: remove again · " : ""}
           {host(c.url)} · {c.kind === "oauth" ? "OAuth" : "API key"} · {c.mode === "approve" ? "asks before each action" : "acts without asking"} · by {c.created_by}
         </div>
         {c.detail && c.status !== "ready" && c.status !== "authorized" && <p className="note">{c.detail}</p>}

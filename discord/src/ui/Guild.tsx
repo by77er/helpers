@@ -147,6 +147,7 @@ function AgentRow({ guild, agent: a, view, reload }: { guild: string; agent: Age
           {title.toLowerCase()}
           {a.template_version !== null ? ` v${a.template_version}` : ""}
           {behind ? ` (template now v${a.template_latest})` : ""}
+          {a.template_gone ? " (template deleted)" : ""}
           {a.hands ? " · own sandbox" : ""}
           {channel ? ` · last in #${channel}` : ""} · by {a.created_by} · {ago(a.created_ms)}
           {!a.role_id && a.state === "live" ? " · role deleted" : ""}
@@ -220,9 +221,11 @@ function AgentRow({ guild, agent: a, view, reload }: { guild: string; agent: Age
               Update instructions
             </button>
           )}
-          <button type="button" className="text-button" onClick={() => setMode("respawn")}>
-            Respawn
-          </button>
+          {!a.template_gone && (
+            <button type="button" className="text-button" onClick={() => setMode("respawn")}>
+              Respawn
+            </button>
+          )}
           {a.nest_state === "working" && (
             <button type="button" className="text-button" disabled={busy} onClick={() => void act(() => api.interrupt(guild, a.name), "keep")}>
               Interrupt

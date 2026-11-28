@@ -49,6 +49,8 @@ export const state = {
   nestOAuth: new Map<string, "unauthorized" | "authorized" | "reauthorize">(),
   /** Agent creates to fail (503, retryable) before they succeed again. */
   failCreates: 0,
+  /** While set, nest refuses every agent create for good (403) with this message. */
+  refuseCreates: null as string | null,
   /** While set, nest holds every agent create until it resolves (a slow nest). */
   holdCreates: null as Promise<void> | null,
   /** Servers the bot is in (`GET /users/@me/guilds` with the bot's token). */
@@ -68,6 +70,7 @@ const oauthOf = (auth: string | null) => state.oauth.get(/^Bearer ut_([^_]+)/.ex
 export function reset(): void {
   state.calls.length = 0;
   state.failCreates = 0;
+  state.refuseCreates = null;
   state.failExecute.length = 0;
   state.gateway.length = 0;
 }
@@ -119,6 +122,7 @@ async function nest(method: string, url: URL, body: any, headers: Headers): Prom
   }
   if (method === "POST" && p === "/v1/agents") {
     if (state.holdCreates) await state.holdCreates;
+    if (state.refuseCreates) return json({ error: { code: "forbidden", message: state.refuseCreates, retryable: false } }, 403);
     if (state.failCreates > 0) {
       state.failCreates--;
       return json({ error: { code: "internal", message: "busy", retryable: true } }, 503);

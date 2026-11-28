@@ -30,6 +30,8 @@ export interface Agent {
   template_version: number | null;
   template_latest: number | null;
   template_change: "same" | "instructions" | "respawn" | null;
+  /** Its server template was deleted: it can't be respawned from it. */
+  template_gone: boolean;
 }
 
 export interface Connection {
@@ -40,6 +42,8 @@ export interface Connection {
   mode: "approve" | "allow";
   status: "ready" | "authorized" | "unauthorized" | "reauthorize" | "unknown";
   detail: string | null;
+  /** Its removal didn't finish: Remove again. No template can use it. */
+  removing: boolean;
   created_by: string;
   created_ms: number;
 }
@@ -116,8 +120,9 @@ export const api = {
   interrupt: (id: string, name: string) => call<{ ok: true }>("POST", `${agentPath(id, name)}/interrupt`),
   respawn: (id: string, name: string) => call<{ ok: true }>("POST", `${agentPath(id, name)}/respawn`),
   updateInstructions: (id: string, name: string) => call<{ ok: true }>("POST", `${agentPath(id, name)}/update`),
-  saveTemplate: (id: string, spec: TemplateSpec, template?: string) =>
-    call<{ id: string; version: number }>(template ? "PUT" : "POST", `/api/guilds/${id}/templates${template ? `/${template}` : ""}`, spec),
+  /** A new template, or a new version of `template` edited from version `base`. */
+  saveTemplate: (id: string, spec: TemplateSpec, template?: { id: string; base: number }) =>
+    call<{ id: string; version: number }>(template ? "PUT" : "POST", `/api/guilds/${id}/templates${template ? `/${template.id}` : ""}`, template ? { ...spec, base_version: template.base } : spec),
   deleteTemplate: (id: string, template: string) => call<{ ok: true }>("DELETE", `/api/guilds/${id}/templates/${template}`),
   logout: () => call<null>("POST", "/auth/logout"),
   connect: (id: string, b: { name: string; url: string; kind: "oauth" | "key"; key?: string; mode: "approve" | "allow" }) =>

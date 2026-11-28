@@ -129,8 +129,8 @@ async function templates(request: Request, stub: ReturnType<typeof guild>, guild
   if ((request.method === "POST" && !id) || (request.method === "PUT" && id)) {
     const b = await body(request);
     if (!b) return problem(400, "a JSON object, please");
-    const r = await stub.saveTemplate(guildId, id, b, by);
-    return "error" in r ? problem(400, r.error) : json(r, id ? 200 : 201);
+    const r = await stub.saveTemplate(guildId, id, b, typeof b.base_version === "number" ? b.base_version : null, by);
+    return "error" in r ? problem(r.conflict ? 409 : 400, r.error) : json(r, id ? 200 : 201);
   }
   if (request.method === "DELETE" && id) {
     const r = await stub.deleteTemplate(guildId, id);
@@ -176,7 +176,7 @@ async function overview(env: Env, g: UserGuild) {
       // What the agent posts with: its own, or the one generated from its server and name.
       avatar: a.avatar_url ?? avatarUrl(env.PUBLIC_BASE_URL, agentAvatarSeed(g.id, a.name)),
       instructions: a.instructions, created_by: a.created_by_name, created_ms: a.created_ms, channel_id: a.reply_channel, connections: a.connections,
-      template_title: a.template_title, template_version: a.template_version, template_latest: a.template_latest, template_change: a.template_change,
+      template_title: a.template_title, template_version: a.template_version, template_latest: a.template_latest, template_change: a.template_change, template_gone: a.template_gone,
     })),
     connections,
     // The prebuilt templates (read-only starting points), then the server's own at their latest versions.
