@@ -9,10 +9,11 @@ import { Monogram } from "./App";
  * Services that need a few things filled in a particular way. Google's MCP servers register no client for
  * nest, so a person registers one in Google Cloud ("AI agent" checked, nest's callback as its redirect URI).
  */
-const PRESETS: { name: string; url: string; scopes: string[]; own_client: true; hint: string }[] = [
+const PRESETS: { name: string; url: string; kind: "oauth" | "identity"; scopes: string[]; own_client: boolean; hint: string }[] = [
   {
     name: "Google Calendar",
     url: "https://calendarmcp.googleapis.com/mcp/v1",
+    kind: "oauth",
     scopes: [
       "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
       "https://www.googleapis.com/auth/calendar.events.freebusy",
@@ -21,6 +22,14 @@ const PRESETS: { name: string; url: string; scopes: string[]; own_client: true; 
     ],
     own_client: true,
     hint: "Google's own Calendar MCP server. Paste the OAuth client you made in Google Cloud: a Web application client with \"Use this client for an AI-powered agent\" checked, and nest's callback as its redirect URI.",
+  },
+  {
+    name: "nest projects",
+    url: "https://projects-nest.bitcru.sh/mcp/discord",
+    kind: "identity",
+    scopes: [],
+    own_client: false,
+    hint: "The boards of the projects linked to this Discord server, in the projects app (its owner links them there). Agents read tasks and propose new ones; nothing else.",
   },
 ];
 
@@ -111,7 +120,7 @@ function ConnectionRow({ guild, c, reload }: { guild: string; c: Connection; rel
         </div>
         <div className="row-meta label quiet">
           {c.removing ? "removal unfinished: remove again · " : ""}
-          {host(c.url)} · {c.kind === "oauth" ? (c.own_client ? "OAuth, own client" : "OAuth") : "API key"} · {c.mode === "approve" ? "asks before each action" : "acts without asking"} · by {c.created_by}
+          {host(c.url)} · {c.kind === "oauth" ? (c.own_client ? "OAuth, own client" : "OAuth") : c.kind === "key" ? "API key" : "nest identity"} · {c.mode === "approve" ? "asks before each action" : "acts without asking"} · by {c.created_by}
         </div>
         {c.detail && c.status !== "ready" && c.status !== "authorized" && <p className="note">{c.detail}</p>}
         {link && (
@@ -175,7 +184,7 @@ function ConnectForm({ guild, reload }: { guild: string; reload: () => Promise<v
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
-  const [kind, setKind] = useState<"oauth" | "key">("oauth");
+  const [kind, setKind] = useState<"oauth" | "key" | "identity">("oauth");
   const [key, setKey] = useState("");
   const [ownClient, setOwnClient] = useState(false);
   const [clientId, setClientId] = useState("");
@@ -246,7 +255,7 @@ function ConnectForm({ guild, reload }: { guild: string; reload: () => Promise<v
             onClick={() => {
               setName(p.name);
               setUrl(p.url);
-              setKind("oauth");
+              setKind(p.kind);
               setScopes(p.scopes.join("\n"));
               setOwnClient(p.own_client);
               setHint(p.hint);
@@ -270,17 +279,19 @@ function ConnectForm({ guild, reload }: { guild: string; reload: () => Promise<v
       <fieldset className="kind">
         <legend className="label">Sign in with</legend>
         <div className="segmented" role="radiogroup">
-          {(["oauth", "key"] as const).map((k) => (
+          {(["oauth", "key", "identity"] as const).map((k) => (
             <label key={k} className={kind === k ? "chosen" : ""}>
               <input type="radio" name="kind" value={k} checked={kind === k} onChange={() => setKind(k)} />
-              {k === "oauth" ? "OAuth" : "API key"}
+              {k === "oauth" ? "OAuth" : k === "key" ? "API key" : "Nothing"}
             </label>
           ))}
         </div>
         <span className="hint">
           {kind === "oauth"
             ? "You approve access on the service's own page, in a new tab. nest keeps the tokens; neither this page nor the agents see them."
-            : "The key is stored in nest, write-only: nobody can read it back, and agents never see it."}
+            : kind === "key"
+              ? "The key is stored in nest, write-only: nobody can read it back, and agents never see it."
+              : "No sign-in: the service checks which agent is calling from nest's signed identity, and decides what it may see."}
         </span>
       </fieldset>
       {kind === "key" && (

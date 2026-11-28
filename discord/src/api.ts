@@ -147,8 +147,8 @@ async function connections(request: Request, stub: ReturnType<typeof guild>, gui
   if (!entry && request.method === "POST") {
     const b = await body(request);
     if (!b) return problem(400, "a JSON object, please");
-    const kind = b.kind === "key" ? "key" : b.kind === "oauth" ? "oauth" : null;
-    if (!kind) return problem(400, "kind is oauth or key");
+    const kind = b.kind === "key" ? "key" : b.kind === "oauth" ? "oauth" : b.kind === "identity" ? "identity" : null;
+    if (!kind) return problem(400, "kind is oauth, key or identity");
     const r = await stub.addConnection(guildId, {
       name: str(b.name) ?? "", url: str(b.url) ?? "", kind, key: typeof b.key === "string" ? b.key.trim() : null, mode: b.mode === "allow" ? "allow" : "approve",
       client_id: typeof b.client_id === "string" ? b.client_id : null, client_secret: typeof b.client_secret === "string" ? b.client_secret : null,

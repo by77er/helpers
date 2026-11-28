@@ -118,7 +118,8 @@ export interface ConnectionSpec {
   entry: string;
   name: string;
   url: string;
-  kind: "oauth" | "key";
+  /** `identity`: no credential: the service checks nest's signed caller identity (`Nest-Identity`) alone. */
+  kind: "oauth" | "key" | "identity";
   /** `approve`: each call waits for someone in the server to approve it (nest takes no read-only hint from a server it doesn't trust). */
   mode: "approve" | "allow";
   created_by: string;
@@ -145,7 +146,7 @@ export function connectionBody(c: ConnectionSpec) {
     prompt: `${c.name} (${host}) is a service this Discord server connected for its agents (by ${c.created_by}). Its tools are named discord-${c.entry}_*.`,
     mcp: {
       url: c.url,
-      auth: c.kind === "oauth" ? { authorize: true, ...(c.scopes?.length ? { scopes: c.scopes } : {}) } : { secret: connectionSecret(c.entry) },
+      ...(c.kind === "identity" ? {} : { auth: c.kind === "oauth" ? { authorize: true, ...(c.scopes?.length ? { scopes: c.scopes } : {}) } : { secret: connectionSecret(c.entry) } }),
       ...(c.kind === "oauth" && c.own_client ? { oauth_client: connectionClientSecret(c.entry) } : {}),
       when_tainted: c.mode,
     },

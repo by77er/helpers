@@ -247,6 +247,21 @@ describe("connections", () => {
     expect(state.secrets.has(`client-${r.entry}`)).toBe(false);
   });
 
+  it("connects a service that takes nest's signed identity alone: no auth, no secret, ready at once", async () => {
+    const { g, user, code } = await world();
+    const cookie = await signIn(code, user);
+    const res = await send("POST", `/api/guilds/${g}/connections`, cookie, { name: "nest projects", url: "https://projects-nest.bitcru.sh/mcp/discord", kind: "identity", mode: "approve", key: "ignored", client_id: "ignored" });
+    expect(res.status, await res.clone().text()).toBe(201);
+    const r = (await res.json()) as { entry: string; authorize_url: string | null };
+    expect(r.authorize_url).toBeNull();
+    expect(state.catalog.capabilities.get(`discord/${r.entry}`).mcp).toEqual({ url: "https://projects-nest.bitcru.sh/mcp/discord", when_tainted: "approve" });
+    expect([...state.secrets.keys()].filter((k) => k.endsWith(r.entry))).toEqual([]);
+    expect((await view(g, cookie)).connections).toMatchObject([{ entry: r.entry, kind: "identity", status: "ready" }]);
+    expect((await send("POST", `/api/guilds/${g}/connections`, cookie, { name: "X", url: "https://x.test/mcp", kind: "bearer" })).status).toBe(400);
+    expect((await send("DELETE", `/api/guilds/${g}/connections/${r.entry}`, cookie)).status).toBe(200);
+    expect(state.catalog.capabilities.has(`discord/${r.entry}`)).toBe(false);
+  });
+
   it("refuses an OAuth client that doesn't hold together, and keeps no client when nest refuses the capability", async () => {
     const { g, user, code } = await world();
     const cookie = await signIn(code, user);

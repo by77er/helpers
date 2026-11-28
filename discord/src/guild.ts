@@ -70,7 +70,7 @@ export type ConnectionRow = {
   entry: string;
   name: string;
   url: string;
-  kind: "oauth" | "key";
+  kind: "oauth" | "key" | "identity";
   mode: "approve" | "allow";
   state: "active" | "removing";
   created_by: string;
@@ -937,7 +937,7 @@ export class GuildDO extends DurableObject<Env> {
     }
     return Promise.all(rows.map(async ({ state, scopes, own_client, ...row }): Promise<ConnectionView> => {
       const c = { ...row, scopes: scopes ? (JSON.parse(scopes) as string[]) : [], own_client: own_client === 1, removing: state === "removing" };
-      if (c.kind === "key") return { ...c, status: "ready", detail: null };
+      if (c.kind !== "oauth") return { ...c, status: "ready", detail: null };
       if (!nest) return { ...c, status: "unknown", detail: null };
       try {
         const st = await nest.oauthStatus(connectionCapability(c.entry));
@@ -957,7 +957,7 @@ export class GuildDO extends DurableObject<Env> {
   async addConnection(
     guildId: string,
     c: {
-      name: string; url: string; kind: "oauth" | "key"; key: string | null; mode: "approve" | "allow";
+      name: string; url: string; kind: "oauth" | "key" | "identity"; key: string | null; mode: "approve" | "allow";
       /** OAuth: its own client, for a service that registers none for nest (Google's). */
       client_id?: string | null; client_secret?: string | null; scopes?: string[] | null;
     },
@@ -1000,7 +1000,7 @@ export class GuildDO extends DurableObject<Env> {
       "INSERT INTO connections (entry, name, url, kind, mode, state, created_by, created_ms, scopes, own_client) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)",
       entry, name, url.href, c.kind, c.mode, by.username, Date.now(), scopes.length ? JSON.stringify(scopes) : null, clientId ? 1 : 0,
     );
-    if (c.kind === "key") return { entry, authorize_url: null };
+    if (c.kind !== "oauth") return { entry, authorize_url: null };
     // Recorded either way: a failed start is retried from the dashboard (`authorizeConnection`).
     try {
       return { entry, authorize_url: (await nest.oauthStart(connectionCapability(entry))).authorize_url };
