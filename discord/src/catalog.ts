@@ -111,6 +111,13 @@ export const connectionSecret = (entry: string) => `key-${entry}`;
 /** The secret holding an OAuth connection's own client, registered by hand at its service (nest's `mcp.oauth_client`). */
 export const connectionClientSecret = (entry: string) => `client-${entry}`;
 
+/**
+ * The extra authorization parameters nest lets a hand-registered client carry (its `authorize_params`): what a
+ * service wants of its own, e.g. Google's `access_type=offline` and `prompt=consent` for a refresh token.
+ */
+export const AUTHORIZE_PARAM_KEYS = ["access_type", "prompt", "include_granted_scopes", "login_hint", "hd"];
+export const AUTHORIZE_PARAM_VALUE = /^[A-Za-z0-9 ._@:+-]{1,128}$/;
+
 /** An OAuth scope as nest takes one: a token without spaces or quotes. */
 export const OAUTH_SCOPE = /^[\x21\x23-\x5b\x5d-\x7e]{1,128}$/;
 

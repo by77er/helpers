@@ -7,7 +7,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { agentAvatarSeed, avatarUrl } from "./avatar";
 import {
-  connectionBody, connectionCapability, connectionClientSecret, connectionSecret, OAUTH_SCOPE, customTemplate, guildTemplateName, PREBUILT, prebuilt, readTemplateSpec, spawnOverrides, template, templateId, templateName,
+  connectionBody, connectionCapability, AUTHORIZE_PARAM_KEYS, AUTHORIZE_PARAM_VALUE, connectionClientSecret, connectionSecret, OAUTH_SCOPE, customTemplate, guildTemplateName, PREBUILT, prebuilt, readTemplateSpec, spawnOverrides, template, templateId, templateName,
   type TemplateSpec, versionChange, versionTemplateName,
 } from "./catalog";
 import { type Channel, type Discord, DiscordError, discordFrom, ERR, everyoneCanView, type Message, PERM, TEXT_TYPES, THREAD_TYPES } from "./discord";
@@ -960,6 +960,8 @@ export class GuildDO extends DurableObject<Env> {
       name: string; url: string; kind: "oauth" | "key" | "identity"; key: string | null; mode: "approve" | "allow";
       /** OAuth: its own client, for a service that registers none for nest (Google's). */
       client_id?: string | null; client_secret?: string | null; scopes?: string[] | null;
+      /** Its own client's extra authorization parameters (nest's `authorize_params`). */
+      authorize_params?: Record<string, string> | null;
     },
     by: { id: string; username: string },
   ): Promise<{ entry: string; authorize_url: string | null; error?: string } | { error: string }> {
@@ -979,6 +981,10 @@ export class GuildDO extends DurableObject<Env> {
     if (clientSecret && !clientId) return { error: "a client secret goes with its client ID" };
     if (clientId.length > 256 || /\s/.test(clientId) || clientSecret.length > 512 || /\s/.test(clientSecret)) return { error: "that client ID or secret doesn't look right (no spaces; at most 256 and 512 characters)" };
     const scopes = c.kind === "oauth" ? [...new Set(c.scopes ?? [])] : [];
+    const params = clientId ? Object.entries(c.authorize_params ?? {}) : [];
+    if (params.some(([k, v]) => !AUTHORIZE_PARAM_KEYS.includes(k) || typeof v !== "string" || !AUTHORIZE_PARAM_VALUE.test(v))) {
+      return { error: `authorize_params take ${AUTHORIZE_PARAM_KEYS.join(", ")}, each a short string` };
+    }
     if (scopes.length > 32 || !scopes.every((s) => OAUTH_SCOPE.test(s))) return { error: "scopes are at most 32, each one word without quotes" };
     if (this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM connections").one().n >= MAX_CONNECTIONS) return { error: `this server already has ${MAX_CONNECTIONS} connections` };
     const entry = `c${crypto.randomUUID().replace(/-/g, "").slice(0, 7)}`;
@@ -987,7 +993,7 @@ export class GuildDO extends DurableObject<Env> {
     try {
       if (c.kind === "key") await nest.putSecret(connectionSecret(entry), c.key!, `${name} for a Discord server's agents`);
       if (clientId) {
-        const client = JSON.stringify({ client_id: clientId, ...(clientSecret ? { client_secret: clientSecret } : {}) });
+        const client = JSON.stringify({ client_id: clientId, ...(clientSecret ? { client_secret: clientSecret } : {}), ...(params.length ? { authorize_params: Object.fromEntries(params) } : {}) });
         await nest.putSecret(connectionClientSecret(entry), client, `${name}'s OAuth client, for a Discord server's agents`);
       }
       await nest.putCatalog("capabilities", connectionCapability(entry), connectionBody(spec));

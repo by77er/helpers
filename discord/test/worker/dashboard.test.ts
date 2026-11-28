@@ -224,11 +224,11 @@ describe("connections", () => {
     const cookie = await signIn(code, user);
     const scopes = "https://www.googleapis.com/auth/calendar.events.readonly, https://www.googleapis.com/auth/calendar.events";
     const res = await send("POST", `/api/guilds/${g}/connections`, cookie, {
-      name: "Google Calendar", url: "https://calendarmcp.googleapis.com/mcp/v1", kind: "oauth", mode: "approve", client_id: " 123.apps.googleusercontent.com ", client_secret: "GOCSPX-shh", scopes,
+      name: "Google Calendar", url: "https://calendarmcp.googleapis.com/mcp/v1", kind: "oauth", mode: "approve", client_id: " 123.apps.googleusercontent.com ", client_secret: "GOCSPX-shh", scopes, authorize_params: { access_type: "offline", prompt: "consent" },
     });
     expect(res.status, await res.clone().text()).toBe(201);
     const r = (await res.json()) as { entry: string };
-    expect(JSON.parse(state.secrets.get(`client-${r.entry}`)!)).toEqual({ client_id: "123.apps.googleusercontent.com", client_secret: "GOCSPX-shh" });
+    expect(JSON.parse(state.secrets.get(`client-${r.entry}`)!)).toEqual({ client_id: "123.apps.googleusercontent.com", client_secret: "GOCSPX-shh", authorize_params: { access_type: "offline", prompt: "consent" } });
     expect(state.catalog.capabilities.get(`discord/${r.entry}`).mcp).toEqual({
       url: "https://calendarmcp.googleapis.com/mcp/v1",
       auth: { authorize: true, scopes: ["https://www.googleapis.com/auth/calendar.events.readonly", "https://www.googleapis.com/auth/calendar.events"] },
@@ -266,7 +266,7 @@ describe("connections", () => {
     const { g, user, code } = await world();
     const cookie = await signIn(code, user);
     const post = (b: Record<string, unknown>) => send("POST", `/api/guilds/${g}/connections`, cookie, { name: "G", url: "https://calendarmcp.googleapis.com/mcp/v1", kind: "oauth", ...b });
-    for (const b of [{ client_secret: "s" }, { client_id: "has space" }, { client_id: "x".repeat(257) }, { scopes: 'a "quoted"' }, { scopes: Array.from({ length: 33 }, (_, i) => `s${i}`) }]) {
+    for (const b of [{ client_id: "id", authorize_params: { redirect_uri: "https://evil.test" } }, { client_id: "id", authorize_params: { prompt: "a\nb" } }, { client_secret: "s" }, { client_id: "has space" }, { client_id: "x".repeat(257) }, { scopes: 'a "quoted"' }, { scopes: Array.from({ length: 33 }, (_, i) => `s${i}`) }]) {
       expect((await post(b)).status, JSON.stringify(b)).toBe(400);
     }
     expect([...state.secrets.keys()].filter((k) => k.startsWith("client-"))).toEqual([]);

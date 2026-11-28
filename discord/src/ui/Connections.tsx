@@ -9,7 +9,7 @@ import { Monogram } from "./App";
  * Services that need a few things filled in a particular way. Google's MCP servers register no client for
  * nest, so a person registers one in Google Cloud ("AI agent" checked, nest's callback as its redirect URI).
  */
-const PRESETS: { name: string; url: string; kind: "oauth" | "identity"; scopes: string[]; own_client: boolean; hint: string }[] = [
+const PRESETS: { name: string; url: string; kind: "oauth" | "identity"; scopes: string[]; own_client: boolean; authorize_params?: Record<string, string>; hint: string }[] = [
   {
     name: "Google Calendar",
     url: "https://calendarmcp.googleapis.com/mcp/v1",
@@ -21,6 +21,8 @@ const PRESETS: { name: string; url: string; kind: "oauth" | "identity"; scopes: 
       "https://www.googleapis.com/auth/calendar.events",
     ],
     own_client: true,
+    // Google issues a refresh token only when asked; without one the sign-in ends within the hour.
+    authorize_params: { access_type: "offline", prompt: "consent" },
     hint: "Google's own Calendar MCP server. Paste the OAuth client you made in Google Cloud: a Web application client with \"Use this client for an AI-powered agent\" checked, and nest's callback as its redirect URI.",
   },
   {
@@ -191,6 +193,7 @@ function ConnectForm({ guild, reload }: { guild: string; reload: () => Promise<v
   const [clientSecret, setClientSecret] = useState("");
   const [scopes, setScopes] = useState("");
   const [hint, setHint] = useState<string | null>(null);
+  const [params, setParams] = useState<Record<string, string> | null>(null);
   const [ask, setAsk] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -217,7 +220,7 @@ function ConnectForm({ guild, reload }: { guild: string; reload: () => Promise<v
         const tab = kind === "oauth" ? signInTab() : null;
         try {
           const oauth = kind === "oauth"
-            ? { scopes: scopes.split(/[\s,]+/).filter(Boolean), ...(ownClient ? { client_id: clientId.trim(), client_secret: clientSecret.trim() } : {}) }
+            ? { scopes: scopes.split(/[\s,]+/).filter(Boolean), ...(ownClient ? { client_id: clientId.trim(), client_secret: clientSecret.trim(), ...(params ? { authorize_params: params } : {}) } : {}) }
             : {};
           const r = await api.connect(guild, { name: name.trim(), url: url.trim(), kind, ...(kind === "key" ? { key } : {}), ...oauth, mode: ask ? "approve" : "allow" });
           if (r.authorize_url) {
@@ -235,6 +238,7 @@ function ConnectForm({ guild, reload }: { guild: string; reload: () => Promise<v
           setScopes("");
           setOwnClient(false);
           setHint(null);
+          setParams(null);
           if (!r.error && (tab || !r.authorize_url)) setOpen(false);
           await reload();
         } catch (err) {
@@ -259,6 +263,7 @@ function ConnectForm({ guild, reload }: { guild: string; reload: () => Promise<v
               setScopes(p.scopes.join("\n"));
               setOwnClient(p.own_client);
               setHint(p.hint);
+              setParams(p.authorize_params ?? null);
             }}
           >
             {p.name}

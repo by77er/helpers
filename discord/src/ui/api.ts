@@ -129,7 +129,7 @@ export const api = {
     call<{ id: string; version: number }>(template ? "PUT" : "POST", `/api/guilds/${id}/templates${template ? `/${template.id}` : ""}`, template ? { ...spec, base_version: template.base } : spec),
   deleteTemplate: (id: string, template: string) => call<{ ok: true }>("DELETE", `/api/guilds/${id}/templates/${template}`),
   logout: () => call<null>("POST", "/auth/logout"),
-  connect: (id: string, b: { name: string; url: string; kind: "oauth" | "key" | "identity"; key?: string; mode: "approve" | "allow"; client_id?: string; client_secret?: string; scopes?: string[] }) =>
+  connect: (id: string, b: { name: string; url: string; kind: "oauth" | "key" | "identity"; key?: string; mode: "approve" | "allow"; client_id?: string; client_secret?: string; scopes?: string[]; authorize_params?: Record<string, string> }) =>
     call<{ entry: string; authorize_url: string | null; error?: string }>("POST", `/api/guilds/${id}/connections`, b),
   authorize: (id: string, entry: string) => call<{ authorize_url: string }>("POST", `/api/guilds/${id}/connections/${entry}/authorize`),
   disconnect: (id: string, entry: string) => call<{ ok: true }>("DELETE", `/api/guilds/${id}/connections/${entry}`),

@@ -153,6 +153,7 @@ async function connections(request: Request, stub: ReturnType<typeof guild>, gui
       name: str(b.name) ?? "", url: str(b.url) ?? "", kind, key: typeof b.key === "string" ? b.key.trim() : null, mode: b.mode === "allow" ? "allow" : "approve",
       client_id: typeof b.client_id === "string" ? b.client_id : null, client_secret: typeof b.client_secret === "string" ? b.client_secret : null,
       // Scopes as a list, or one string split on spaces and commas (as a person pastes them).
+      authorize_params: b.authorize_params && typeof b.authorize_params === "object" && !Array.isArray(b.authorize_params) ? (b.authorize_params as Record<string, string>) : null,
       scopes: Array.isArray(b.scopes) ? b.scopes.filter((s): s is string => typeof s === "string") : typeof b.scopes === "string" ? b.scopes.split(/[\s,]+/).filter(Boolean) : null,
     }, by);
     if (!("entry" in r)) return problem(400, r.error);
