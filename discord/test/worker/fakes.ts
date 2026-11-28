@@ -47,6 +47,8 @@ export const state = {
   secrets: new Map<string, string>(),
   /** nest's OAuth state of each `{authorize}` capability, by catalog name. */
   nestOAuth: new Map<string, "unauthorized" | "authorized" | "reauthorize">(),
+  /** Agent creates to fail (503, retryable) before they succeed again. */
+  failCreates: 0,
   /** While set, nest holds every agent create until it resolves (a slow nest). */
   holdCreates: null as Promise<void> | null,
   /** Servers the bot is in (`GET /users/@me/guilds` with the bot's token). */
@@ -65,6 +67,7 @@ const oauthOf = (auth: string | null) => state.oauth.get(/^Bearer ut_([^_]+)/.ex
 
 export function reset(): void {
   state.calls.length = 0;
+  state.failCreates = 0;
   state.failExecute.length = 0;
   state.gateway.length = 0;
 }
@@ -116,6 +119,12 @@ async function nest(method: string, url: URL, body: any, headers: Headers): Prom
   }
   if (method === "POST" && p === "/v1/agents") {
     if (state.holdCreates) await state.holdCreates;
+    if (state.failCreates > 0) {
+      state.failCreates--;
+      return json({ error: { code: "internal", message: "busy", retryable: true } }, 503);
+    }
+    // A server template's version must still be in the catalog (nest expands it at create).
+    if (/-v\d+$/.test(body.template) && !state.catalog.templates.has(body.template)) return json({ error: { code: "not_found", message: `no template ${body.template}`, retryable: false } }, 404);
     const id = (key && state.idem.get(key)) || next("agt_");
     if (key) state.idem.set(key, id);
     const a = { agent: id, owner: CLIENT, client: CLIENT, labels: body.labels, template: body.template, ...(body.sandbox ? { sandbox: body.sandbox } : {}) };

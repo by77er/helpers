@@ -3,7 +3,6 @@
 // command answers at once, deferred, and the job edits that answer when it's done.
 // https://discord.com/developers/docs/interactions/receiving-and-responding
 
-import { PREBUILT } from "./catalog";
 import { verifyInteraction } from "./discord";
 import { type Env, guild } from "./env";
 
@@ -58,7 +57,9 @@ export async function interaction(i: Interaction, env: Env): Promise<Response> {
 
   if (i.type === T.AUTOCOMPLETE) {
     const focused = i.data?.options?.[0]?.options?.find((o) => o.focused);
-    const names = await g.names(i.guild_id, typeof focused?.value === "string" ? focused.value : "");
+    const typed = typeof focused?.value === "string" ? focused.value : "";
+    if (focused?.name === "template") return json({ type: R.AUTOCOMPLETE, data: { choices: await g.templateChoices(i.guild_id, typed) } });
+    const names = await g.names(i.guild_id, typed);
     return json({ type: R.AUTOCOMPLETE, data: { choices: names.map((n) => ({ name: n, value: n })) } });
   }
 
@@ -94,14 +95,14 @@ export async function interaction(i: Interaction, env: Env): Promise<Response> {
       return json({ type: R.DEFERRED });
     }
     case "list": {
-      const rows = await g.list(i.guild_id);
+      const [rows, choices] = await Promise.all([g.roster(i.guild_id), g.templateChoices(i.guild_id, "")]);
       const lines = rows.map((a) => {
-        const title = PREBUILT[a.template]?.title ?? a.template;
+        const title = a.template_title;
         const ping = a.role_id ? `<@&${a.role_id}>` : `**${a.name}** (role deleted: reply to its messages instead)`;
         const state = a.state === "live" ? "" : ` · ${a.state}`;
         return `• ${ping} · ${title}${state} · spawned by <@${a.created_by}> <t:${Math.floor(a.created_ms / 1000)}:R>`;
       });
-      const templates = Object.entries(PREBUILT).map(([k, p]) => `\`${k}\` ${p.description}`).join("\n");
+      const templates = choices.map((c) => `\`${c.value}\` ${c.name}`).join("\n");
       return reply(`${lines.length ? lines.join("\n") : "No agents here yet."}\n\n**Templates**\n${templates}`);
     }
     case "end": {

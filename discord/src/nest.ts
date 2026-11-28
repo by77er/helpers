@@ -82,7 +82,11 @@ export class Nest {
     return this.call("POST", "/v1/sandboxes", { ...r, cell: this.config.cell }, { idempotencyKey });
   }
 
-  createAgent(r: { template: string; sandbox?: string; labels: Labels; start?: boolean }, idempotencyKey: string): Promise<AgentView> {
+  /** `overrides` only narrow the template (nest's SpawnerOverrides): here, `ask` rules placed before its own. */
+  createAgent(
+    r: { template: string; sandbox?: string; labels: Labels; start?: boolean; overrides?: { rules: { pattern: string; decision: "ask" | "deny"; reason?: string }[] } },
+    idempotencyKey: string,
+  ): Promise<AgentView> {
     return this.call("POST", "/v1/agents", { ...r, cell: this.config.cell }, { idempotencyKey });
   }
 

@@ -43,8 +43,8 @@ export function Connections({ guild, view, reload }: { guild: string; view: Guil
   return (
     <>
       <p className="note">
-        External services your agents can use, through their MCP servers. An agent gets the connections that exist when it's spawned; end and spawn it
-        again to give it a newer one.
+        External services your agents can use, through their MCP servers. A prebuilt agent gets every connection that exists when it's spawned; respawn
+        it to give it a newer one. A template of yours lists its own.
       </p>
       {view.connections.length > 0 && (
         <ul className="rows">

@@ -5,7 +5,7 @@
 
 import { agentAvatarSeed, avatarUrl } from "./avatar";
 import { canManage, type Viewer, viewer } from "./auth";
-import { PREBUILT } from "./catalog";
+import { PREBUILT, prebuiltSpec } from "./catalog";
 import { discordFrom, everyoneCanView } from "./discord";
 import { directory, type Env, guild } from "./env";
 import type { UserGuild } from "./sessions";
@@ -58,8 +58,9 @@ export async function handleApi(request: Request, env: Env, path: string): Promi
   }
 
   const conn = /^\/api\/guilds\/(\d{1,25})\/connections(?:\/(c[a-z0-9]{1,16})(\/authorize)?)?$/.exec(path);
-  const agents = /^\/api\/guilds\/(\d{1,25})(\/agents(?:\/([^/]+)(\/interrupt)?)?)?$/.exec(path);
-  const guildId = conn?.[1] ?? agents?.[1];
+  const tpl = /^\/api\/guilds\/(\d{1,25})\/templates(?:\/([a-z][a-z0-9-]{1,19}))?$/.exec(path);
+  const agents = /^\/api\/guilds\/(\d{1,25})(\/agents(?:\/([^/]+)(?:\/(interrupt|respawn|update))?)?)?$/.exec(path);
+  const guildId = conn?.[1] ?? tpl?.[1] ?? agents?.[1];
   if (!guildId) return problem(404, "no such route");
   const g = manageable.find((x) => x.id === guildId);
   // Not one of theirs and not one they manage: the same answer, so ids reveal nothing.
@@ -69,6 +70,7 @@ export async function handleApi(request: Request, env: Env, path: string): Promi
   const by = { id: v.id, username: v.username };
 
   if (conn) return connections(request, stub, g.id, conn[2] ?? null, !!conn[3], by);
+  if (tpl) return templates(request, stub, g.id, tpl[2] ?? null, by);
   const m = agents!;
   const name = m[3] ? decodeURIComponent(m[3]) : null;
 
@@ -103,8 +105,8 @@ export async function handleApi(request: Request, env: Env, path: string): Promi
   }
 
   if (name && m[4] && request.method === "POST") {
-    const r = await stub.interrupt(g.id, name);
-    return "error" in r ? problem(400, r.error) : json({ ok: true });
+    const r = m[4] === "interrupt" ? await stub.interrupt(g.id, name) : m[4] === "respawn" ? await stub.respawn(g.id, name, by) : await stub.updateInstructions(g.id, name, by);
+    return "error" in r ? problem(400, r.error) : json({ ok: true }, m[4] === "respawn" ? 202 : 200);
   }
 
   return problem(405, "not allowed");
@@ -120,6 +122,21 @@ async function textChannels(env: Env, guildId: string): Promise<{ id: string; na
     .filter((c) => (c.type === 0 || c.type === 5) && everyoneCanView(guildId, everyone, c))
     .sort((a, b) => (a.position ?? 0) - (b.position ?? 0))
     .map((c) => ({ id: c.id, name: c.name ?? c.id }));
+}
+
+/** A server's own templates (`/api/guilds/<id>/templates[/<template>]`): make one, save a new version of one, delete one. */
+async function templates(request: Request, stub: ReturnType<typeof guild>, guildId: string, id: string | null, by: { id: string; username: string }): Promise<Response> {
+  if ((request.method === "POST" && !id) || (request.method === "PUT" && id)) {
+    const b = await body(request);
+    if (!b) return problem(400, "a JSON object, please");
+    const r = await stub.saveTemplate(guildId, id, b, by);
+    return "error" in r ? problem(400, r.error) : json(r, id ? 200 : 201);
+  }
+  if (request.method === "DELETE" && id) {
+    const r = await stub.deleteTemplate(guildId, id);
+    return "error" in r ? problem(404, r.error) : json(r);
+  }
+  return problem(405, "not allowed");
 }
 
 /**
@@ -150,7 +167,8 @@ async function connections(request: Request, stub: ReturnType<typeof guild>, gui
 }
 
 async function overview(env: Env, g: UserGuild) {
-  const [agents, channels, connections] = await Promise.all([guild(env, g.id).overview(g.id), textChannels(env, g.id), guild(env, g.id).connections(g.id)]);
+  const stub = guild(env, g.id);
+  const [agents, channels, connections, own] = await Promise.all([stub.overview(g.id), textChannels(env, g.id), stub.connections(g.id), stub.templates(g.id)]);
   return {
     guild: { id: g.id, name: g.name, icon_url: icon(g) },
     agents: agents.map((a) => ({
@@ -158,9 +176,17 @@ async function overview(env: Env, g: UserGuild) {
       // What the agent posts with: its own, or the one generated from its server and name.
       avatar: a.avatar_url ?? avatarUrl(env.PUBLIC_BASE_URL, agentAvatarSeed(g.id, a.name)),
       instructions: a.instructions, created_by: a.created_by_name, created_ms: a.created_ms, channel_id: a.reply_channel, connections: a.connections,
+      template_title: a.template_title, template_version: a.template_version, template_latest: a.template_latest, template_change: a.template_change,
     })),
     connections,
-    templates: Object.entries(PREBUILT).map(([id, p]) => ({ id, title: p.title, description: p.description, hands: p.hands })),
+    // The prebuilt templates (read-only starting points), then the server's own at their latest versions.
+    templates: [
+      ...Object.entries(PREBUILT).map(([id, p]) => ({ id, kind: "prebuilt", title: p.title, description: p.description, hands: p.hands, version: null, spec: prebuiltSpec(id) })),
+      ...own.map((t) => ({
+        id: t.id, kind: "server", title: t.spec.title, description: t.spec.description, hands: t.spec.sandbox, version: t.version, spec: t.spec,
+        updated_by: t.updated_by, updated_ms: t.updated_ms, agents: t.agents, behind: t.behind,
+      })),
+    ],
     channels,
   };
 }

@@ -24,6 +24,12 @@ export interface Agent {
   channel_id: string | null;
   /** The connections it was spawned with (entries). */
   connections: string[];
+  /** Its template's name, as of the version it runs. */
+  template_title: string;
+  /** For a server template: the version it runs, the latest, and what moving to it takes (null: a prebuilt). */
+  template_version: number | null;
+  template_latest: number | null;
+  template_change: "same" | "instructions" | "respawn" | null;
 }
 
 export interface Connection {
@@ -38,11 +44,35 @@ export interface Connection {
   created_ms: number;
 }
 
+export type Model = "default" | "sonnet" | "opus" | "haiku";
+
+/** What a template says: the server's own, or a prebuilt one's as a starting point. */
+export interface TemplateSpec {
+  title: string;
+  description: string;
+  instructions: string;
+  model: Model;
+  web: boolean;
+  tasks: boolean;
+  timers: boolean;
+  sandbox: boolean;
+  connections: { entry: string; ask: boolean }[];
+}
+
 export interface Template {
   id: string;
+  /** `prebuilt`: the app's own, read-only; `server`: this server's, versioned. */
+  kind: "prebuilt" | "server";
   title: string;
   description: string;
   hands: boolean;
+  version: number | null;
+  spec: TemplateSpec;
+  updated_by?: string;
+  updated_ms?: number;
+  /** Agents running it, and how many of those run an older version. */
+  agents?: number;
+  behind?: number;
 }
 
 export interface GuildView {
@@ -84,6 +114,11 @@ export const api = {
   edit: (id: string, name: string, b: { avatar_url?: string; instructions?: string }) => call<{ ok: true }>("PATCH", agentPath(id, name), b),
   end: (id: string, name: string) => call<{ ok: true }>("DELETE", agentPath(id, name)),
   interrupt: (id: string, name: string) => call<{ ok: true }>("POST", `${agentPath(id, name)}/interrupt`),
+  respawn: (id: string, name: string) => call<{ ok: true }>("POST", `${agentPath(id, name)}/respawn`),
+  updateInstructions: (id: string, name: string) => call<{ ok: true }>("POST", `${agentPath(id, name)}/update`),
+  saveTemplate: (id: string, spec: TemplateSpec, template?: string) =>
+    call<{ id: string; version: number }>(template ? "PUT" : "POST", `/api/guilds/${id}/templates${template ? `/${template}` : ""}`, spec),
+  deleteTemplate: (id: string, template: string) => call<{ ok: true }>("DELETE", `/api/guilds/${id}/templates/${template}`),
   logout: () => call<null>("POST", "/auth/logout"),
   connect: (id: string, b: { name: string; url: string; kind: "oauth" | "key"; key?: string; mode: "approve" | "allow" }) =>
     call<{ entry: string; authorize_url: string | null; error?: string }>("POST", `/api/guilds/${id}/connections`, b),

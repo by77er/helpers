@@ -1,0 +1,56 @@
+import { describe, expect, it } from "vitest";
+import { COMMON_PROMPT, commonPrompt, customTemplate, prebuiltSpec, readTemplateSpec, spawnOverrides, template, templateId, versionChange, type TemplateSpec } from "../../src/catalog";
+
+const base: TemplateSpec = { title: "Desk", description: "", instructions: "Help.", model: "default", web: true, tasks: true, timers: true, sandbox: false, connections: [] };
+
+describe("server templates", () => {
+  it("read a spec: trimmed, connections only the server's, once each and in the server's order", () => {
+    const r = readTemplateSpec({ title: "  Support   desk ", instructions: " Help. \r\n", model: "haiku", web: true, sandbox: 1, connections: [{ entry: "cb", ask: false }, { entry: "ca" }, { entry: "cb", ask: true }] }, ["ca", "cb"]);
+    expect(r).toEqual({ spec: { title: "Support desk", description: "", instructions: "Help.", model: "haiku", web: true, tasks: false, timers: false, sandbox: false, connections: [{ entry: "ca", ask: false }, { entry: "cb", ask: true }] } });
+    expect(readTemplateSpec({ ...base, connections: [{ entry: "cz" }] }, ["ca"])).toHaveProperty("error");
+    expect(readTemplateSpec({ ...base, model: "gpt-5" }, [])).toHaveProperty("error");
+    expect(readTemplateSpec({ ...base, title: "x".repeat(41) }, [])).toHaveProperty("error");
+    expect(readTemplateSpec({ ...base, instructions: "" }, [])).toHaveProperty("error");
+    expect(readTemplateSpec([base], [])).toHaveProperty("error");
+  });
+
+  it("name ids from titles: nest's entry rules, never a prebuilt's, unique", () => {
+    const taken = new Set(["desk"]);
+    expect(templateId("Desk", (x) => taken.has(x))).toBe("desk-2");
+    expect(templateId("Engineer", () => false)).toBe("engineer-2");
+    expect(templateId("123 go", () => false)).toBe("t123-go");
+    expect(templateId("!", () => false)).toBe("tt");
+    expect(templateId("Ünïcode Désk with a very long name indeed", () => false)).toMatch(/^[a-z][a-z0-9-]{1,15}$/);
+  });
+
+  it("become nest templates: capabilities, built-ins, model and prompt from the switches", () => {
+    const t = customTemplate({ ...base, model: "opus", web: false, tasks: true, timers: false, sandbox: true, connections: [{ entry: "ca", ask: true }] });
+    expect(t.capabilities).toEqual(["nest", "hands", "discord/discord", "discord/ca"]);
+    expect(t.launch).toMatchObject({ model: "opus", builtin_tools: ["TaskCreate", "TaskGet", "TaskUpdate", "TaskList"] });
+    expect(t.hands).toBe("required");
+    expect(t.launch.system_prompt.text).not.toContain("timer_set");
+    expect(t.launch.system_prompt.text).toContain("connected external services");
+    expect(customTemplate(base).launch).not.toHaveProperty("model");
+    expect(customTemplate(base).launch.system_prompt.text).not.toContain("connected external services");
+  });
+
+  it("ask only about the connections marked so", () => {
+    expect(spawnOverrides(base)).toBeNull();
+    expect(spawnOverrides({ ...base, connections: [{ entry: "ca", ask: false }, { entry: "cb", ask: true }] })!.rules.map((r) => [r.pattern, r.decision])).toEqual([["discord-cb_*", "ask"]]);
+  });
+
+  it("tell an instructions change from one that needs a respawn", () => {
+    expect(versionChange(base, { ...base, title: "Other", description: "d" })).toBe("same");
+    expect(versionChange(base, { ...base, instructions: "Other." })).toBe("instructions");
+    for (const change of [{ model: "opus" as const }, { web: false }, { sandbox: true }, { connections: [{ entry: "ca", ask: false }] }]) expect(versionChange(base, { ...base, ...change })).toBe("respawn");
+  });
+
+  it("leave the prebuilt templates as they were", () => {
+    expect(COMMON_PROMPT).toBe(commonPrompt({ timers: true, connections: true }));
+    expect(COMMON_PROMPT.split("\n")).toHaveLength(8);
+    // A prebuilt as a starting point makes the same agent as the prebuilt.
+    const pre = prebuiltSpec("scribe")!;
+    expect(customTemplate(pre).launch.builtin_tools).toEqual(template({ title: "", description: "", prompt: "", hands: false }).launch.builtin_tools);
+    expect(prebuiltSpec("nope")).toBeNull();
+  });
+});

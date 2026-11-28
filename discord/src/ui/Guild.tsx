@@ -1,20 +1,13 @@
-// One server: its agents (state, edit, interrupt, end) and a form to spawn another. Read again every few
+// One server: its agents (state, edit, update, respawn, interrupt, end), its templates, its connections, and a
+// form to spawn another. Read again every few
 // seconds while something is changing (an agent spawning or leaving), and every 15 s otherwise.
 
 import { useCallback, useEffect, useState } from "react";
 import { type Agent, api, type GuildView, type Me } from "./api";
 import { Link, Monogram, SectionHead } from "./App";
 import { Connections } from "./Connections";
-
-const ago = (ms: number) => {
-  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
-  if (s < 60) return "just now";
-  const m = Math.round(s / 60);
-  if (m < 60) return `${m}m ago`;
-  const h = Math.round(m / 60);
-  if (h < 48) return `${h}h ago`;
-  return `${Math.round(h / 24)}d ago`;
-};
+import { ago, Field } from "./parts";
+import { Templates } from "./Templates";
 
 /** What an agent is doing, in a word, and the tone its dot takes. */
 export function status(a: Agent): { word: string; tone: "live" | "busy" | "quiet" | "warn" } {
@@ -96,11 +89,15 @@ export function Guild({ id, go }: { id: string; go: (to: string) => void; me: Me
         )}
       </section>
       <section className="section">
-        <SectionHead n="02" title="Connections" meta={`${view.connections.length}`} />
+        <SectionHead n="02" title="Templates" meta={`${view.templates.filter((t) => t.kind === "server").length}`} />
+        <Templates guild={id} view={view} reload={load} />
+      </section>
+      <section className="section">
+        <SectionHead n="03" title="Connections" meta={`${view.connections.length}`} />
         <Connections guild={id} view={view} reload={load} />
       </section>
       <section className="section">
-        <SectionHead n="03" title="Spawn an agent" />
+        <SectionHead n="04" title="Spawn an agent" />
         <SpawnForm guild={id} view={view} reload={load} />
       </section>
     </>
@@ -108,13 +105,15 @@ export function Guild({ id, go }: { id: string; go: (to: string) => void; me: Me
 }
 
 function AgentRow({ guild, agent: a, view, reload }: { guild: string; agent: Agent; view: GuildView; reload: () => Promise<void> }) {
-  const [mode, setMode] = useState<"view" | "edit" | "end">("view");
+  const [mode, setMode] = useState<"view" | "edit" | "end" | "respawn">("view");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [avatar, setAvatar] = useState(a.avatar_url ?? "");
   const [instructions, setInstructions] = useState(a.instructions ?? "");
   const s = status(a);
-  const title = view.templates.find((t) => t.id === a.template)?.title ?? a.template;
+  const title = a.template_title;
+  // Its template moved on in a way it would notice.
+  const behind = a.template_latest !== null && a.template_version !== null && a.template_latest > a.template_version && a.template_change !== "same" ? a.template_change : null;
   const channel = view.channels.find((c) => c.id === a.channel_id)?.name;
   // Its connections that still exist, by name.
   const uses = a.connections.map((e) => view.connections.find((c) => c.entry === e)?.name).filter((n): n is string => !!n);
@@ -146,6 +145,8 @@ function AgentRow({ guild, agent: a, view, reload }: { guild: string; agent: Age
         </div>
         <div className="row-meta label quiet">
           {title.toLowerCase()}
+          {a.template_version !== null ? ` v${a.template_version}` : ""}
+          {behind ? ` (template now v${a.template_latest})` : ""}
           {a.hands ? " · own sandbox" : ""}
           {channel ? ` · last in #${channel}` : ""} · by {a.created_by} · {ago(a.created_ms)}
           {!a.role_id && a.state === "live" ? " · role deleted" : ""}
@@ -175,6 +176,23 @@ function AgentRow({ guild, agent: a, view, reload }: { guild: string; agent: Age
             </div>
           </form>
         )}
+        {mode === "respawn" && (
+          <div className="confirm">
+            <span>
+              Respawn <strong>{a.name}</strong>
+              {a.template_version !== null ? ` from v${a.template_latest ?? a.template_version} of its template` : " with the server's connections as they are now"}? It keeps its name,
+              role, avatar and instructions, but starts a fresh conversation.
+            </span>
+            <div className="actions">
+              <button type="button" className="button primary" disabled={busy} onClick={() => void act(() => api.respawn(guild, a.name))}>
+                Respawn
+              </button>
+              <button type="button" className="text-button" onClick={() => setMode("view")}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
         {mode === "end" && (
           <div className="confirm">
             <span>
@@ -197,6 +215,14 @@ function AgentRow({ guild, agent: a, view, reload }: { guild: string; agent: Age
           <button type="button" className="text-button" onClick={() => setMode("edit")}>
             Edit
           </button>
+          {behind === "instructions" && (
+            <button type="button" className="text-button" disabled={busy} onClick={() => void act(() => api.updateInstructions(guild, a.name), "keep")}>
+              Update instructions
+            </button>
+          )}
+          <button type="button" className="text-button" onClick={() => setMode("respawn")}>
+            Respawn
+          </button>
           {a.nest_state === "working" && (
             <button type="button" className="text-button" disabled={busy} onClick={() => void act(() => api.interrupt(guild, a.name), "keep")}>
               Interrupt
@@ -208,16 +234,6 @@ function AgentRow({ guild, agent: a, view, reload }: { guild: string; agent: Age
         </div>
       )}
     </li>
-  );
-}
-
-function Field({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
-  return (
-    <label className="field">
-      <span className="label">{label}</span>
-      {children}
-      {hint && <span className="hint">{hint}</span>}
-    </label>
   );
 }
 
@@ -269,7 +285,9 @@ function SpawnForm({ guild, view, reload }: { guild: string; view: GuildView; re
             <span className="label quiet">{String(i + 1).padStart(2, "0")}</span>
             <span className="template-title serif">{t.title}</span>
             <span className="template-desc">{t.description}</span>
-            {t.hands && <span className="label quiet">own sandbox</span>}
+            {(t.hands || t.kind === "server") && (
+              <span className="label quiet">{[t.kind === "server" ? `yours · v${t.version}` : "", t.hands ? "own sandbox" : ""].filter(Boolean).join(" · ")}</span>
+            )}
           </label>
         ))}
         </div>

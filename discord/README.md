@@ -57,6 +57,8 @@ Sign in with Discord at the Worker's URL and configure agents from the web: `/` 
   - lists the server's agents, with nest's live state of each (working, idle, …);
   - spawns one in a public text channel you pick, where it introduces itself;
   - edits an agent's avatar and instructions. Changed instructions reach the agent as a message from you;
+  - respawns an agent from its template's latest version, and updates one whose template changed only its instructions;
+  - makes, edits and deletes the server's own templates ([below](#templates));
   - interrupts an agent and ends it.
 
   Writes must come from the dashboard's own origin.
@@ -68,14 +70,14 @@ Sign in with Discord at the Worker's URL and configure agents from the web: `/` 
 
 ## Connections
 
-A server's admins connect external services for its agents on the dashboard (`02 Connections`). A connection is a remote MCP server (Linear's, Notion's, your own), signed in one of two ways:
+A server's admins connect external services for its agents on the dashboard (`03 Connections`). A connection is a remote MCP server (Linear's, Notion's, your own), signed in one of two ways:
 - **OAuth:** you approve access on the service's own page, in a new tab. nest runs the flow (discovery, PKCE, its client ID metadata document or registration) and keeps the tokens in its broker, refreshing them as needed. Neither this app nor the agents ever see them.
 - **API key:** the key is stored in nest as the app's write-only secret. It goes out only as the bearer of that server's requests.
 
 How it's built (nest: `docs/control-plane/api/clients/#mcp-credentials`):
 - **Each connection** is an mcp capability in the app's namespace, `discord/c<id>`, with a credential of the app's own: `{authorize: true}` or `{secret: "key-c<id>"}`. Its tools reach agents as `discord-c<id>_<tool>`, and its description names the service.
 - **The server's agents** are spawned from templates of its own, `discord/g<server>-<kind>`: the prebuilt template plus the server's connections. A spawn picks its template once and keeps it, so a retried create sends nest the same request.
-- **An agent gets the connections that exist when it's spawned.** nest copies an agent's capabilities at spawn, so a running agent doesn't gain a later one. End and spawn it again for that (it starts a fresh conversation). Each agent row shows which connections it uses.
+- **An agent gets the connections that exist when it's spawned.** nest copies an agent's capabilities at spawn, so a running agent doesn't gain a later one. Respawn it for that (it starts a fresh conversation). Each agent row shows which connections it uses. An agent from a server template gets the connections its version lists, not all of the server's.
 - **"Ask in Discord before each action"** (the default) makes every call that isn't read-only an approval: the agent's ask is posted with Approve and Deny buttons. Every agent reads strangers' messages, so nest counts its session as tainted, and without this setting a call goes through unasked (`when_tainted: allow`).
 - **Removing a connection:**
   1. The server's templates are written without it.
@@ -96,11 +98,36 @@ All four run with nest's `nest` capability (task tools and web tools allowed wit
 | `scribe` | no | Channel summaries, decisions, reminders |
 | `engineer` | its own sandbox | Writes and runs code |
 
+## Templates
+
+Beside the four prebuilt kinds, a server's admins write templates of their own on the dashboard (`02 Templates`), starting from a prebuilt one, one of theirs, or blank:
+- **What a template says** (`TemplateSpec` in `src/catalog.ts`):
+  - a name and a description;
+  - its instructions (the role, up to 4,000 characters), added to what every agent is told about Discord;
+  - a model (default, Sonnet, Opus, Haiku);
+  - web search and fetch, the task list, timers, and its own sandbox, each on or off;
+  - which of the server's connections it gets, each either plainly or asking before every call.
+- **Versions:**
+  - Each save that changes something is a new version, written to nest as a template of its own: `discord/g<server>-<id>-v<n>`.
+  - A version never changes. A spawn keeps the version it chose, so a retried create sends nest the same request.
+  - nest copies a template into an agent at spawn, so a running agent keeps its version. Its row shows when its template moved on.
+  - **Update instructions** tells it its template's new instructions as a message, when they're all that changed.
+  - **Respawn** ends it and spawns it again from the latest version, under the same name and role, keeping its avatar, instructions and spawner. It starts a fresh conversation. A prebuilt agent's respawn gets the server's connections as they are now.
+- **In nest:**
+  - A version stays in nest only while it's its template's latest, or a spawn from it hasn't created its agent yet. A cleanup job deletes the others (`gc_templates` in `src/guild.ts`).
+  - "Ask every call" becomes an `ask` rule in the spawn's overrides (`discord-c<id>_*`), which a client's spawn may add since it only takes permissions away. A call it matches is posted with Approve and Deny buttons, reads included.
+  - A connection's own "Ask in Discord before each action" setting stays server-wide: it lives on the connection's nest capability.
+- **Deleting a template:** nothing new spawns from it. Its agents keep running (a respawn is refused), and its versions leave nest.
+- **Removing a connection** first saves a new version, without it, of every template that uses it. Then it deletes from nest every version still there that lists it, and only then the capability.
+- **Ids** come from the name: lowercase letters, digits and `-`, unique in the server, never a prebuilt's (`assistant-2`).
+- **Limits:** 25 templates per server (`MAX_TEMPLATES`).
+- **Not built:** picking single tools of a connection. nest's spawn overrides can narrow tools, but nest doesn't list a capability's tools to a client, so the dashboard couldn't offer them.
+
 ## Commands
 
 `/agent` is a guild-only command. By default it's limited to members with Manage Server; a server's admins can change that under Integrations.
 
-- `/agent spawn template name [instructions] [avatar]`
+- `/agent spawn template name [instructions] [avatar]`: `template` autocompletes the prebuilt kinds and the server's own templates; a template's name works as well as its id.
 - `/agent list`
 - `/agent end name`
 - `/agent interrupt name`

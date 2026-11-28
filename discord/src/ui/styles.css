@@ -577,6 +577,12 @@ textarea:focus {
   position: absolute;
   opacity: 0;
   pointer-events: none;
+  /* Out of the way: the global `input { width: 100% }` would make it stick out past its card. */
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  margin: 0;
 }
 
 .template:has(input:focus-visible) {
@@ -644,6 +650,12 @@ textarea:focus {
   position: absolute;
   opacity: 0;
   pointer-events: none;
+  /* Out of the way: the global `input { width: 100% }` would make it stick out past its card. */
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  margin: 0;
 }
 
 .segmented label:has(input:focus-visible) {
@@ -673,4 +685,40 @@ textarea:focus {
 
 .check .hint {
   display: block;
+}
+
+/* A template's tools: checkboxes in two columns. Its connections: one row each, a name and three choices. */
+
+.checks {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.9rem var(--gap);
+}
+
+@media (max-width: 36rem) {
+  .checks {
+    grid-template-columns: 1fr;
+  }
+}
+
+.picks {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--rule);
+}
+
+.pick {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+  padding: 0.65rem 0 0.2rem;
+  border-bottom: 1px solid var(--rule);
+}
+
+.pick-name {
+  font-size: 0.95rem;
+  min-width: 0;
 }
