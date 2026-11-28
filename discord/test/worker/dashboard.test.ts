@@ -206,6 +206,23 @@ describe("connections", () => {
     expect(((await again.json()) as { authorize_url: string }).authorize_url).toContain("as.test");
   });
 
+  it("changes whether a connection asks before each action: the capability is written again with only that changed", async () => {
+    const { g, user, code } = await world();
+    const cookie = await signIn(code, user);
+    const r = (await (await send("POST", `/api/guilds/${g}/connections`, cookie, { name: "Cal", url: "https://calendarmcp.googleapis.com/mcp/v1", kind: "oauth", mode: "approve", scopes: "a b" })).json()) as { entry: string };
+    const before = state.catalog.capabilities.get(`discord/${r.entry}`);
+    expect(before.mcp.when_tainted).toBe("approve");
+    const res = await send("PATCH", `/api/guilds/${g}/connections/${r.entry}`, cookie, { mode: "allow" });
+    expect(res.status, await res.clone().text()).toBe(200);
+    const after = state.catalog.capabilities.get(`discord/${r.entry}`);
+    expect(after.mcp).toEqual({ ...before.mcp, when_tainted: "allow" });
+    expect((await view(g, cookie)).connections[0]).toMatchObject({ entry: r.entry, mode: "allow" });
+    expect((await send("PATCH", `/api/guilds/${g}/connections/${r.entry}`, cookie, { mode: "sometimes" })).status).toBe(400);
+    expect((await send("PATCH", `/api/guilds/${g}/connections/cnope000`, cookie, { mode: "allow" })).status).toBe(400);
+    expect((await send("PATCH", `/api/guilds/${g}/connections/${r.entry}`, cookie, { mode: "approve" }, "https://evil.test")).status).toBe(403);
+    expect(state.catalog.capabilities.get(`discord/${r.entry}`).mcp.when_tainted).toBe("allow");
+  });
+
   it("stores an API key as a write-only secret in nest, named by the capability, and never answers it", async () => {
     const { g, user, code } = await world();
     const cookie = await signIn(code, user);

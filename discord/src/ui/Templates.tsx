@@ -276,13 +276,16 @@ function TemplateForm({
               <li key={c.entry} className="pick">
                 <span className="pick-name">
                   {c.name}
-                  <span className="hint"> {c.mode === "approve" ? "asks before each action" : "acts without asking"}</span>
+                  <span className="hint">
+                    {" "}
+                    {c.mode === "approve" ? "asks before each action for every agent (change that on the connection)" : "acts without asking unless set to ask here"}
+                  </span>
                 </span>
                 <div className="segmented" role="radiogroup" aria-label={c.name}>
                   {(["off", "on", "ask"] as const).map((m) => (
                     <label key={m} className={connMode(c.entry) === m ? "chosen" : ""}>
                       <input type="radio" name={`conn-${editing?.id ?? "new"}-${c.entry}`} checked={connMode(c.entry) === m} onChange={() => setConn(c.entry, m)} />
-                      {m === "off" ? "Off" : m === "on" ? "On" : "Ask every call"}
+                      {m === "off" ? "Off" : m === "on" ? (c.mode === "approve" ? "On (asks)" : "On") : "Ask every call"}
                     </label>
                   ))}
                 </div>

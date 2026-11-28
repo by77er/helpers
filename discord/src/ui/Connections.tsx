@@ -85,7 +85,23 @@ function ConnectionRow({ guild, c, reload }: { guild: string; c: Connection; rel
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [link, setLink] = useState<string | null>(null);
+  const [modeNote, setModeNote] = useState<string | null>(null);
   const s = connectionStatus(c);
+
+  const toggleMode = async () => {
+    setError(null);
+    setBusy(true);
+    const next = c.mode === "approve" ? "allow" : "approve";
+    try {
+      await api.setConnectionMode(guild, c.entry, next);
+      setModeNote("Agents spawned from now on use this. Respawn running agents to change theirs.");
+      await reload();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const signIn = async () => {
     setError(null);
@@ -117,6 +133,7 @@ function ConnectionRow({ guild, c, reload }: { guild: string; c: Connection; rel
           {host(c.url)} · {c.kind === "oauth" ? (c.own_client ? "OAuth, own client" : "OAuth") : c.kind === "key" ? "API key" : "nest identity"} · {c.mode === "approve" ? "asks before each action" : "acts without asking"} · by {c.created_by}
         </div>
         {c.detail && c.status !== "ready" && c.status !== "authorized" && <p className="note">{c.detail}</p>}
+        {modeNote && <p className="note">{modeNote}</p>}
         {link && (
           <p className="note">
             Your browser blocked the sign-in tab.{" "}
@@ -160,6 +177,12 @@ function ConnectionRow({ guild, c, reload }: { guild: string; c: Connection; rel
       </div>
       {!confirm && (
         <div className="row-actions">
+          {!c.removing && (
+            <button type="button" className="text-button" disabled={busy} onClick={() => void toggleMode()}
+              title={c.mode === "approve" ? "Let agents call it without asking in Discord" : "Ask in Discord before each call"}>
+              {c.mode === "approve" ? "Stop asking" : "Ask before each action"}
+            </button>
+          )}
           {c.kind === "oauth" && (
             <button type="button" className="text-button" onClick={() => void signIn()}>
               {c.status === "authorized" ? "Sign in again" : "Sign in ↗"}

@@ -1015,6 +1015,27 @@ export class GuildDO extends DurableObject<Env> {
     }
   }
 
+  /**
+   * Change whether a connection asks in Discord before each call (`approve`) or not (`allow`): its capability is
+   * written again with only `when_tainted` changed, so nest keeps its sign-in (same URL and form). nest copies it into
+   * an agent at spawn, so agents running already keep the old setting until they're respawned.
+   */
+  async setConnectionMode(guildId: string, entry: string, mode: "approve" | "allow"): Promise<{ ok: true } | { error: string }> {
+    this.bind(guildId);
+    const c = this.sql.exec<ConnectionRow>("SELECT * FROM connections WHERE entry = ? AND state = 'active'", entry).toArray()[0];
+    if (!c) return { error: "no such connection here" };
+    if (c.mode === mode) return { ok: true };
+    const spec = { entry, name: c.name, url: c.url, kind: c.kind, mode, created_by: c.created_by, scopes: c.scopes ? (JSON.parse(c.scopes) as string[]) : [], own_client: c.own_client === 1 };
+    try {
+      await this.nest().putCatalog("capabilities", connectionCapability(entry), connectionBody(spec));
+    } catch (e) {
+      return { error: nestProblem(e) };
+    }
+    // Re-read: a removal that started meanwhile keeps its state; only the mode changes.
+    this.sql.exec("UPDATE connections SET mode = ? WHERE entry = ?", mode, entry);
+    return { ok: true };
+  }
+
   /** Start (again) authorizing an OAuth connection: the URL to approve it at. */
   async authorizeConnection(guildId: string, entry: string): Promise<{ authorize_url: string } | { error: string }> {
     this.bind(guildId);

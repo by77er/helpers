@@ -163,6 +163,12 @@ async function connections(request: Request, stub: ReturnType<typeof guild>, gui
     const r = await stub.authorizeConnection(guildId, entry);
     return "error" in r ? problem(400, r.error) : json(r);
   }
+  if (entry && !authorize && request.method === "PATCH") {
+    const b = await body(request);
+    if (!b || (b.mode !== "approve" && b.mode !== "allow")) return problem(400, "mode is approve or allow");
+    const r = await stub.setConnectionMode(guildId, entry, b.mode);
+    return "error" in r ? problem(400, r.error) : json(r);
+  }
   if (entry && !authorize && request.method === "DELETE") {
     const r = await stub.removeConnection(guildId, entry);
     return "error" in r ? problem(502, r.error) : json(r);

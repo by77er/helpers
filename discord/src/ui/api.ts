@@ -132,5 +132,6 @@ export const api = {
   connect: (id: string, b: { name: string; url: string; kind: "oauth" | "key" | "identity"; key?: string; mode: "approve" | "allow"; client_id?: string; client_secret?: string; scopes?: string[]; authorize_params?: Record<string, string> }) =>
     call<{ entry: string; authorize_url: string | null; error?: string }>("POST", `/api/guilds/${id}/connections`, b),
   authorize: (id: string, entry: string) => call<{ authorize_url: string }>("POST", `/api/guilds/${id}/connections/${entry}/authorize`),
+  setConnectionMode: (id: string, entry: string, mode: "approve" | "allow") => call<{ ok: true }>("PATCH", `/api/guilds/${id}/connections/${entry}`, { mode }),
   disconnect: (id: string, entry: string) => call<{ ok: true }>("DELETE", `/api/guilds/${id}/connections/${entry}`),
 };
