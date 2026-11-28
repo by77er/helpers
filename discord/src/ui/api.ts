@@ -44,7 +44,7 @@ export interface Connection {
   created_ms: number;
 }
 
-export type Model = "default" | "sonnet" | "opus" | "haiku";
+export type Model = "default" | "sonnet" | "opus" | "haiku" | "fable";
 
 /** What a template says: the server's own, or a prebuilt one's as a starting point. */
 export interface TemplateSpec {

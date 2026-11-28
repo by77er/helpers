@@ -156,8 +156,11 @@ export function template(p: Prebuilt, connections: string[] = []) {
 // a respawn (or, for new instructions alone, a message). Per-connection "ask before every call" goes in the
 // spawn's overrides as `ask` rules, which a client's spawn may add (they only take permissions away).
 
-export const MODELS = ["default", "sonnet", "opus", "haiku"] as const;
+export const MODELS = ["default", "sonnet", "opus", "haiku", "fable"] as const;
 export type Model = (typeof MODELS)[number];
+
+/** Claude Code's `--model` for each choice: its aliases where it has one, else the model's id. */
+const MODEL_ARG: Record<Exclude<Model, "default">, string> = { sonnet: "sonnet", opus: "opus", haiku: "haiku", fable: "claude-fable-5-2" };
 
 /** What a server's template says, as stored (one version). */
 export interface TemplateSpec {
@@ -238,7 +241,7 @@ export function customTemplate(spec: TemplateSpec) {
   return {
     capabilities: ["nest", ...(spec.timers ? ["timers"] : []), ...(spec.sandbox ? ["hands"] : []), CAPABILITY, ...spec.connections.map((c) => connectionCapability(c.entry))],
     launch: {
-      ...(spec.model !== "default" ? { model: spec.model } : {}),
+      ...(spec.model !== "default" ? { model: MODEL_ARG[spec.model] } : {}),
       builtin_tools: [...(spec.tasks ? TASK_TOOLS : []), ...(spec.web ? WEB_TOOLS : [])],
       system_prompt: { mode: "append", text: `${commonPrompt({ timers: spec.timers, connections: spec.connections.length > 0 })}\n${spec.instructions}` },
     },

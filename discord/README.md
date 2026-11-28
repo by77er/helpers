@@ -104,7 +104,7 @@ Beside the four prebuilt kinds, a server's admins write templates of their own o
 - **What a template says** (`TemplateSpec` in `src/catalog.ts`):
   - a name and a description;
   - its instructions (the role, up to 4,000 characters), added to what every agent is told about Discord;
-  - a model (default, Sonnet, Opus, Haiku);
+  - a model (default, Sonnet, Opus, Haiku, Fable; Fable by its id, `claude-fable-5-2`, the others by Claude Code's aliases);
   - web search and fetch, the task list, timers, and its own sandbox, each on or off;
   - which of the server's connections it gets, each either plainly or asking before every call.
 - **Versions:**

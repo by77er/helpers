@@ -12,6 +12,7 @@ const MODELS: { id: Model; label: string }[] = [
   { id: "sonnet", label: "Sonnet" },
   { id: "opus", label: "Opus" },
   { id: "haiku", label: "Haiku" },
+  { id: "fable", label: "Fable" },
 ];
 
 const BLANK: TemplateSpec = { title: "", description: "", instructions: "", model: "default", web: true, tasks: true, timers: true, sandbox: false, connections: [] };

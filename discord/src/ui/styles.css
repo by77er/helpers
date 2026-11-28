@@ -624,8 +624,11 @@ textarea:focus {
 
 .segmented {
   display: inline-flex;
+  /* Five choices wrap on a phone; the radius stays round for one line and soft for two. */
+  flex-wrap: wrap;
+  max-width: 100%;
   border: 1px solid var(--rule);
-  border-radius: 999px;
+  border-radius: 1.2rem;
   padding: 2px;
   gap: 2px;
   margin-bottom: 0.45rem;

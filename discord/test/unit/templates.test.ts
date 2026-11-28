@@ -9,6 +9,7 @@ describe("server templates", () => {
     expect(r).toEqual({ spec: { title: "Support desk", description: "", instructions: "Help.", model: "haiku", web: true, tasks: false, timers: false, sandbox: false, connections: [{ entry: "ca", ask: false }, { entry: "cb", ask: true }] } });
     expect(readTemplateSpec({ ...base, connections: [{ entry: "cz" }] }, ["ca"])).toHaveProperty("error");
     expect(readTemplateSpec({ ...base, model: "gpt-5" }, [])).toHaveProperty("error");
+    expect(readTemplateSpec({ ...base, model: "fable" }, [])).toMatchObject({ spec: { model: "fable" } });
     expect(readTemplateSpec({ ...base, title: "x".repeat(41) }, [])).toHaveProperty("error");
     expect(readTemplateSpec({ ...base, instructions: "" }, [])).toHaveProperty("error");
     expect(readTemplateSpec([base], [])).toHaveProperty("error");
@@ -31,6 +32,7 @@ describe("server templates", () => {
     expect(t.launch.system_prompt.text).not.toContain("timer_set");
     expect(t.launch.system_prompt.text).toContain("connected external services");
     expect(customTemplate(base).launch).not.toHaveProperty("model");
+    expect(customTemplate({ ...base, model: "fable" }).launch.model).toBe("claude-fable-5-2");
     expect(customTemplate(base).launch.system_prompt.text).not.toContain("connected external services");
   });
 
