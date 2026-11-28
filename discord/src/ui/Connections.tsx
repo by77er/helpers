@@ -25,6 +25,14 @@ const PRESETS: { name: string; url: string; kind: "oauth" | "identity"; scopes: 
     authorize_params: { access_type: "offline", prompt: "consent" },
     hint: "Google's own Calendar MCP server. Paste the OAuth client you made in Google Cloud: a Web application client with \"Use this client for an AI-powered agent\" checked, and nest's callback as its redirect URI.",
   },
+  {
+    name: "nest projects",
+    url: "https://projects-nest.bitcru.sh/mcp/discord",
+    kind: "identity",
+    scopes: [],
+    own_client: false,
+    hint: "The boards of the projects linked to this Discord server, in the projects app (its owner links them there). Agents read tasks and propose new ones; nothing else.",
+  },
 ];
 
 const host = (url: string) => {
