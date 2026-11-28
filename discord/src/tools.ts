@@ -22,6 +22,21 @@ export const TOOLS: ToolDef[] = [
     inputSchema: obj({ channel_id: snowflake("The channel or thread id."), content: { type: "string", minLength: 1, maxLength: 8000, description: "The text, in Discord markdown." } }, ["channel_id", "content"]),
   },
   {
+    name: "edit_message",
+    description: "Change the text of a message you posted (only yours, and only for 30 days). Nobody is notified of an edit, so pinging someone in it doesn't reach them: post anew for that.",
+    inputSchema: obj(
+      { channel_id: snowflake("The channel or thread id."), message_id: snowflake("Your message's id."), content: { type: "string", minLength: 1, maxLength: 2000, description: "The new text, in Discord markdown (one message: at most 2,000 characters)." } },
+      ["channel_id", "message_id", "content"],
+    ),
+    idempotent: true,
+  },
+  {
+    name: "pin_message",
+    description: "Pin a message (anyone's) in a channel or thread, or unpin it with pinned: false.",
+    inputSchema: obj({ channel_id: snowflake("The channel or thread id."), message_id: snowflake("The message id."), pinned: { type: "boolean", description: "false to unpin (default true)." } }, ["channel_id", "message_id"]),
+    idempotent: true,
+  },
+  {
     name: "add_reaction",
     description: "React to a message with an emoji (a unicode emoji like 👍, or a custom one as name:id). The reaction shows as the server's nest bot, not as you.",
     inputSchema: obj({ channel_id: snowflake("The channel or thread id."), message_id: snowflake("The message id."), emoji: { type: "string", minLength: 1, maxLength: 100 } }, ["channel_id", "message_id", "emoji"]),

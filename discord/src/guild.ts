@@ -226,6 +226,11 @@ export class GuildDO extends DurableObject<Env> {
         by TEXT NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY (id, version));
     `);
     if (!cols.includes("template_version")) this.sql.exec("ALTER TABLE agents ADD COLUMN template_version INTEGER");
+    // Added with edit_message: a post the app made in the agent's name (an ask, an error, a departure), which
+    // the agent may not edit (it would change what an approver reads). Rows from before can't be told apart, so
+    // they count as notices: an agent edits only what it posted from this release on. Every insert says which.
+    const postedCols = this.sql.exec<{ name: string }>("PRAGMA table_info(posted)").toArray().map((c) => c.name);
+    if (!postedCols.includes("notice")) this.sql.exec("ALTER TABLE posted ADD COLUMN notice INTEGER NOT NULL DEFAULT 1");
   }
 
   // ---- state ----
@@ -1303,7 +1308,7 @@ export class GuildDO extends DurableObject<Env> {
         }
         throw e;
       }
-      this.sql.exec("INSERT OR IGNORE INTO posted (message_id, agent_id, ms) VALUES (?, ?, ?)", m.id, p.agent_id, Date.now());
+      this.sql.exec("INSERT OR IGNORE INTO posted (message_id, agent_id, ms, notice) VALUES (?, ?, ?, ?)", m.id, p.agent_id, Date.now(), p.notice ? 1 : 0);
       p.sent = i + 1;
       p.posted.push(m.id);
       save();
@@ -1371,6 +1376,47 @@ export class GuildDO extends DurableObject<Env> {
         };
         const ids = await this.postAs(p, () => undefined);
         return { result: { message_ids: ids } };
+      }
+      case "edit_message": {
+        const channel = snowflake("channel_id");
+        const message = snowflake("message_id");
+        const content = str("content")?.trim();
+        if (!channel || !message || !content) return { error: "edit_message needs channel_id, message_id and content" };
+        if (content.length > 2000) return { error: "an edited message is at most 2,000 characters" };
+        const ch = await this.reachable(row, channel);
+        if (typeof ch === "string") return { error: ch };
+        // Only its own: a message it posted (and that this server still remembers posting: 30 days).
+        const by = this.sql.exec<{ agent_id: string; notice: number }>("SELECT agent_id, notice FROM posted WHERE message_id = ?", message).toArray()[0];
+        if (by?.agent_id !== row.agent_id) return { error: "you can only edit messages you posted here in the last 30 days" };
+        if (by.notice) return { error: "that message was posted for you by the server's nest bot (an approval request or a notice): it can't be edited" };
+        const { hook, threadId } = await this.webhookFor(channel);
+        const roles = this.liveAgents().map((a) => a.role_id).filter((r): r is string => !!r);
+        try {
+          await this.discord().editWebhookMessage(hook, message, { content, allowed_mentions: allowedMentions(content, roles) }, threadId);
+        } catch (e) {
+          // Deleted since, or posted through a webhook that was replaced (only that webhook can edit it).
+          if (e instanceof DiscordError && e.status === 404) return { error: "that message can't be edited any more: it was deleted, or posted through a webhook that has since been replaced" };
+          throw e;
+        }
+        return { result: { ok: true } };
+      }
+      case "pin_message": {
+        const channel = snowflake("channel_id");
+        const message = snowflake("message_id");
+        if (!channel || !message) return { error: "pin_message needs channel_id and message_id" };
+        const ch = await this.reachable(row, channel);
+        if (typeof ch === "string") return { error: ch };
+        const pinned = args.pinned !== false;
+        try {
+          await this.discord().pin(channel, message, pinned, `${pinned ? "pinned" : "unpinned"} by agent ${row.name}`);
+        } catch (e) {
+          if (e instanceof DiscordError && e.status === 403) {
+            return { error: "the nest bot may not pin here: a server admin can give its role Pin Messages (or invite it again from the dashboard, which asks for it)" };
+          }
+          if (e instanceof DiscordError && e.status === 404) return { error: "there's no such message in that channel" };
+          throw e;
+        }
+        return { result: { ok: true, pinned } };
       }
       case "add_reaction": {
         const channel = snowflake("channel_id");

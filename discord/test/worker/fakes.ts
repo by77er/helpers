@@ -38,6 +38,8 @@ export const state = {
   idem: new Map<string, string>(),
   channels: new Map<string, FakeChannel>(),
   history: new Map<string, unknown[]>(),
+  /** While set, Discord refuses pins (403, Missing Permissions): the bot lacks Pin Messages. */
+  refusePins: false,
   /** Webhook execute answers to fail with before succeeding (status, code, retry_after). */
   failExecute: [] as { status: number; code?: number; retry_after?: number }[],
   gateway: [] as GatewaySocket[],
@@ -72,6 +74,7 @@ export function reset(): void {
   state.failCreates = 0;
   state.refuseCreates = null;
   state.failExecute.length = 0;
+  state.refusePins = false;
   state.gateway.length = 0;
 }
 
@@ -230,6 +233,10 @@ async function discord(method: string, url: URL, body: any, headers: Headers): P
     return json({ id: next("5"), channel_id: url.searchParams.get("thread_id") ?? "", content: body.content, webhook_id: m[1], author: { id: m[1], username: body.username } });
   }
   if (/^\/webhooks\/\d+\/[^/]+\/messages\/@original$/.test(p) && method === "PATCH") return json({ id: "1" });
+  if ((m = /^\/webhooks\/\d+\/[^/]+\/messages\/(\d+)$/.exec(p)) && method === "PATCH") return json({ id: m[1], content: body.content });
+  if (/^\/channels\/\d+\/messages\/pins\/\d+$/.test(p) && (method === "PUT" || method === "DELETE")) {
+    return state.refusePins ? json({ code: 50013, message: "Missing Permissions" }, 403) : empty();
+  }
   if ((m = /^\/guilds\/(\d+)\/roles$/.exec(p))) {
     if (method === "POST") return json({ id: next("3"), name: body.name });
     return json([{ id: m[1], permissions: VIEW }]);

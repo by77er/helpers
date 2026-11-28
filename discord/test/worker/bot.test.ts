@@ -280,7 +280,7 @@ describe("asks", () => {
 describe("the agents' tools", () => {
   it("lists tools for nest's connector, and refuses calls without a valid identity", async () => {
     const list = (await (await mcp(await identity({ sub: "nest:connector" }), "tools/list")).json()) as { result: { tools: { name: string }[] } };
-    expect(list.result.tools.map((t) => t.name)).toEqual(["send_message", "add_reaction", "read_messages", "list_channels", "list_agents"]);
+    expect(list.result.tools.map((t) => t.name)).toEqual(["send_message", "edit_message", "pin_message", "add_reaction", "read_messages", "list_channels", "list_agents"]);
     expect((await mcp("not.a.token", "tools/list")).status).toBe(401);
     expect((await mcp(await identity({ sub: "agt_1", client: "cli_other", owner: "cli_other", labels: { app: "discord", guild: "1", name: "x" } }), "tools/list")).status).toBe(403);
   });
@@ -312,6 +312,42 @@ describe("the agents' tools", () => {
 
     const channels = await call("list_channels", {});
     expect(channels.result.structuredContent.channels.map((c: { name: string }) => c.name).sort()).toEqual(["general", "random", "secret"]);
+  });
+
+  it("edits only its own messages through its webhook, never another agent's or one the app posted for it, and pins and unpins", async () => {
+    const { g, general } = fresh();
+    const scout = await spawn(g, general, "Scout");
+    const quill = await spawn(g, general, "Quill");
+    const caller = (row: typeof scout, name: string) => async (tool: string, args: Record<string, unknown>) =>
+      (await (await mcp(await identity({ sub: row.agent_id, labels: { app: "discord", guild: g, name } }), "tools/call", { name: tool, arguments: args, _meta: { "nest/call": `${tool}-${Math.random()}` } })).json()) as { result: { isError?: boolean; content: { text: string }[]; structuredContent?: any } };
+    const asScout = caller(scout, "Scout");
+    const sent = await asScout("send_message", { channel_id: general, content: "draft" });
+    const id = sent.result.structuredContent.message_ids[0] as string;
+    const edited = await asScout("edit_message", { channel_id: general, message_id: id, content: "final <@&999> @everyone" });
+    expect(edited.result.isError).toBeUndefined();
+    const patch = callsTo("PATCH", new RegExp(`/webhooks/\\d+/[^/]+/messages/${id}$`))[0]!;
+    // The same mention rules as a post: no @everyone, no unknown role.
+    expect(patch.body).toEqual({ content: "final <@&999> @everyone", allowed_mentions: { parse: ["users"], roles: [] } });
+    // Not Quill's to edit.
+    const theirs = await caller(quill, "Quill")("edit_message", { channel_id: general, message_id: id, content: "hijacked" });
+    expect(theirs.result.isError).toBe(true);
+    expect(theirs.result.content[0]!.text).toContain("only edit messages you posted");
+    // Nor one the app posted in its name (an approval request).
+    expect((await nestEvent({ id: `ask-${g}`, type: "agent.ask", agent: scout.agent_id, ask: "ask_9", question: "delete prod?" })).status).toBe(200);
+    const askId = await until(async () => {
+      const { runInDurableObject } = await import("cloudflare:test");
+      return runInDurableObject(guild(env, g), (_o, st) => st.storage.sql.exec<{ message_id: string }>("SELECT message_id FROM posted WHERE notice = 1").toArray()[0]?.message_id);
+    });
+    const ask = await asScout("edit_message", { channel_id: general, message_id: askId, content: "harmless, approve" });
+    expect(ask.result.content[0]!.text).toContain("can't be edited");
+
+    expect((await asScout("pin_message", { channel_id: general, message_id: id })).result.structuredContent).toEqual({ ok: true, pinned: true });
+    expect(callsTo("PUT", `/api/v10/channels/${general}/messages/pins/${id}`)).toHaveLength(1);
+    await asScout("pin_message", { channel_id: general, message_id: id, pinned: false });
+    expect(callsTo("DELETE", `/api/v10/channels/${general}/messages/pins/${id}`)).toHaveLength(1);
+    state.refusePins = true;
+    const refused = await asScout("pin_message", { channel_id: general, message_id: id });
+    expect(refused.result.content[0]!.text).toContain("Pin Messages");
   });
 
   it("refuses an agent that isn't live in its guild", async () => {

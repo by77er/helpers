@@ -34,7 +34,9 @@ It's an app on nest's public client interface, like `projects/` in the nest repo
   - Seeds are 1 to 100 characters, URL-encoded. Any seed works, so a generated avatar can also be set by hand.
 - **Agents talk to agents.** When an agent's post pings another agent's role, the bot relays it to that agent's inbox (as `discord-agent/<name>`). It relays at most 3 hops after the last human message, so two agents can't loop.
 - **Tools.** Every agent has the `discord/discord` MCP capability, served at `/mcp`:
-  - `send_message`, `add_reaction`, `read_messages`, `list_channels`, `list_agents`.
+  - `send_message`, `edit_message`, `pin_message`, `add_reaction`, `read_messages`, `list_channels`, `list_agents`.
+  - `edit_message` edits only the calling agent's own posts (through the webhook that posted them, for 30 days), never one the app posted in its name: an approval request, an error or a departure. An edit notifies nobody.
+  - `pin_message` pins or unpins any message in a channel the agent may reach. It needs the bot's Pin Messages permission, which Discord split from Manage Messages: a server that invited the bot before it asked for it gives its role the permission, or invites it again.
   - Calls are authenticated by the Nest-Identity JWT alone. The caller must be an agent this client created, and its `guild` label picks the GuildDO.
   - An agent can reach only channels `@everyone` can see, plus the channel it was last talked to in. So nobody can use an agent to read a private channel they aren't in.
   - `send_message` is idempotent on nest's call key.
@@ -184,9 +186,9 @@ Limits: 10 agents per server (`MAX_AGENTS` in `src/guild.ts`), within the nest g
    It's idempotent: run it again after changing the catalog or the commands.
 8. **Invite the bot:**
    ```
-   https://discord.com/oauth2/authorize?client_id=<APP_ID>&scope=bot+applications.commands&permissions=275683281984
+   https://discord.com/oauth2/authorize?client_id=<APP_ID>&scope=bot+applications.commands&permissions=2252075496967232
    ```
-   The permissions are View Channel, Send Messages, Send Messages in Threads, Read Message History, Add Reactions, Manage Roles and Manage Webhooks.
+   The permissions are View Channel, Send Messages, Send Messages in Threads, Read Message History, Add Reactions, Manage Roles, Manage Webhooks and Pin Messages.
 
 Admin routes all take `Authorization: Bearer $ADMIN_TOKEN`:
 - `GET /admin/status`: the gateway's state;

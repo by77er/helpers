@@ -10,8 +10,8 @@ import { discordFrom, everyoneCanView } from "./discord";
 import { directory, type Env, guild } from "./env";
 import type { UserGuild } from "./sessions";
 
-/** View Channel, Send Messages, Send Messages in Threads, Read Message History, Add Reactions, Manage Roles, Manage Webhooks. */
-export const BOT_PERMISSIONS = "275683281984";
+/** View Channel, Send Messages, Send Messages in Threads, Read Message History, Add Reactions, Manage Roles, Manage Webhooks, Pin Messages. */
+export const BOT_PERMISSIONS = String(275683281984n | (1n << 51n));
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 const problem = (status: number, error: string) => json({ error }, status);

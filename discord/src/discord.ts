@@ -76,6 +76,8 @@ export const PERM = {
   ADMINISTRATOR: 1n << 3n,
   MANAGE_GUILD: 1n << 5n,
   VIEW_CHANNEL: 1n << 10n,
+  /** Pinning and unpinning (split from Manage Messages, which no longer grants it). */
+  PIN_MESSAGES: 1n << 51n,
 } as const;
 
 /**
@@ -197,6 +199,16 @@ export class Discord {
     threadId?: string,
   ): Promise<Message> {
     return this.call("POST", `/webhooks/${webhook.id}/${webhook.token}`, body, { query: { wait: "true", ...(threadId ? { thread_id: threadId } : {}) }, auth: false });
+  }
+
+  /** Edit a message a webhook posted, with that webhook's token (no bot permission needed). */
+  editWebhookMessage(webhook: { id: string; token: string }, message: string, body: { content: string; allowed_mentions: unknown }, threadId?: string): Promise<Message> {
+    return this.call("PATCH", `/webhooks/${webhook.id}/${webhook.token}/messages/${message}`, body, { ...(threadId ? { query: { thread_id: threadId } } : {}), auth: false });
+  }
+
+  /** Pin or unpin a message (needs Pin Messages in the channel). */
+  async pin(channel: string, message: string, pinned: boolean, reason: string): Promise<void> {
+    await this.call(pinned ? "PUT" : "DELETE", `/channels/${channel}/messages/pins/${message}`, undefined, { reason });
   }
 
   async react(channel: string, message: string, emoji: string): Promise<void> {
