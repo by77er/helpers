@@ -3,12 +3,14 @@
 // - POST /hooks/nest: nest's events about the app's agents (HMAC-signed by nest);
 // - POST /mcp: the agents' Discord tools (Nest-Identity);
 // - /admin/*: setup and the gateway's switch (ADMIN_TOKEN);
+// - GET /avatars/v1/<seed>.png: a generated avatar, the default for agents without one (src/avatar.ts);
 // - /auth/* and /api/*: the dashboard's Discord sign-in and its JSON API (src/auth.ts, src/api.ts);
 // - everything else: the dashboard's page (Vite's build, src/ui/), with a strict CSP.
 // The one Gateway connection lives in GatewayDO; each guild's agents in its GuildDO. A cron kicks the
 // gateway's watchdog in case its alarm chain ever broke.
 
 import { handleApi } from "./api";
+import { handleAvatar } from "./avatar";
 import { callback, login, logout } from "./auth";
 import { catalogFor } from "./catalog";
 import { COMMANDS } from "./commands";
@@ -146,6 +148,7 @@ export default {
       if (path === "/hooks/nest") return await nestHook(request, env);
       if (path === "/mcp") return await handleMcp(request, env);
       if (path.startsWith("/admin/")) return await admin(request, env, path);
+      if (path.startsWith("/avatars/")) return await handleAvatar(request, path);
       if (path === "/auth/login" && request.method === "GET") return await login(env);
       if (path === "/auth/callback" && request.method === "GET") return await callback(request, env);
       if (path === "/auth/logout" && request.method === "POST") {

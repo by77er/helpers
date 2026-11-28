@@ -14,7 +14,10 @@ export interface Agent {
   nest_state: string | null;
   hands: boolean;
   role_id: string | null;
+  /** Its own avatar, as set; null when it uses the generated one. */
   avatar_url: string | null;
+  /** What it posts with: its own avatar or the generated one. */
+  avatar: string;
   instructions: string | null;
   created_by: string;
   created_ms: number;

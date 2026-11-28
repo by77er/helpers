@@ -152,6 +152,11 @@ describe("configuring agents", () => {
     expect(note.body.text).toContain("changed your instructions for this server. From now on:\nAlso keep a decision log.");
     expect(note.body.from).toBe(`discord/${user.user.username}`);
     expect((await guild(env, g).list(g))[0]!.avatar_url).toBe("https://cdn.test/q.png");
+    const shown = async () => ((await (await get(`/api/guilds/${g}`, cookie)).json()) as { agents: { avatar_url: string | null; avatar: string }[] }).agents[0]!;
+    expect(await shown()).toMatchObject({ avatar_url: "https://cdn.test/q.png", avatar: "https://cdn.test/q.png" });
+    // Cleared: it goes back to the one drawn from its server and name.
+    expect((await send("PATCH", `/api/guilds/${g}/agents/Quill`, cookie, { avatar_url: "" })).status).toBe(200);
+    expect(await shown()).toMatchObject({ avatar_url: null, avatar: `https://bot.test/avatars/v1/${encodeURIComponent(`${g}/Quill`)}.png` });
     expect((await send("PATCH", `/api/guilds/${g}/agents/Quill`, cookie, { avatar_url: "http://insecure.test/a.png" })).status).toBe(400);
 
     expect((await send("DELETE", `/api/guilds/${g}/agents/Quill`, cookie)).status).toBe(202);

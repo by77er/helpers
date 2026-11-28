@@ -5,6 +5,7 @@
 // rate-limit waits, so a message or a reply survives an eviction, a deploy or an outage on either side.
 
 import { DurableObject } from "cloudflare:workers";
+import { agentAvatarSeed, avatarUrl } from "./avatar";
 import { connectionBody, connectionCapability, connectionSecret, guildTemplateName, PREBUILT, template, templateName } from "./catalog";
 import { type Channel, type Discord, DiscordError, discordFrom, ERR, everyoneCanView, type Message, PERM, TEXT_TYPES, THREAD_TYPES } from "./discord";
 import { directory, type Env } from "./env";
@@ -962,7 +963,7 @@ export class GuildDO extends DurableObject<Env> {
           {
             content,
             username: p.name,
-            ...(p.avatar_url ? { avatar_url: p.avatar_url } : {}),
+            avatar_url: p.avatar_url ?? avatarUrl(this.env.PUBLIC_BASE_URL, agentAvatarSeed(this.guildId(), p.name)),
             allowed_mentions: p.notice ? { parse: [] } : allowedMentions(content, roles),
             ...(p.components && i === parts.length - 1 ? { components: p.components } : {}),
           },

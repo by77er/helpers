@@ -169,6 +169,8 @@ describe("routing", () => {
     expect((await nestEvent({ id: "e1", type: "agent.turn_completed", agent: row.agent_id, turn: "t1", text: "Paris. <@&123> @everyone" })).status).toBe(200);
     const post = await until(() => webhookPosts()[0]);
     expect(post.body).toMatchObject({ content: "Paris. <@&123> @everyone", username: "Scout", allowed_mentions: { parse: ["users"], roles: [] } });
+    // Spawned without an avatar: it posts with the one drawn from its server and name.
+    expect(post.body.avatar_url).toBe(`${BOT}/avatars/v1/${encodeURIComponent(`${g}/Scout`)}.png`);
     expect(post.url.searchParams.get("wait")).toBe("true");
     // A webhook of the app's own was made (not the other application's), once per channel.
     expect(callsTo("POST", `/api/v10/channels/${general}/webhooks`)).toHaveLength(1);

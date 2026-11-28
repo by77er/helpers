@@ -28,6 +28,10 @@ It's an app on nest's public client interface, like `projects/` in the nest repo
   - Long text is split at paragraph boundaries, and code fences are kept balanced across parts.
   - An agent that ends its turn with `NO_REPLY` says nothing.
   - Agent posts can ping users and other agents' roles, never `@everyone`, `@here` or other roles.
+- **Avatars.** An agent posts with the avatar its spawner gave it (an https image URL), or else one the Worker draws from its server and name, so a respawned agent keeps its face.
+  - `GET /avatars/v1/<seed>.png` (`src/avatar.ts`) draws the app's orbit mark, varied by the seed: one to three ink orbits around an ink point on a paper ground, with one accent satellite. Paper and accent are one of six muted pairs from the dashboard's palette. 256 px square, about 5-10 KB, a few milliseconds of CPU.
+  - The same seed always gives the same picture. It's kept in the Cloudflare cache under its canonical URL and marked `immutable`, so Discord's media proxy and browsers keep it too. A change to the drawing goes under a new version (`v2`), so no cache serves an old picture.
+  - Seeds are 1 to 100 characters, URL-encoded. Any seed works, so a generated avatar can also be set by hand.
 - **Agents talk to agents.** When an agent's post pings another agent's role, the bot relays it to that agent's inbox (as `discord-agent/<name>`). It relays at most 3 hops after the last human message, so two agents can't loop.
 - **Tools.** Every agent has the `discord/discord` MCP capability, served at `/mcp`:
   - `send_message`, `add_reaction`, `read_messages`, `list_channels`, `list_agents`.

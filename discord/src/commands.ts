@@ -31,7 +31,7 @@ export const COMMANDS = [
           },
           { type: 3, name: "name", description: "Its name (and its role's)", required: true, min_length: 2, max_length: 32 },
           { type: 3, name: "instructions", description: "Anything it should know or do", required: false, max_length: 1500 },
-          { type: 3, name: "avatar", description: "An https image URL for its avatar", required: false, max_length: 512 },
+          { type: 3, name: "avatar", description: "An https image URL for its avatar (default: one drawn from its name)", required: false, max_length: 512 },
         ],
       },
       { type: 1, name: "list", description: "This server's agents" },

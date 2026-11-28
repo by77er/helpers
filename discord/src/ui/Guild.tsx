@@ -135,7 +135,7 @@ function AgentRow({ guild, agent: a, view, reload }: { guild: string; agent: Age
 
   return (
     <li className="row agent">
-      <Monogram name={a.name} src={a.avatar_url} />
+      <Monogram name={a.name} src={a.avatar} />
       <div className="row-body">
         <div className="row-line">
           <span className="row-title serif">{a.name}</span>
@@ -163,7 +163,7 @@ function AgentRow({ guild, agent: a, view, reload }: { guild: string; agent: Age
               <textarea value={instructions} onChange={(e) => setInstructions(e.target.value)} rows={3} maxLength={1500} />
             </Field>
             <Field label="Avatar URL" hint="https; used from its next message.">
-              <input value={avatar} onChange={(e) => setAvatar(e.target.value)} placeholder="https://…" inputMode="url" />
+              <input value={avatar} onChange={(e) => setAvatar(e.target.value)} placeholder="https://… (blank: drawn from its name)" inputMode="url" />
             </Field>
             <div className="actions">
               <button type="submit" className="button primary" disabled={busy}>
@@ -292,7 +292,7 @@ function SpawnForm({ guild, view, reload }: { guild: string; view: GuildView; re
         <textarea value={instructions} onChange={(e) => setInstructions(e.target.value)} rows={3} maxLength={1500} />
       </Field>
       <Field label="Avatar URL" hint="Optional, https.">
-        <input value={avatar} onChange={(e) => setAvatar(e.target.value)} placeholder="https://…" inputMode="url" />
+        <input value={avatar} onChange={(e) => setAvatar(e.target.value)} placeholder="https://… (blank: drawn from its name)" inputMode="url" />
       </Field>
       <div className="actions">
         <button type="submit" className="button primary" disabled={busy || !template || !channel}>

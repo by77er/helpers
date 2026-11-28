@@ -3,6 +3,7 @@
 // is in: the same people `/agent` is open to by default. Writes must come from the dashboard's own origin
 // (the session cookie is SameSite=Lax; this closes the rest of CSRF).
 
+import { agentAvatarSeed, avatarUrl } from "./avatar";
 import { canManage, type Viewer, viewer } from "./auth";
 import { PREBUILT } from "./catalog";
 import { discordFrom, everyoneCanView } from "./discord";
@@ -154,6 +155,8 @@ async function overview(env: Env, g: UserGuild) {
     guild: { id: g.id, name: g.name, icon_url: icon(g) },
     agents: agents.map((a) => ({
       name: a.name, template: a.template, state: a.state, nest_state: a.nest_state, hands: a.hands, role_id: a.role_id, avatar_url: a.avatar_url,
+      // What the agent posts with: its own, or the one generated from its server and name.
+      avatar: a.avatar_url ?? avatarUrl(env.PUBLIC_BASE_URL, agentAvatarSeed(g.id, a.name)),
       instructions: a.instructions, created_by: a.created_by_name, created_ms: a.created_ms, channel_id: a.reply_channel, connections: a.connections,
     })),
     connections,
