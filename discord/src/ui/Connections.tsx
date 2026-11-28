@@ -247,7 +247,7 @@ function ConnectForm({ guild, reload }: { guild: string; reload: () => Promise<v
               setName(p.name);
               setUrl(p.url);
               setKind("oauth");
-              setScopes(p.scopes.join(" "));
+              setScopes(p.scopes.join("\n"));
               setOwnClient(p.own_client);
               setHint(p.hint);
             }}
@@ -293,7 +293,7 @@ function ConnectForm({ guild, reload }: { guild: string; reload: () => Promise<v
         <>
           <label className="field">
             <span className="label">Scopes</span>
-            <input value={scopes} onChange={(e) => setScopes(e.target.value)} placeholder="What the service asks for" autoComplete="off" />
+            <textarea value={scopes} onChange={(e) => setScopes(e.target.value)} rows={scopes ? 4 : 1} placeholder="What the service asks for" spellCheck={false} />
             <span className="hint">Optional. Separated by spaces or commas.</span>
           </label>
           <label className="check">
