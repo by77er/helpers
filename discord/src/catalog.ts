@@ -108,22 +108,31 @@ export const guildTemplateName = (guild: string, kind: string) => `${NAMESPACE}/
 export const connectionCapability = (entry: string) => `${NAMESPACE}/${entry}`;
 /** The client secret holding an API-key connection's key. */
 export const connectionSecret = (entry: string) => `key-${entry}`;
+/** The secret holding an OAuth connection's own client, registered by hand at its service (nest's `mcp.oauth_client`). */
+export const connectionClientSecret = (entry: string) => `client-${entry}`;
+
+/** An OAuth scope as nest takes one: a token without spaces or quotes. */
+export const OAUTH_SCOPE = /^[\x21\x23-\x5b\x5d-\x7e]{1,128}$/;
 
 export interface ConnectionSpec {
   entry: string;
   name: string;
   url: string;
   kind: "oauth" | "key";
-  /** `approve`: each call that isn't read-only waits for someone in the server to approve it. */
+  /** `approve`: each call waits for someone in the server to approve it (nest takes no read-only hint from a server it doesn't trust). */
   mode: "approve" | "allow";
   created_by: string;
+  /** OAuth only: the scopes to ask for (none: what the server asks for). */
+  scopes?: string[];
+  /** OAuth only: its own client, registered by hand at the service (`connectionClientSecret`). */
+  own_client?: boolean;
 }
 
 /**
  * A connection as an mcp capability with a credential of the client's own (nest:
  * docs/control-plane/api/clients/#mcp-credentials): OAuth tokens nest keeps (`{authorize}`), or the key stored as
  * the client's secret (`{secret}`). Every agent is tainted (it reads strangers' messages), so `approve` makes
- * every call that isn't read-only an ask, which the app posts as Approve/Deny buttons.
+ * every call an ask (reads included: the app marks no tool read-only), which the app posts as Approve/Deny buttons.
  */
 export function connectionBody(c: ConnectionSpec) {
   let host = c.url;
@@ -134,7 +143,12 @@ export function connectionBody(c: ConnectionSpec) {
   }
   return {
     prompt: `${c.name} (${host}) is a service this Discord server connected for its agents (by ${c.created_by}). Its tools are named discord-${c.entry}_*.`,
-    mcp: { url: c.url, auth: c.kind === "oauth" ? { authorize: true } : { secret: connectionSecret(c.entry) }, when_tainted: c.mode },
+    mcp: {
+      url: c.url,
+      auth: c.kind === "oauth" ? { authorize: true, ...(c.scopes?.length ? { scopes: c.scopes } : {}) } : { secret: connectionSecret(c.entry) },
+      ...(c.kind === "oauth" && c.own_client ? { oauth_client: connectionClientSecret(c.entry) } : {}),
+      when_tainted: c.mode,
+    },
   };
 }
 

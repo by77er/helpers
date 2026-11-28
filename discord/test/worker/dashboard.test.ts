@@ -219,6 +219,51 @@ describe("connections", () => {
     expect(JSON.parse(text).connections[0]).toMatchObject({ kind: "key", status: "ready", mode: "allow" });
   });
 
+  it("signs in with a connection's own OAuth client (Google's servers need one): kept as a write-only secret, named beside auth, gone with it", async () => {
+    const { g, user, code } = await world();
+    const cookie = await signIn(code, user);
+    const scopes = "https://www.googleapis.com/auth/calendar.events.readonly, https://www.googleapis.com/auth/calendar.events";
+    const res = await send("POST", `/api/guilds/${g}/connections`, cookie, {
+      name: "Google Calendar", url: "https://calendarmcp.googleapis.com/mcp/v1", kind: "oauth", mode: "approve", client_id: " 123.apps.googleusercontent.com ", client_secret: "GOCSPX-shh", scopes,
+    });
+    expect(res.status, await res.clone().text()).toBe(201);
+    const r = (await res.json()) as { entry: string };
+    expect(JSON.parse(state.secrets.get(`client-${r.entry}`)!)).toEqual({ client_id: "123.apps.googleusercontent.com", client_secret: "GOCSPX-shh" });
+    expect(state.catalog.capabilities.get(`discord/${r.entry}`).mcp).toEqual({
+      url: "https://calendarmcp.googleapis.com/mcp/v1",
+      auth: { authorize: true, scopes: ["https://www.googleapis.com/auth/calendar.events.readonly", "https://www.googleapis.com/auth/calendar.events"] },
+      oauth_client: `client-${r.entry}`, when_tainted: "approve",
+    });
+    const text = await (await get(`/api/guilds/${g}`, cookie)).text();
+    expect(text).not.toContain("GOCSPX-shh");
+    expect(JSON.parse(text).connections[0]).toMatchObject({ own_client: true, scopes: ["https://www.googleapis.com/auth/calendar.events.readonly", "https://www.googleapis.com/auth/calendar.events"] });
+    // A plain OAuth connection names no client and no scopes.
+    const plain = (await (await send("POST", `/api/guilds/${g}/connections`, cookie, { name: "Linear", url: "https://mcp.linear.test/mcp", kind: "oauth" })).json()) as { entry: string };
+    expect(state.catalog.capabilities.get(`discord/${plain.entry}`).mcp).toEqual({ url: "https://mcp.linear.test/mcp", auth: { authorize: true }, when_tainted: "approve" });
+    expect(state.secrets.has(`client-${plain.entry}`)).toBe(false);
+    // Removed: the capability, then its client.
+    expect((await send("DELETE", `/api/guilds/${g}/connections/${r.entry}`, cookie)).status).toBe(200);
+    expect(state.catalog.capabilities.has(`discord/${r.entry}`)).toBe(false);
+    expect(state.secrets.has(`client-${r.entry}`)).toBe(false);
+  });
+
+  it("refuses an OAuth client that doesn't hold together, and keeps no client when nest refuses the capability", async () => {
+    const { g, user, code } = await world();
+    const cookie = await signIn(code, user);
+    const post = (b: Record<string, unknown>) => send("POST", `/api/guilds/${g}/connections`, cookie, { name: "G", url: "https://calendarmcp.googleapis.com/mcp/v1", kind: "oauth", ...b });
+    for (const b of [{ client_secret: "s" }, { client_id: "has space" }, { client_id: "x".repeat(257) }, { scopes: 'a "quoted"' }, { scopes: Array.from({ length: 33 }, (_, i) => `s${i}`) }]) {
+      expect((await post(b)).status, JSON.stringify(b)).toBe(400);
+    }
+    expect([...state.secrets.keys()].filter((k) => k.startsWith("client-"))).toEqual([]);
+    state.refuseCapabilities = true;
+    try {
+      expect((await post({ client_id: "id", client_secret: "s" })).status).toBe(400);
+    } finally {
+      state.refuseCapabilities = false;
+    }
+    expect([...state.secrets.keys()].filter((k) => k.startsWith("client-"))).toEqual([]);
+  });
+
   it("refuses a URL that isn't https, a key connection without its key, and a write from another origin", async () => {
     const { g, user, code } = await world();
     const cookie = await signIn(code, user);

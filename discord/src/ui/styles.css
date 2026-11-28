@@ -725,3 +725,16 @@ textarea:focus {
   font-size: 0.95rem;
   min-width: 0;
 }
+
+/* A connection's presets: a row of quiet links above the form, the chosen one in full ink. */
+.presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem 1rem;
+}
+
+.presets .text-button.chosen {
+  color: var(--ink);
+  text-decoration-color: currentColor;
+}

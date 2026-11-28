@@ -40,6 +40,10 @@ export interface Connection {
   url: string;
   kind: "oauth" | "key";
   mode: "approve" | "allow";
+  /** OAuth: the scopes it asks for (empty: what the service asks for). */
+  scopes: string[];
+  /** OAuth: it signs in with a client of its own, registered at the service. */
+  own_client: boolean;
   status: "ready" | "authorized" | "unauthorized" | "reauthorize" | "unknown";
   detail: string | null;
   /** Its removal didn't finish: Remove again. No template can use it. */
@@ -125,7 +129,7 @@ export const api = {
     call<{ id: string; version: number }>(template ? "PUT" : "POST", `/api/guilds/${id}/templates${template ? `/${template.id}` : ""}`, template ? { ...spec, base_version: template.base } : spec),
   deleteTemplate: (id: string, template: string) => call<{ ok: true }>("DELETE", `/api/guilds/${id}/templates/${template}`),
   logout: () => call<null>("POST", "/auth/logout"),
-  connect: (id: string, b: { name: string; url: string; kind: "oauth" | "key"; key?: string; mode: "approve" | "allow" }) =>
+  connect: (id: string, b: { name: string; url: string; kind: "oauth" | "key"; key?: string; mode: "approve" | "allow"; client_id?: string; client_secret?: string; scopes?: string[] }) =>
     call<{ entry: string; authorize_url: string | null; error?: string }>("POST", `/api/guilds/${id}/connections`, b),
   authorize: (id: string, entry: string) => call<{ authorize_url: string }>("POST", `/api/guilds/${id}/connections/${entry}/authorize`),
   disconnect: (id: string, entry: string) => call<{ ok: true }>("DELETE", `/api/guilds/${id}/connections/${entry}`),

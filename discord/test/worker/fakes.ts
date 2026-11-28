@@ -53,6 +53,8 @@ export const state = {
   failCreates: 0,
   /** While set, nest refuses every agent create for good (403) with this message. */
   refuseCreates: null as string | null,
+  /** nest refuses every capability write (400), as for one outside the grant. */
+  refuseCapabilities: false,
   /** While set, nest holds every agent create until it resolves (a slow nest). */
   holdCreates: null as Promise<void> | null,
   /** Servers the bot is in (`GET /users/@me/guilds` with the bot's token). */
@@ -73,6 +75,7 @@ export function reset(): void {
   state.calls.length = 0;
   state.failCreates = 0;
   state.refuseCreates = null;
+  state.refuseCapabilities = false;
   state.failExecute.length = 0;
   state.refusePins = false;
   state.gateway.length = 0;
@@ -164,6 +167,7 @@ async function nest(method: string, url: URL, body: any, headers: Headers): Prom
       return json({ authorize_url: `https://as.test/authorize?for=${encodeURIComponent(name)}`, expires_ms: Date.now() + 600_000 });
     }
     if (method === "PUT") {
+      if (kind === "capabilities" && state.refuseCapabilities) return json({ error: { code: "invalid_message", message: `capability ${name}: refused`, retryable: false } }, 400);
       if (kind === "templates") {
         for (const c of body.capabilities as string[]) {
           if (c.includes("/") && c !== "discord/discord" && !state.catalog.capabilities.has(c)) return json({ error: { code: "invalid_message", message: `unknown capability ${c}`, retryable: false } }, 400);

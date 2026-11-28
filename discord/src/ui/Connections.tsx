@@ -5,6 +5,25 @@ import { useState } from "react";
 import { api, type Connection, type GuildView } from "./api";
 import { Monogram } from "./App";
 
+/**
+ * Services that need a few things filled in a particular way. Google's MCP servers register no client for
+ * nest, so a person registers one in Google Cloud ("AI agent" checked, nest's callback as its redirect URI).
+ */
+const PRESETS: { name: string; url: string; scopes: string[]; own_client: true; hint: string }[] = [
+  {
+    name: "Google Calendar",
+    url: "https://calendarmcp.googleapis.com/mcp/v1",
+    scopes: [
+      "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+      "https://www.googleapis.com/auth/calendar.events.freebusy",
+      "https://www.googleapis.com/auth/calendar.events.readonly",
+      "https://www.googleapis.com/auth/calendar.events",
+    ],
+    own_client: true,
+    hint: "Google's own Calendar MCP server. Paste the OAuth client you made in Google Cloud: a Web application client with \"Use this client for an AI-powered agent\" checked, and nest's callback as its redirect URI.",
+  },
+];
+
 const host = (url: string) => {
   try {
     return new URL(url).host;
@@ -92,7 +111,7 @@ function ConnectionRow({ guild, c, reload }: { guild: string; c: Connection; rel
         </div>
         <div className="row-meta label quiet">
           {c.removing ? "removal unfinished: remove again · " : ""}
-          {host(c.url)} · {c.kind === "oauth" ? "OAuth" : "API key"} · {c.mode === "approve" ? "asks before each action" : "acts without asking"} · by {c.created_by}
+          {host(c.url)} · {c.kind === "oauth" ? (c.own_client ? "OAuth, own client" : "OAuth") : "API key"} · {c.mode === "approve" ? "asks before each action" : "acts without asking"} · by {c.created_by}
         </div>
         {c.detail && c.status !== "ready" && c.status !== "authorized" && <p className="note">{c.detail}</p>}
         {link && (
@@ -158,6 +177,11 @@ function ConnectForm({ guild, reload }: { guild: string; reload: () => Promise<v
   const [url, setUrl] = useState("");
   const [kind, setKind] = useState<"oauth" | "key">("oauth");
   const [key, setKey] = useState("");
+  const [ownClient, setOwnClient] = useState(false);
+  const [clientId, setClientId] = useState("");
+  const [clientSecret, setClientSecret] = useState("");
+  const [scopes, setScopes] = useState("");
+  const [hint, setHint] = useState<string | null>(null);
   const [ask, setAsk] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -183,7 +207,10 @@ function ConnectForm({ guild, reload }: { guild: string; reload: () => Promise<v
         setLink(null);
         const tab = kind === "oauth" ? signInTab() : null;
         try {
-          const r = await api.connect(guild, { name: name.trim(), url: url.trim(), kind, ...(kind === "key" ? { key } : {}), mode: ask ? "approve" : "allow" });
+          const oauth = kind === "oauth"
+            ? { scopes: scopes.split(/[\s,]+/).filter(Boolean), ...(ownClient ? { client_id: clientId.trim(), client_secret: clientSecret.trim() } : {}) }
+            : {};
+          const r = await api.connect(guild, { name: name.trim(), url: url.trim(), kind, ...(kind === "key" ? { key } : {}), ...oauth, mode: ask ? "approve" : "allow" });
           if (r.authorize_url) {
             if (tab) tab.go(r.authorize_url);
             else setLink({ name: name.trim(), url: r.authorize_url });
@@ -194,6 +221,11 @@ function ConnectForm({ guild, reload }: { guild: string; reload: () => Promise<v
           setName("");
           setUrl("");
           setKey("");
+          setClientId("");
+          setClientSecret("");
+          setScopes("");
+          setOwnClient(false);
+          setHint(null);
           if (!r.error && (tab || !r.authorize_url)) setOpen(false);
           await reload();
         } catch (err) {
@@ -204,6 +236,27 @@ function ConnectForm({ guild, reload }: { guild: string; reload: () => Promise<v
         }
       }}
     >
+      <div className="presets">
+        <span className="label">Start from</span>
+        {PRESETS.map((p) => (
+          <button
+            key={p.name}
+            type="button"
+            className={`text-button${name === p.name && url === p.url ? " chosen" : ""}`}
+            onClick={() => {
+              setName(p.name);
+              setUrl(p.url);
+              setKind("oauth");
+              setScopes(p.scopes.join(" "));
+              setOwnClient(p.own_client);
+              setHint(p.hint);
+            }}
+          >
+            {p.name}
+          </button>
+        ))}
+      </div>
+      {hint && <p className="note">{hint}</p>}
       <div className="grid">
         <label className="field">
           <span className="label">Name</span>
@@ -235,6 +288,34 @@ function ConnectForm({ guild, reload }: { guild: string; reload: () => Promise<v
           <span className="label">API key</span>
           <input type="password" value={key} onChange={(e) => setKey(e.target.value)} required autoComplete="off" />
         </label>
+      )}
+      {kind === "oauth" && (
+        <>
+          <label className="field">
+            <span className="label">Scopes</span>
+            <input value={scopes} onChange={(e) => setScopes(e.target.value)} placeholder="What the service asks for" autoComplete="off" />
+            <span className="hint">Optional. Separated by spaces or commas.</span>
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={ownClient} onChange={(e) => setOwnClient(e.target.checked)} />
+            <span>
+              Sign in with my own OAuth client
+              <span className="hint"> For a service that needs a client registered by hand, like Google. Kept in nest, write-only.</span>
+            </span>
+          </label>
+          {ownClient && (
+            <div className="grid">
+              <label className="field">
+                <span className="label">Client ID</span>
+                <input value={clientId} onChange={(e) => setClientId(e.target.value)} required maxLength={256} autoComplete="off" />
+              </label>
+              <label className="field">
+                <span className="label">Client secret</span>
+                <input type="password" value={clientSecret} onChange={(e) => setClientSecret(e.target.value)} maxLength={512} autoComplete="off" />
+              </label>
+            </div>
+          )}
+        </>
       )}
       <label className="check">
         <input type="checkbox" checked={ask} onChange={(e) => setAsk(e.target.checked)} />

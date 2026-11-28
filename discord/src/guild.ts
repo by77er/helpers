@@ -7,7 +7,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { agentAvatarSeed, avatarUrl } from "./avatar";
 import {
-  connectionBody, connectionCapability, connectionSecret, customTemplate, guildTemplateName, PREBUILT, prebuilt, readTemplateSpec, spawnOverrides, template, templateId, templateName,
+  connectionBody, connectionCapability, connectionClientSecret, connectionSecret, OAUTH_SCOPE, customTemplate, guildTemplateName, PREBUILT, prebuilt, readTemplateSpec, spawnOverrides, template, templateId, templateName,
   type TemplateSpec, versionChange, versionTemplateName,
 } from "./catalog";
 import { type Channel, type Discord, DiscordError, discordFrom, ERR, everyoneCanView, type Message, PERM, TEXT_TYPES, THREAD_TYPES } from "./discord";
@@ -75,10 +75,16 @@ export type ConnectionRow = {
   state: "active" | "removing";
   created_by: string;
   created_ms: number;
+  /** OAuth: the scopes it asks for, as JSON (null: none given). */
+  scopes: string | null;
+  /** OAuth: 1 when it signs in with a client of its own (its ID and secret kept in nest, write-only). */
+  own_client: number;
 };
 
 /** What the dashboard shows of a connection: its row, and whether it can be used now. */
-export type ConnectionView = Omit<ConnectionRow, "state"> & {
+export type ConnectionView = Omit<ConnectionRow, "state" | "scopes" | "own_client"> & {
+  scopes: string[];
+  own_client: boolean;
   status: "ready" | "authorized" | "unauthorized" | "reauthorize" | "unknown";
   detail: string | null;
   /** Its removal started and didn't finish: no template may list it (Remove again finishes it). */
@@ -226,6 +232,10 @@ export class GuildDO extends DurableObject<Env> {
         by TEXT NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY (id, version));
     `);
     if (!cols.includes("template_version")) this.sql.exec("ALTER TABLE agents ADD COLUMN template_version INTEGER");
+    // Added with a connection's own OAuth client (Google's MCP servers need one): its scopes, and whether it has one.
+    const connCols = this.sql.exec<{ name: string }>("PRAGMA table_info(connections)").toArray().map((c) => c.name);
+    if (!connCols.includes("scopes")) this.sql.exec("ALTER TABLE connections ADD COLUMN scopes TEXT");
+    if (!connCols.includes("own_client")) this.sql.exec("ALTER TABLE connections ADD COLUMN own_client INTEGER NOT NULL DEFAULT 0");
     // Added with edit_message: a post the app made in the agent's name (an ask, an error, a departure), which
     // the agent may not edit (it would change what an approver reads). Rows from before can't be told apart, so
     // they count as notices: an agent edits only what it posted from this release on. Every insert says which.
@@ -925,8 +935,8 @@ export class GuildDO extends DurableObject<Env> {
     } catch {
       // no token: unknown
     }
-    return Promise.all(rows.map(async ({ state, ...row }): Promise<ConnectionView> => {
-      const c = { ...row, removing: state === "removing" };
+    return Promise.all(rows.map(async ({ state, scopes, own_client, ...row }): Promise<ConnectionView> => {
+      const c = { ...row, scopes: scopes ? (JSON.parse(scopes) as string[]) : [], own_client: own_client === 1, removing: state === "removing" };
       if (c.kind === "key") return { ...c, status: "ready", detail: null };
       if (!nest) return { ...c, status: "unknown", detail: null };
       try {
@@ -946,7 +956,11 @@ export class GuildDO extends DurableObject<Env> {
    */
   async addConnection(
     guildId: string,
-    c: { name: string; url: string; kind: "oauth" | "key"; key: string | null; mode: "approve" | "allow" },
+    c: {
+      name: string; url: string; kind: "oauth" | "key"; key: string | null; mode: "approve" | "allow";
+      /** OAuth: its own client, for a service that registers none for nest (Google's). */
+      client_id?: string | null; client_secret?: string | null; scopes?: string[] | null;
+    },
     by: { id: string; username: string },
   ): Promise<{ entry: string; authorize_url: string | null; error?: string } | { error: string }> {
     this.bind(guildId);
@@ -960,20 +974,31 @@ export class GuildDO extends DurableObject<Env> {
     }
     if (url.protocol !== "https:" || url.username || url.password || url.hash) return { error: "the MCP server's URL must be https, with no credentials or fragment" };
     if (c.kind === "key" && (!c.key || c.key.length > 4096)) return { error: "an API key connection needs its key (at most 4096 characters)" };
+    const clientId = c.kind === "oauth" ? (c.client_id ?? "").trim() : "";
+    const clientSecret = c.kind === "oauth" ? (c.client_secret ?? "").trim() : "";
+    if (clientSecret && !clientId) return { error: "a client secret goes with its client ID" };
+    if (clientId.length > 256 || /\s/.test(clientId) || clientSecret.length > 512 || /\s/.test(clientSecret)) return { error: "that client ID or secret doesn't look right (no spaces; at most 256 and 512 characters)" };
+    const scopes = c.kind === "oauth" ? [...new Set(c.scopes ?? [])] : [];
+    if (scopes.length > 32 || !scopes.every((s) => OAUTH_SCOPE.test(s))) return { error: "scopes are at most 32, each one word without quotes" };
     if (this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM connections").one().n >= MAX_CONNECTIONS) return { error: `this server already has ${MAX_CONNECTIONS} connections` };
     const entry = `c${crypto.randomUUID().replace(/-/g, "").slice(0, 7)}`;
-    const spec = { entry, name, url: url.href, kind: c.kind, mode: c.mode, created_by: by.username };
+    const spec = { entry, name, url: url.href, kind: c.kind, mode: c.mode, created_by: by.username, scopes, own_client: !!clientId };
     const nest = this.nest();
     try {
       if (c.kind === "key") await nest.putSecret(connectionSecret(entry), c.key!, `${name} for a Discord server's agents`);
+      if (clientId) {
+        const client = JSON.stringify({ client_id: clientId, ...(clientSecret ? { client_secret: clientSecret } : {}) });
+        await nest.putSecret(connectionClientSecret(entry), client, `${name}'s OAuth client, for a Discord server's agents`);
+      }
       await nest.putCatalog("capabilities", connectionCapability(entry), connectionBody(spec));
     } catch (e) {
       if (c.kind === "key") await nest.deleteSecret(connectionSecret(entry)).catch(() => undefined);
+      if (clientId) await nest.deleteSecret(connectionClientSecret(entry)).catch(() => undefined);
       return { error: nestProblem(e) };
     }
     this.sql.exec(
-      "INSERT INTO connections (entry, name, url, kind, mode, state, created_by, created_ms) VALUES (?, ?, ?, ?, ?, 'active', ?, ?)",
-      entry, name, url.href, c.kind, c.mode, by.username, Date.now(),
+      "INSERT INTO connections (entry, name, url, kind, mode, state, created_by, created_ms, scopes, own_client) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)",
+      entry, name, url.href, c.kind, c.mode, by.username, Date.now(), scopes.length ? JSON.stringify(scopes) : null, clientId ? 1 : 0,
     );
     if (c.kind === "key") return { entry, authorize_url: null };
     // Recorded either way: a failed start is retried from the dashboard (`authorizeConnection`).
@@ -1032,6 +1057,7 @@ export class GuildDO extends DurableObject<Env> {
       }
       await nest.deleteCatalog("capabilities", connectionCapability(entry));
       if (c.kind === "key") await nest.deleteSecret(connectionSecret(entry));
+      if (c.own_client) await nest.deleteSecret(connectionClientSecret(entry));
     } catch (e) {
       return { error: nestProblem(e) };
     }
