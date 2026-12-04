@@ -33,7 +33,7 @@ export const COMMANDS = [
       {
         type: 1,
         name: "home",
-        description: "Give an agent a home channel, where it answers every message without a ping (no channel: take it away)",
+        description: "Give an agent a home channel, where it answers every message (no channel: take it away)",
         options: [
           nameOption("The agent"),
           // Text and announcement channels only.
