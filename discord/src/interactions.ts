@@ -121,6 +121,13 @@ export async function interaction(i: Interaction, env: Env): Promise<Response> {
       const r = await g.end(i.guild_id, opt("name") ?? "", user.username, { app: i.application_id, token: i.token });
       return "error" in r ? reply(`Can't: ${r.error}.`) : reply(r.ok, false);
     }
+    case "home": {
+      const name = opt("name") ?? "";
+      const channel = opt("channel");
+      const r = await g.edit(i.guild_id, name, { home_channel: channel || null }, { id: user.id, username: user.username });
+      if ("error" in r) return reply(`Can't: ${r.error}.`);
+      return reply(channel ? `<#${channel}> is now **${name}**'s home channel: it answers every message there.` : `**${name}** has no home channel now: it answers only when pinged or replied to.`);
+    }
     case "interrupt": {
       const r = await g.interrupt(i.guild_id, opt("name") ?? "");
       return "error" in r ? reply(`Can't: ${r.error}.`) : reply(r.ok);

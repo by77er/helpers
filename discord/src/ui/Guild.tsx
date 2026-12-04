@@ -110,11 +110,15 @@ function AgentRow({ guild, agent: a, view, reload }: { guild: string; agent: Age
   const [error, setError] = useState<string | null>(null);
   const [avatar, setAvatar] = useState(a.avatar_url ?? "");
   const [instructions, setInstructions] = useState(a.instructions ?? "");
+  const [home, setHome] = useState(a.home_channel ?? "");
   const s = status(a);
   const title = a.template_title;
   // Its template moved on in a way it would notice.
   const behind = a.template_latest !== null && a.template_version !== null && a.template_latest > a.template_version && a.template_change !== "same" ? a.template_change : null;
   const channel = view.channels.find((c) => c.id === a.channel_id)?.name;
+  const homeName = a.home_channel ? view.channels.find((c) => c.id === a.home_channel)?.name ?? "a channel" : null;
+  // A channel another agent already calls home can't be this one's too.
+  const takenHomes = new Map(view.agents.filter((x) => x.name !== a.name && x.home_channel).map((x) => [x.home_channel!, x.name]));
   // Its connections that still exist, by name.
   const uses = a.connections.map((e) => view.connections.find((c) => c.entry === e)?.name).filter((n): n is string => !!n);
 
@@ -149,7 +153,8 @@ function AgentRow({ guild, agent: a, view, reload }: { guild: string; agent: Age
           {behind ? ` (template now v${a.template_latest})` : ""}
           {a.template_gone ? " (template deleted)" : ""}
           {a.hands ? " · own sandbox" : ""}
-          {channel ? ` · last in #${channel}` : ""} · by {a.created_by} · {ago(a.created_ms)}
+          {homeName ? ` · home #${homeName}` : ""}
+          {channel && channel !== homeName ? ` · last in #${channel}` : ""} · by {a.created_by} · {ago(a.created_ms)}
           {!a.role_id && a.state === "live" ? " · role deleted" : ""}
           {uses.length > 0 ? ` · uses ${uses.join(", ")}` : ""}
         </div>
@@ -158,11 +163,22 @@ function AgentRow({ guild, agent: a, view, reload }: { guild: string; agent: Age
             className="inline-form"
             onSubmit={(e) => {
               e.preventDefault();
-              void act(() => api.edit(guild, a.name, { avatar_url: avatar, instructions }));
+              void act(() => api.edit(guild, a.name, { avatar_url: avatar, instructions, home_channel: home || null }));
             }}
           >
             <Field label="Instructions" hint="Sent to the agent as a message when they change.">
               <textarea value={instructions} onChange={(e) => setInstructions(e.target.value)} rows={3} maxLength={1500} />
+            </Field>
+            <Field label="Home channel" hint="It answers every message people post there, without being pinged.">
+              <select value={home} onChange={(e) => setHome(e.target.value)}>
+                <option value="">None: only when pinged or replied to</option>
+                {view.channels.map((c) => (
+                  <option key={c.id} value={c.id} disabled={takenHomes.has(c.id)}>
+                    #{c.name}
+                    {takenHomes.has(c.id) ? ` (${takenHomes.get(c.id)}'s home)` : ""}
+                  </option>
+                ))}
+              </select>
             </Field>
             <Field label="Avatar URL" hint="https; used from its next message.">
               <input value={avatar} onChange={(e) => setAvatar(e.target.value)} placeholder="https://… (blank: drawn from its name)" inputMode="url" />

@@ -22,6 +22,8 @@ export interface Agent {
   created_by: string;
   created_ms: number;
   channel_id: string | null;
+  /** Where it gets every message people post, not only pings (null: none). */
+  home_channel: string | null;
   /** The connections it was spawned with (entries). */
   connections: string[];
   /** Its template's name, as of the version it runs. */
@@ -119,7 +121,7 @@ export const api = {
   me: () => call<Me>("GET", "/api/me"),
   guild: (id: string) => call<GuildView>("GET", `/api/guilds/${id}`),
   spawn: (id: string, b: { template: string; name: string; channel_id: string; instructions?: string; avatar_url?: string }) => call<{ ok: true }>("POST", `/api/guilds/${id}/agents`, b),
-  edit: (id: string, name: string, b: { avatar_url?: string; instructions?: string }) => call<{ ok: true }>("PATCH", agentPath(id, name), b),
+  edit: (id: string, name: string, b: { avatar_url?: string; instructions?: string; home_channel?: string | null }) => call<{ ok: true }>("PATCH", agentPath(id, name), b),
   end: (id: string, name: string) => call<{ ok: true }>("DELETE", agentPath(id, name)),
   interrupt: (id: string, name: string) => call<{ ok: true }>("POST", `${agentPath(id, name)}/interrupt`),
   respawn: (id: string, name: string) => call<{ ok: true }>("POST", `${agentPath(id, name)}/respawn`),

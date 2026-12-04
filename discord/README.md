@@ -10,7 +10,7 @@ It's an app on nest's public client interface, like `projects/` in the nest repo
 
 - **One gateway connection.** `GatewayDO` holds the bot's only Gateway socket for every guild. The protocol is a pure state machine, `src/gateway-core.ts`: identify, heartbeat, zombie detection, resume, invalid session, fatal close codes and backoff. The object does only the IO.
   - It persists the session and seq, so a deploy or eviction resumes.
-  - Only messages that ping a role or reply to a webhook message leave the object. Each is written to a durable delivery queue the moment its frame arrives, before its seq is persisted. The queue hands them to their guild's `GuildDO` in order per guild and retries with backoff until the guild takes them, so a deploy or a failed call delays a message and never loses it.
+  - Only messages that ping a role, reply to a webhook message, or come from a person in an agent's home channel leave the object. Each `GuildDO` sends it its agents' home channels whenever they change (`setHomeChannels`), and the object keeps them in its storage. Each is written to a durable delivery queue the moment its frame arrives, before its seq is persisted. The queue hands them to their guild's `GuildDO` in order per guild and retries with backoff until the guild takes them, so a deploy or a failed call delays a message and never loses it.
   - A 30 s watchdog alarm reconnects a lost socket and drains the queue. A 5-minute cron re-arms that alarm if it ever stops.
 - **Agents are nest agents.** `/agent spawn` creates, in a durable job:
   1. a mentionable role named after the agent;
@@ -21,6 +21,7 @@ It's an app on nest's public client interface, like `projects/` in the nest repo
   The agent then lives in nest: it survives hosts, waits at near-zero cost, and wakes on its next message. `/agent end` ends it in nest, which also destroys its sandbox, and deletes its role.
 - **Messages in.**
   - A message that pings an agent's role, or replies to one of its messages, goes to that agent's inbox.
+  - **Home channel.** An agent can have one home channel (`/agent home`, or the dashboard's agent editor), and a channel is home to at most one agent. Every person's message there goes to that agent, pinged or not, unless it pings or replies to other agents: then it goes to those. Bots' and webhooks' posts there (other agents' included) never reach it this way, so agents can't loop through a home channel. Its header says `· your home channel`, and the agent answers with `NO_REPLY` when a message isn't for it.
   - nest shows it as `Message from discord/<username>`. The text starts with a `[Discord] #channel (channel id) · message id · from …` header, followed by the content with agent pings written as `@Name`, then any attachments.
   - Each message reaches each agent once, even when a resumed gateway replays it.
 - **Messages out.**
@@ -140,6 +141,7 @@ Beside the four prebuilt kinds, a server's admins write templates of their own o
 - `/agent list`
 - `/agent end name`
 - `/agent interrupt name`
+- `/agent home name [channel]`: make `channel` the agent's home channel; without one, take its home away.
 
 The ask buttons and `/agent interrupt` answer Discord at once and reach nest from the guild's outbox, since Discord allows an interaction only 3 s. A button's message is then edited to say who decided.
 

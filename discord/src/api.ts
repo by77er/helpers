@@ -92,8 +92,9 @@ export async function handleApi(request: Request, env: Env, path: string): Promi
   if (name && !m[4] && request.method === "PATCH") {
     const b = await body(request);
     if (!b) return problem(400, "a JSON object, please");
-    const patch: { avatar_url?: string | null; instructions?: string | null } = {};
+    const patch: { avatar_url?: string | null; instructions?: string | null; home_channel?: string | null } = {};
     if ("avatar_url" in b) patch.avatar_url = str(b.avatar_url) || null;
+    if ("home_channel" in b) patch.home_channel = str(b.home_channel) || null;
     if ("instructions" in b) patch.instructions = str(b.instructions) || null;
     const r = await stub.edit(g.id, name, patch, by);
     return "error" in r ? problem(400, r.error) : json({ ok: true });
@@ -185,7 +186,7 @@ async function overview(env: Env, g: UserGuild) {
       name: a.name, template: a.template, state: a.state, nest_state: a.nest_state, hands: a.hands, role_id: a.role_id, avatar_url: a.avatar_url,
       // What the agent posts with: its own, or the one generated from its server and name.
       avatar: a.avatar_url ?? avatarUrl(env.PUBLIC_BASE_URL, agentAvatarSeed(g.id, a.name)),
-      instructions: a.instructions, created_by: a.created_by_name, created_ms: a.created_ms, channel_id: a.reply_channel, connections: a.connections,
+      instructions: a.instructions, created_by: a.created_by_name, created_ms: a.created_ms, channel_id: a.reply_channel, home_channel: a.home_channel ?? null, connections: a.connections,
       template_title: a.template_title, template_version: a.template_version, template_latest: a.template_latest, template_change: a.template_change, template_gone: a.template_gone,
     })),
     connections,

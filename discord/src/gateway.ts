@@ -56,12 +56,14 @@ export function trimMessage(m: Message, depth = 0): Message {
 }
 
 /**
- * Whether a message could be for an agent: it pings a role, or it replies to a webhook's message. The
- * guild decides whether the role or the webhook is an agent's; everything else never leaves this object.
+ * Whether a message could be for an agent: it pings a role, it replies to a webhook's message, or it was
+ * posted in an agent's home channel by a person. The guild decides whether the role, the webhook or the home
+ * is an agent's; everything else never leaves this object.
  */
-export function mayConcernAgents(m: Message, botUserId: string | null): boolean {
+export function mayConcernAgents(m: Message, botUserId: string | null, homes: ReadonlySet<string> = new Set()): boolean {
   if (!m.guild_id || m.author?.id === botUserId) return false;
-  return (m.mention_roles?.length ?? 0) > 0 || !!m.referenced_message?.webhook_id;
+  if ((m.mention_roles?.length ?? 0) > 0 || !!m.referenced_message?.webhook_id) return true;
+  return homes.has(m.channel_id) && !m.author?.bot && !m.webhook_id;
 }
 
 export class GatewayDO extends DurableObject<Env> {
@@ -78,6 +80,8 @@ export class GatewayDO extends DurableObject<Env> {
   /** Bumped by every connect and by a stop: a connect that finds it changed was overtaken, and closes. */
   private generation = 0;
   private draining = false;
+  /** The home channels' ids, kept in step with the table (read on every message). */
+  private readonly homes = new Set<string>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -86,6 +90,10 @@ export class GatewayDO extends DurableObject<Env> {
     ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS deliveries (
       id INTEGER PRIMARY KEY AUTOINCREMENT, guild TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL,
       attempts INTEGER NOT NULL DEFAULT 0, due_ms INTEGER NOT NULL)`);
+    // Agents' home channels, by guild (each guild replaces its own set): every person's message there is
+    // forwarded, not only those that ping an agent.
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS home_channels (channel TEXT PRIMARY KEY, guild TEXT NOT NULL)");
+    for (const r of ctx.storage.sql.exec<{ channel: string }>("SELECT channel FROM home_channels").toArray()) this.homes.add(r.channel);
     ctx.blockConcurrencyWhile(async () => {
       this.enabled = (await ctx.storage.get<boolean>("enabled")) ?? false;
       this.fatal = (await ctx.storage.get<string>("fatal")) ?? null;
@@ -285,6 +293,17 @@ export class GatewayDO extends DurableObject<Env> {
     }
   }
 
+  /** Guild `guildId`'s agents' home channels, now: replaces what it sent before. */
+  async setHomeChannels(guildId: string, channels: string[]): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    for (const r of sql.exec<{ channel: string }>("SELECT channel FROM home_channels WHERE guild = ?", guildId).toArray()) this.homes.delete(r.channel);
+    sql.exec("DELETE FROM home_channels WHERE guild = ?", guildId);
+    for (const c of channels.slice(0, 100)) {
+      sql.exec("INSERT INTO home_channels (channel, guild) VALUES (?, ?) ON CONFLICT (channel) DO UPDATE SET guild = excluded.guild", c, guildId);
+      this.homes.add(c);
+    }
+  }
+
   /** Queue a dispatch for a guild, durably, and start handing them over. */
   private toGuild(guildId: string, d: Delivery): void {
     this.ctx.storage.sql.exec("INSERT INTO deliveries (guild, kind, payload, due_ms) VALUES (?, ?, ?, ?)", guildId, d.kind, JSON.stringify(d), Date.now());
@@ -385,7 +404,7 @@ export class GatewayDO extends DurableObject<Env> {
         break;
       case "MESSAGE_CREATE": {
         const m = d as Message;
-        if (!mayConcernAgents(m, this.botUserId)) break;
+        if (!mayConcernAgents(m, this.botUserId, this.homes)) break;
         this.toGuild(m.guild_id!, { kind: "message", message: trimMessage(m) });
         break;
       }

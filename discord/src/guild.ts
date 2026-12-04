@@ -11,7 +11,7 @@ import {
   type TemplateSpec, versionChange, versionTemplateName,
 } from "./catalog";
 import { type Channel, type Discord, DiscordError, discordFrom, ERR, everyoneCanView, type Message, PERM, TEXT_TYPES, THREAD_TYPES } from "./discord";
-import { directory, type Env } from "./env";
+import { directory, gateway, type Env } from "./env";
 import { agentLabel, allowedMentions, avatarProblem, inboxText, isSilent, nameProblem, readableMentions, roleMentions, senderLabel, splitMessage } from "./format";
 import { APP_LABEL } from "./identity";
 import { type Nest, NestError, nestFrom } from "./nest";
@@ -41,6 +41,8 @@ export type AgentRow = {
   avatar_url: string | null;
   /** Where the latest message to it came from: its replies go there. */
   reply_channel: string | null;
+  /** A channel where it gets every person's message, not only those that ping it (null: none). */
+  home_channel: string | null;
   /** Agent-to-agent hops behind the latest message to it (0: a person's). */
   depth: number;
   created_by: string;
@@ -138,6 +140,8 @@ export type Job =
     }
   /** Delete the nest templates of versions nothing needs any more. */
   | { kind: "gc_templates" }
+  /** Tell the gateway which channels are this server's agents' homes, so it forwards their messages. */
+  | { kind: "sync_home" }
   | { kind: "inbox"; agent_id: string; message: Message; from_agent: string | null }
   | {
       kind: "post";
@@ -232,6 +236,8 @@ export class GuildDO extends DurableObject<Env> {
         by TEXT NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY (id, version));
     `);
     if (!cols.includes("template_version")) this.sql.exec("ALTER TABLE agents ADD COLUMN template_version INTEGER");
+    // Added with home channels: a channel whose every message (from a person) reaches the agent.
+    if (!cols.includes("home_channel")) this.sql.exec("ALTER TABLE agents ADD COLUMN home_channel TEXT");
     // Added with a connection's own OAuth client (Google's MCP servers need one): its scopes, and whether it has one.
     const connCols = this.sql.exec<{ name: string }>("PRAGMA table_info(connections)").toArray().map((c) => c.name);
     if (!connCols.includes("scopes")) this.sql.exec("ALTER TABLE connections ADD COLUMN scopes TEXT");
@@ -364,6 +370,8 @@ export class GuildDO extends DurableObject<Env> {
         return this.runSpawn(job);
       case "inbox":
         return this.runInbox(job);
+      case "sync_home":
+        return gateway(this.env).setHomeChannels(this.guildId(), this.homeChannels());
       case "post":
         return this.runPost(id, job);
       case "end":
@@ -418,6 +426,7 @@ export class GuildDO extends DurableObject<Env> {
     if (row?.template_version) await this.enqueue({ kind: "gc_templates" }, "gc_templates");
     if (row && row.state === "spawning") {
       this.sql.exec("DELETE FROM agents WHERE name = ?", job.name);
+      if (row.home_channel) await this.enqueue({ kind: "sync_home" }, "sync_home");
       if (row.role_id) await this.enqueue({ kind: "delete_role", role_id: row.role_id });
       if (row.agent_id) await this.enqueue({ kind: "end", agent_id: row.agent_id, sandbox_id: row.sandbox_id, name: row.name, spawn_key: row.spawn_key, role_id: null, by: "a failed spawn", interaction: null });
       else if (row.sandbox_id) {
@@ -585,6 +594,7 @@ export class GuildDO extends DurableObject<Env> {
     if (row.state === "ending") return { ok: `${row.name} is already leaving.` };
     if (row.state === "spawning" && !row.agent_id) return { error: `${row.name} is still being spawned: try again in a moment` };
     this.sql.exec("UPDATE agents SET state = 'ending' WHERE name = ?", row.name);
+    if (row.home_channel) await this.enqueue({ kind: "sync_home" }, "sync_home");
     await this.enqueue({ kind: "end", agent_id: row.agent_id, sandbox_id: row.sandbox_id, name: row.name, spawn_key: row.spawn_key, role_id: row.role_id, by, interaction });
     return { ok: `Ending **${row.name}**…` };
   }
@@ -602,6 +612,7 @@ export class GuildDO extends DurableObject<Env> {
     }
     if (job.spawn_key) this.sql.exec("DELETE FROM agents WHERE spawn_key = ? AND state = 'ending'", job.spawn_key);
     else this.sql.exec("DELETE FROM agents WHERE name = ? AND state = 'ending'", job.name);
+    // An ending agent's home already left the gateway's set (it counts spawning and live agents only).
     if (job.role_id) await this.enqueue({ kind: "delete_role", role_id: job.role_id });
     if (job.interaction) await this.enqueue({ kind: "followup", interaction: job.interaction, content: `**${job.name}** has left.` });
   }
@@ -662,7 +673,7 @@ export class GuildDO extends DurableObject<Env> {
    * Change an agent's avatar or instructions from the dashboard. New instructions reach the agent as a
    * message from whoever changed them, so it knows; the avatar applies to its next post.
    */
-  async edit(guildId: string, name: string, patch: { avatar_url?: string | null; instructions?: string | null }, by: { id: string; username: string }): Promise<{ ok: true } | { error: string }> {
+  async edit(guildId: string, name: string, patch: { avatar_url?: string | null; instructions?: string | null; home_channel?: string | null }, by: { id: string; username: string }): Promise<{ ok: true } | { error: string }> {
     this.bind(guildId);
     const row = this.agentByName(name);
     if (!row || row.state === "ending") return { error: `there's no agent called ${name} here` };
@@ -671,7 +682,24 @@ export class GuildDO extends DurableObject<Env> {
       if (bad) return { error: bad };
     }
     if (patch.instructions && patch.instructions.length > 1500) return { error: "instructions are at most 1500 characters" };
+    if (patch.home_channel) {
+      const bad = await this.homeProblem(row, patch.home_channel);
+      if (bad) return { error: bad };
+    }
     if (patch.avatar_url !== undefined) this.sql.exec("UPDATE agents SET avatar_url = ? WHERE name = ?", patch.avatar_url || null, row.name);
+    if (patch.home_channel !== undefined && (patch.home_channel || null) !== row.home_channel) {
+      // Checked again in this step: the await above may have let another agent take the channel.
+      const taken = patch.home_channel ? this.homeOf(patch.home_channel, row.name) : null;
+      if (taken) return { error: `that channel is already ${taken}'s home channel` };
+      this.sql.exec("UPDATE agents SET home_channel = ? WHERE name = ?", patch.home_channel || null, row.name);
+      await this.enqueue({ kind: "sync_home" }, "sync_home");
+      if (row.agent_id) {
+        const text = patch.home_channel
+          ? `${by.username} made <#${patch.home_channel}> your home channel: you'll get every message people post there, not only the ones that ping you. Reply when it helps; end your turn with exactly NO_REPLY when a message isn't for you.`
+          : `${by.username} took away your home channel: you'll get messages only when someone pings you or replies to you.`;
+        await this.enqueue({ kind: "note", agent_id: row.agent_id, text, from: senderLabel(by.username), request_id: `home:${crypto.randomUUID()}` });
+      }
+    }
     const instructions = patch.instructions === undefined ? undefined : patch.instructions?.trim() || null;
     if (instructions !== undefined && instructions !== row.instructions) {
       this.sql.exec("UPDATE agents SET instructions = ? WHERE name = ?", instructions, row.name);
@@ -683,6 +711,23 @@ export class GuildDO extends DurableObject<Env> {
       }
     }
     return { ok: true };
+  }
+
+  /** The other agent (spawning or live) whose home `channel` is, if any. */
+  private homeOf(channel: string, except: string): string | null {
+    return this.sql
+      .exec<{ name: string }>("SELECT name FROM agents WHERE home_channel = ? AND name != ? COLLATE NOCASE AND state IN ('spawning', 'live')", channel, except)
+      .toArray()[0]?.name ?? null;
+  }
+
+  /** Why `channel` can't be `row`'s home: one agent per channel, and a text channel the bot can see. */
+  private async homeProblem(row: AgentRow, channel: string): Promise<string | null> {
+    if (!/^\d{1,25}$/.test(channel)) return "that isn't a channel";
+    const taken = this.homeOf(channel, row.name);
+    if (taken) return `that channel is already ${taken}'s home channel`;
+    const ch = await this.channel(channel).catch(() => null);
+    if (!ch || ch.guild_id !== this.guildId() || ![0, 5].includes(ch.type)) return "a home channel is a text or announcement channel in this server that the bot can see";
+    return null;
   }
 
   names(guildId: string, prefix: string): string[] {
@@ -910,9 +955,9 @@ export class GuildDO extends DurableObject<Env> {
     // one takes the name and the role.
     this.sql.exec("DELETE FROM agents WHERE name = ?", row.name);
     this.sql.exec(
-      `INSERT INTO agents (name, template, template_version, spawn_key, state, role_id, avatar_url, reply_channel, depth, created_by, created_by_name, created_ms, instructions)
-       VALUES (?, ?, ?, ?, 'spawning', ?, ?, ?, 0, ?, ?, ?, ?)`,
-      row.name, kind.id, kind.version, crypto.randomUUID(), row.role_id, row.avatar_url, row.reply_channel, row.created_by, row.created_by_name, Date.now(), row.instructions,
+      `INSERT INTO agents (name, template, template_version, spawn_key, state, role_id, avatar_url, reply_channel, home_channel, depth, created_by, created_by_name, created_ms, instructions)
+       VALUES (?, ?, ?, ?, 'spawning', ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+      row.name, kind.id, kind.version, crypto.randomUUID(), row.role_id, row.avatar_url, row.reply_channel, row.home_channel, row.created_by, row.created_by_name, Date.now(), row.instructions,
     );
     await this.enqueue({ kind: "end", agent_id: row.agent_id, sandbox_id: row.sandbox_id, name: row.name, spawn_key: row.spawn_key, role_id: null, by: `a respawn by ${by.username}`, interaction: null });
     await this.enqueue({ kind: "spawn", name: row.name, spawner: by, instructions: row.instructions, channel_id: row.reply_channel ?? "", interaction: null, respawn: true, previous: row.agent_id });
@@ -1106,6 +1151,7 @@ export class GuildDO extends DurableObject<Env> {
       this.sql.exec("UPDATE agents SET state = 'ending' WHERE name = ?", row.name);
       await this.enqueue({ kind: "end", agent_id: row.agent_id, sandbox_id: row.sandbox_id, name: row.name, spawn_key: row.spawn_key, role_id: null, by: "the bot's removal from the server", interaction: null });
     }
+    await this.enqueue({ kind: "sync_home" }, "sync_home");
   }
 
   forgetChannel(guildId: string, channelId: string, gone = true): void {
@@ -1142,8 +1188,23 @@ export class GuildDO extends DurableObject<Env> {
       const a = by && agents.find((x) => x.agent_id === by.agent_id);
       if (a) targets.set(a.agent_id!, a);
     }
+    // Its home channel: an agent gets every person's message there, unless the message is for other agents
+    // (it pings their roles or replies to one of theirs). Agents' own posts never reach it this way (above), so
+    // two agents can't talk each other into a loop through a home channel; nor do other apps' webhooks.
+    if (targets.size === 0 && !m.webhook_id) {
+      const home = agents.find((a) => a.home_channel === m.channel_id);
+      if (home) targets.set(home.agent_id!, home);
+    }
     for (const a of targets.values()) await this.deliver(a, m, null, 0);
     return targets.size;
+  }
+
+  /** The channels this server's agents call home (spawning or live), for the gateway's filter. */
+  private homeChannels(): string[] {
+    return this.sql
+      .exec<{ home_channel: string }>("SELECT DISTINCT home_channel FROM agents WHERE home_channel IS NOT NULL AND state IN ('spawning', 'live')")
+      .toArray()
+      .map((r) => r.home_channel);
   }
 
   private async deliver(a: AgentRow, m: Message, fromAgent: string | null, depth: number): Promise<void> {
@@ -1169,7 +1230,10 @@ export class GuildDO extends DurableObject<Env> {
           content: readableMentions(ref.content, agents),
         }
       : null;
-    const text = inboxText(m, { channelName: ch?.name ?? null, agents, repliedTo, ...(job.from_agent ? { fromAgent: job.from_agent } : {}) });
+    const text = inboxText(m, {
+      channelName: ch?.name ?? null, agents, repliedTo, ...(job.from_agent ? { fromAgent: job.from_agent } : {}),
+      home: row.home_channel === m.channel_id,
+    });
     try {
       await this.nest().postInbox(job.agent_id, text, {
         from: job.from_agent ? agentLabel(job.from_agent) : senderLabel(m.author.username),
@@ -1219,6 +1283,7 @@ export class GuildDO extends DurableObject<Env> {
       case "agent.exited":
         // Ended from here, the row went with the end; otherwise it ended itself or nest ended it.
         this.sql.exec("DELETE FROM agents WHERE agent_id = ?", e.agent);
+        if (row.home_channel) await this.enqueue({ kind: "sync_home" }, "sync_home");
         if (row.role_id) await this.enqueue({ kind: "delete_role", role_id: row.role_id });
         if (row.reply_channel && row.state !== "ending") {
           await this.enqueuePost(row, row.reply_channel, `*${row.name} has left${e.reason ? ` (${e.reason})` : ""}.*`, MAX_HOPS + 1, key, { notice: true });

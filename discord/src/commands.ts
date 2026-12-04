@@ -30,6 +30,16 @@ export const COMMANDS = [
       { type: 1, name: "list", description: "This server's agents" },
       { type: 1, name: "end", description: "End an agent for good", options: [nameOption("The agent to end")] },
       { type: 1, name: "interrupt", description: "Stop what an agent is doing right now", options: [nameOption("The agent to interrupt")] },
+      {
+        type: 1,
+        name: "home",
+        description: "Give an agent a home channel, where it answers every message without a ping (no channel: take it away)",
+        options: [
+          nameOption("The agent"),
+          // Text and announcement channels only.
+          { type: 7, name: "channel", description: "Its home channel (leave out to take its home away)", required: false, channel_types: [0, 5] },
+        ],
+      },
     ],
   },
 ];

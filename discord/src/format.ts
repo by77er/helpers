@@ -70,13 +70,13 @@ const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s
 /** What an agent's inbox gets for a message it was pinged in or that replied to it. */
 export function inboxText(
   m: Message,
-  o: { channelName: string | null; agents: AgentRef[]; repliedTo?: { author: string; content: string } | null; fromAgent?: string },
+  o: { channelName: string | null; agents: AgentRef[]; repliedTo?: { author: string; content: string } | null; fromAgent?: string; home?: boolean },
 ): string {
   const who = o.fromAgent
     ? `agent ${o.fromAgent}`
     : `${m.member?.nick ?? m.author.global_name ?? m.author.username} (@${m.author.username}, mention as <@${m.author.id}>)`;
   const where = o.channelName ? `#${o.channelName}` : "a channel";
-  const lines = [`[Discord] ${where} (channel ${m.channel_id}) · message ${m.id} · from ${who}`];
+  const lines = [`[Discord] ${where} (channel ${m.channel_id})${o.home ? " · your home channel" : ""} · message ${m.id} · from ${who}`];
   if (o.repliedTo) lines.push(`↪ replying to ${o.repliedTo.author}: "${clip(o.repliedTo.content.replace(/\s+/g, " "), 300)}"`);
   lines.push(readableMentions(m.content, o.agents) || "(no text)");
   const files = (m.attachments ?? []).slice(0, 10);

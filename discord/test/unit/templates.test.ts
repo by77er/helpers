@@ -49,7 +49,7 @@ describe("server templates", () => {
 
   it("leave the prebuilt templates as they were", () => {
     expect(COMMON_PROMPT).toBe(commonPrompt({ timers: true, connections: true }));
-    expect(COMMON_PROMPT.split("\n")).toHaveLength(8);
+    expect(COMMON_PROMPT.split("\n")).toHaveLength(9);
     // A prebuilt as a starting point makes the same agent as the prebuilt.
     const pre = prebuiltSpec("scribe")!;
     expect(customTemplate(pre).launch.builtin_tools).toEqual(template({ title: "", description: "", prompt: "", hands: false }).launch.builtin_tools);

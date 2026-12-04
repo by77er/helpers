@@ -7,6 +7,7 @@ import { env, SELF } from "cloudflare:test";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Message } from "../../src/discord";
 import { gateway, guild } from "../../src/env";
+import { mayConcernAgents } from "../../src/gateway";
 import { OP } from "../../src/gateway-core";
 import { APP_ID, BOT, BOT_USER, CLIENT, callsTo, channel, command, identity, install, interact, mcp, member, nestEvent, reset, state } from "./fakes";
 
@@ -248,6 +249,89 @@ async function lastPostedId(g: string): Promise<string> {
   const { runInDurableObject } = await import("cloudflare:test");
   return runInDurableObject(guild(env, g), (_o, st) => st.storage.sql.exec<{ message_id: string }>("SELECT message_id FROM posted ORDER BY ms DESC LIMIT 1").one().message_id);
 }
+
+describe("home channels", () => {
+  /** The home channels the gateway holds for `g`. */
+  const gatewayHomes = async (g: string) => {
+    const { runInDurableObject } = await import("cloudflare:test");
+    return runInDurableObject(gateway(env), (_o, s) => s.storage.sql.exec<{ channel: string }>("SELECT channel FROM home_channels WHERE guild = ?", g).toArray().map((r) => r.channel));
+  };
+  const answer = async (res: Response) => ((await res.json()) as { data: { content: string } }).data.content;
+
+  it("lets the gateway pass a home channel's plain messages, but never a bot's, a webhook's or the bot's own", () => {
+    const homes = new Set(["50"]);
+    const m = (o: Partial<Message>): Message => ({ id: "1", channel_id: "50", guild_id: "5", author: { id: "8", username: "bob" }, mention_roles: [], attachments: [], content: "hi", ...o });
+    expect(mayConcernAgents(m({}), BOT_USER, homes)).toBe(true);
+    expect(mayConcernAgents(m({}), BOT_USER)).toBe(false);
+    expect(mayConcernAgents(m({ channel_id: "51" }), BOT_USER, homes)).toBe(false);
+    expect(mayConcernAgents(m({ author: { id: "9", username: "b", bot: true } }), BOT_USER, homes)).toBe(false);
+    expect(mayConcernAgents(m({ webhook_id: "77" }), BOT_USER, homes)).toBe(false);
+    expect(mayConcernAgents(m({ author: { id: BOT_USER, username: "me" } }), BOT_USER, homes)).toBe(false);
+    expect(mayConcernAgents(m({ guild_id: undefined }), BOT_USER, homes)).toBe(false);
+  });
+
+  it("gives an agent every person's message in its home channel, one agent per channel, and takes it away again", async () => {
+    const { g, general } = fresh();
+    const scout = await spawn(g, general, "Scout");
+    const ranger = await spawn(g, general, "Ranger");
+
+    // Before: a plain message reaches no one.
+    expect(await guild(env, g).onMessage(g, message(g, general, { content: "anyone?" }))).toBe(0);
+
+    const res = await command(g, general, ADMIN, "home", { name: "Scout", channel: general });
+    expect(await answer(res)).toBe(`<#${general}> is now **Scout**'s home channel: it answers every message there.`);
+    const note = await until(() => inboxPosts(scout.agent_id!).find((c) => String(c.body.request_id).startsWith("home:")));
+    expect(note.body.text).toContain(`made <#${general}> your home channel`);
+    expect(await until(async () => (await gatewayHomes(g)).includes(general) && (await gatewayHomes(g)))).toEqual([general]);
+
+    const m = message(g, general, { content: "what's the weather like?" });
+    expect(await guild(env, g).onMessage(g, m)).toBe(1);
+    const post = await until(() => inboxPosts(scout.agent_id!).find((c) => c.body.request_id === `msg:${m.id}`));
+    expect(post.body.text).toBe(`[Discord] #general (channel ${general}) · your home channel · message ${m.id} · from Bob (@bob, mention as <@8>)\nwhat's the weather like?`);
+    expect(inboxPosts(ranger.agent_id!).find((c) => c.body.request_id === `msg:${m.id}`)).toBeUndefined();
+
+    // Bots and webhooks there reach no one.
+    expect(await guild(env, g).onMessage(g, message(g, general, { content: "beep", author: { id: "9", username: "otherbot", bot: true } }))).toBe(0);
+    expect(await guild(env, g).onMessage(g, message(g, general, { content: "hook", webhook_id: "77" }))).toBe(0);
+
+    // A ping of another agent there goes to that agent only.
+    const ping = message(g, general, { content: `<@&${ranger.role_id}> you take this one`, mention_roles: [ranger.role_id!] });
+    expect(await guild(env, g).onMessage(g, ping)).toBe(1);
+    await until(() => inboxPosts(ranger.agent_id!).find((c) => c.body.request_id === `msg:${ping.id}`));
+    expect(inboxPosts(scout.agent_id!).find((c) => c.body.request_id === `msg:${ping.id}`)).toBeUndefined();
+
+    // One agent per channel.
+    expect(await answer(await command(g, general, ADMIN, "home", { name: "Ranger", channel: general }))).toBe("Can't: that channel is already Scout's home channel.");
+
+    // No channel takes the home away: the gateway drops it, and plain messages reach no one again.
+    expect(await answer(await command(g, general, ADMIN, "home", { name: "Scout" }))).toBe("**Scout** has no home channel now: it answers only when pinged or replied to.");
+    await until(async () => (await gatewayHomes(g)).length === 0);
+    expect(await guild(env, g).onMessage(g, message(g, general, { content: "hello?" }))).toBe(0);
+    // Now Ranger may have it.
+    expect(await answer(await command(g, general, ADMIN, "home", { name: "Ranger", channel: general }))).toContain("**Ranger**'s home channel");
+  });
+
+  it("refuses a channel that isn't a text channel of this server", async () => {
+    const { g, general } = fresh();
+    await spawn(g, general, "Scout");
+    const voice = channel(g, `${g}9`, "voice", { type: 2 });
+    const elsewhere = channel(String(++guildSeq), `${guildSeq}1`, "general");
+    for (const c of [voice.id, elsewhere.id, "not-a-channel"]) {
+      expect(await answer(await command(g, general, ADMIN, "home", { name: "Scout", channel: c }))).toMatch(/^Can't: /);
+    }
+    expect(await gatewayHomes(g)).toEqual([]);
+  });
+
+  it("drops an ended agent's home channel from the gateway", async () => {
+    const { g, general } = fresh();
+    await spawn(g, general, "Scout");
+    await command(g, general, ADMIN, "home", { name: "Scout", channel: general });
+    await until(async () => (await gatewayHomes(g)).includes(general));
+    await command(g, general, ADMIN, "end", { name: "Scout" });
+    await until(async () => (await gatewayHomes(g)).length === 0);
+    expect(await guild(env, g).onMessage(g, message(g, general, { content: "still there?" }))).toBe(0);
+  });
+});
 
 describe("asks", () => {
   it("posts an ask with buttons, and only an admin or the spawner can answer it", async () => {
