@@ -49,7 +49,11 @@ export function trimMessage(m: Message, depth = 0): Message {
     content: m.content ?? "",
     ...(m.webhook_id ? { webhook_id: m.webhook_id } : {}),
     mention_roles: m.mention_roles ?? [],
-    attachments: (m.attachments ?? []).map((a) => ({ id: a.id, filename: a.filename, url: a.url, ...(a.content_type ? { content_type: a.content_type } : {}), ...(a.size ? { size: a.size } : {}) })),
+    ...(m.flags ? { flags: m.flags } : {}),
+    attachments: (m.attachments ?? []).map((a) => ({
+      id: a.id, filename: a.filename, url: a.url, ...(a.content_type ? { content_type: a.content_type } : {}), ...(a.size ? { size: a.size } : {}),
+      ...(a.width && a.height ? { width: a.width, height: a.height } : {}), ...(a.duration_secs ? { duration_secs: a.duration_secs } : {}),
+    })),
     ...(m.message_reference ? { message_reference: m.message_reference } : {}),
     ...(depth === 0 && m.referenced_message ? { referenced_message: trimMessage(m.referenced_message, 1) } : {}),
   };

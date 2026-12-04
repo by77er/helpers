@@ -69,6 +69,8 @@ export async function handleMcp(request: Request, env: Env): Promise<Response> {
       // Not this guild's live agent (ended, or replaced): refused outright, not a tool's failure.
       if ("forbidden" in r) return new Response(null, { status: 403 });
       if ("error" in r) return toolError(msg.id, r.error);
+      // Pictures go as they are, with no structuredContent (a client may drop images beside it).
+      if ("content" in r) return answer(msg.id, { content: r.content });
       return answer(msg.id, { content: [{ type: "text", text: r.result }], structuredContent: JSON.parse(r.result) });
     }
     default:

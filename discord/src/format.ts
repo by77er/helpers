@@ -2,6 +2,7 @@
 // a message, and splitting what an agent says into messages Discord takes.
 
 import { type Message, MAX_CONTENT } from "./discord";
+import { describeAttachment, voiceNote } from "./media";
 
 /**
  * An agent's name: its role's name, its webhook username and its `name` label. 2-32 characters of
@@ -70,7 +71,11 @@ const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s
 /** What an agent's inbox gets for a message it was pinged in or that replied to it. */
 export function inboxText(
   m: Message,
-  o: { channelName: string | null; agents: AgentRef[]; repliedTo?: { author: string; content: string } | null; fromAgent?: string; home?: boolean },
+  o: {
+    channelName: string | null; agents: AgentRef[]; repliedTo?: { author: string; content: string } | null; fromAgent?: string; home?: boolean;
+    /** A voice note's line: its transcript, or why there's none. */
+    voice?: string | null;
+  },
 ): string {
   const who = o.fromAgent
     ? `agent ${o.fromAgent}`
@@ -78,9 +83,16 @@ export function inboxText(
   const where = o.channelName ? `#${o.channelName}` : "a channel";
   const lines = [`[Discord] ${where} (channel ${m.channel_id})${o.home ? " · your home channel" : ""} · message ${m.id} · from ${who}`];
   if (o.repliedTo) lines.push(`↪ replying to ${o.repliedTo.author}: "${clip(o.repliedTo.content.replace(/\s+/g, " "), 300)}"`);
-  lines.push(readableMentions(m.content, o.agents) || "(no text)");
-  const files = (m.attachments ?? []).slice(0, 10);
-  if (files.length) lines.push(`Attachments: ${files.map((f) => `${f.filename}${f.content_type ? ` (${f.content_type})` : ""} ${f.url}`).join(" · ")}`);
+  const content = readableMentions(m.content, o.agents);
+  if (content || !o.voice) lines.push(content || "(no text)");
+  if (o.voice) lines.push(o.voice);
+  // The voice note is its line above; the rest are opened with open_attachments (pictures, text files).
+  const voiceId = voiceNote(m)?.id;
+  const files = (m.attachments ?? []).filter((f) => f.id !== voiceId);
+  if (files.length) {
+    const shown = files.slice(0, 10).map(describeAttachment).join(" · ");
+    lines.push(`Attachments: ${shown}${files.length > 10 ? ` and ${files.length - 10} more` : ""} (open_attachments with channel ${m.channel_id} and message ${m.id} shows pictures and text files)`);
+  }
   return lines.join("\n");
 }
 

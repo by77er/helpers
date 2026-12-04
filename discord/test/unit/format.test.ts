@@ -61,9 +61,26 @@ describe("inboxText", () => {
         "[Discord] #general (channel 50) · message 900 · from Alice (@alice, mention as <@7>)",
         '↪ replying to Scout (agent): "an earlier answer"',
         "@Scout what's this?",
-        "Attachments: a.png (image/png) https://cdn/a.png",
+        "Attachments: a.png (image/png) (open_attachments with channel 50 and message 900 shows pictures and text files)",
       ].join("\n"),
     );
+  });
+});
+
+describe("inboxText with a voice message", () => {
+  it("puts the transcript in place of the text, and lists the other attachments without the voice note", () => {
+    const m = {
+      id: "901", channel_id: "50", author: { id: "7", username: "alice", global_name: "Alice" }, content: "", flags: 1 << 13,
+      attachments: [
+        { id: "v", filename: "voice-message.ogg", url: "https://cdn.discordapp.com/v.ogg", content_type: "audio/ogg", duration_secs: 42 },
+        { id: "n", filename: "notes.txt", url: "https://cdn.discordapp.com/n.txt", content_type: "text/plain; charset=utf-8", size: 2048 },
+      ],
+    };
+    expect(inboxText(m, { channelName: "general", agents: [], voice: "[voice message, 0:42, auto-transcribed] hello there" }).split("\n")).toEqual([
+      "[Discord] #general (channel 50) · message 901 · from Alice (@alice, mention as <@7>)",
+      "[voice message, 0:42, auto-transcribed] hello there",
+      "Attachments: notes.txt (text/plain, 2 KB) (open_attachments with channel 50 and message 901 shows pictures and text files)",
+    ]);
   });
 });
 

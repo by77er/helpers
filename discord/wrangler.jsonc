@@ -11,6 +11,10 @@
   "workers_dev": false,
   "preview_urls": false,
   "observability": { "enabled": true },
+  // Workers AI: voice notes are transcribed with Whisper (src/media.ts).
+  "ai": { "binding": "AI" },
+  // Cloudflare Images: an agent's open_attachments shrinks big pictures before they reach the model.
+  "images": { "binding": "IMAGES" },
   // The dashboard (Vite's client build). The Worker runs first for every path: the API, sign-in and hooks
   // are its own, and the page gets its security headers there.
   "assets": { "binding": "ASSETS", "not_found_handling": "single-page-application", "run_worker_first": true },

@@ -8,6 +8,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Message } from "../../src/discord";
 import { gateway, guild } from "../../src/env";
 import { mayConcernAgents } from "../../src/gateway";
+import { GuildDO } from "../../src/guild";
 import { OP } from "../../src/gateway-core";
 import { APP_ID, BOT, BOT_USER, CLIENT, callsTo, channel, command, identity, install, interact, mcp, member, nestEvent, reset, state } from "./fakes";
 
@@ -333,6 +334,145 @@ describe("home channels", () => {
   });
 });
 
+describe("attachments", () => {
+  const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+  const OGG = new TextEncoder().encode("OggS fake opus");
+  const proto = GuildDO.prototype as unknown as Record<string, unknown>;
+
+  /** Run `fn` with Whisper and Images replaced; answers what each was asked. */
+  async function withMedia<T>(o: { transcript?: (n: number) => string; fail?: boolean }, fn: (heard: { calls: number; hints: (string | null)[]; shrunk: number }) => Promise<T>) {
+    const saved = { t: proto.transcribeAudio, s: proto.shrink };
+    const heard = { calls: 0, hints: [] as (string | null)[], shrunk: 0 };
+    proto.transcribeAudio = async (_audio: Uint8Array, hint: string | null) => {
+      heard.calls++;
+      heard.hints.push(hint);
+      if (o.fail) throw new Error("model down");
+      return o.transcript ? o.transcript(heard.calls) : "hello there";
+    };
+    proto.shrink = async (bytes: Uint8Array, type: string) => {
+      heard.shrunk++;
+      return { bytes, type };
+    };
+    try {
+      return await fn(heard);
+    } finally {
+      proto.transcribeAudio = saved.t;
+      proto.shrink = saved.s;
+    }
+  }
+
+  const voice = (g: string, chan: string, o: Partial<Message> & { secs?: number; file?: string } = {}) => {
+    const file = o.file ?? `/attachments/${chan}/${Math.random().toString(36).slice(2)}/voice-message.ogg`;
+    state.cdn.set(file, OGG);
+    return message(g, chan, {
+      content: "", flags: 1 << 13,
+      attachments: [{ id: String(Math.floor(Math.random() * 1e12)), filename: "voice-message.ogg", url: `https://cdn.discordapp.com${file}`, content_type: "audio/ogg", size: OGG.length, duration_secs: o.secs ?? 42 }],
+      ...o,
+    });
+  };
+
+  it("transcribes a voice note once for every agent it reaches, with the agents' names as Whisper's hint", async () => {
+    const { g, general } = fresh();
+    const scout = await spawn(g, general, "Scout");
+    const ranger = await spawn(g, general, "Ranger");
+    await withMedia({}, async (heard) => {
+      const m = voice(g, general, { mention_roles: [scout.role_id!, ranger.role_id!] });
+      expect(await guild(env, g).onMessage(g, m)).toBe(2);
+      for (const a of [scout, ranger]) {
+        const post = await until(() => inboxPosts(a.agent_id!).find((c) => c.body.request_id === `msg:${m.id}`));
+        expect(post.body.text.split("\n").slice(1)).toEqual(["[voice message, 0:42, auto-transcribed] hello there"]);
+      }
+      expect(heard.calls).toBe(1);
+      expect(heard.hints[0]?.split(", ").sort()).toEqual(["Ranger", "Scout"]);
+    });
+  });
+
+  it("says why when a voice note isn't transcribed: too long, or Whisper failed", async () => {
+    const { g, general } = fresh();
+    const scout = await spawn(g, general, "Scout");
+    await withMedia({ fail: true }, async (heard) => {
+      const long = voice(g, general, { secs: 400, mention_roles: [scout.role_id!] });
+      await guild(env, g).onMessage(g, long);
+      const a = await until(() => inboxPosts(scout.agent_id!).find((c) => c.body.request_id === `msg:${long.id}`));
+      expect(a.body.text).toContain("[voice message, 6:40: too long to transcribe (the limit is 5:00)]");
+      expect(heard.calls).toBe(0);
+
+      const broken = voice(g, general, { mention_roles: [scout.role_id!] });
+      await guild(env, g).onMessage(g, broken);
+      const b = await until(() => inboxPosts(scout.agent_id!).find((c) => c.body.request_id === `msg:${broken.id}`));
+      expect(b.body.text).toContain("[voice message, 0:42: transcription failed]");
+      // Tried twice, then delivered without it rather than holding the message back.
+      expect(heard.calls).toBe(2);
+    });
+  });
+
+  it("stops transcribing for the day once the server's minutes are used up", async () => {
+    const { g, general } = fresh();
+    const scout = await spawn(g, general, "Scout");
+    await withMedia({}, async (heard) => {
+      // 24 notes of 5 minutes fill the 120 minutes.
+      for (let i = 0; i < 24; i++) {
+        const m = voice(g, general, { secs: 300, mention_roles: [scout.role_id!] });
+        await guild(env, g).onMessage(g, m);
+        await until(() => inboxPosts(scout.agent_id!).find((c) => c.body.request_id === `msg:${m.id}`));
+      }
+      expect(heard.calls).toBe(24);
+      const over = voice(g, general, { secs: 1, mention_roles: [scout.role_id!] });
+      await guild(env, g).onMessage(g, over);
+      const post = await until(() => inboxPosts(scout.agent_id!).find((c) => c.body.request_id === `msg:${over.id}`));
+      expect(post.body.text).toContain("minutes of transcription today are used up");
+      expect(heard.calls).toBe(24);
+    });
+  });
+
+  it("opens a message's pictures, text files and voice note for the agent, and describes the rest", async () => {
+    const { g, general, secret } = fresh();
+    const scout = await spawn(g, general, "Scout");
+    const token = await identity({ sub: scout.agent_id, labels: { app: "discord", guild: g, name: "Scout" } });
+    const call = async (args: Record<string, unknown>) =>
+      (await (await mcp(token, "tools/call", { name: "open_attachments", arguments: args })).json()) as { result: { isError?: boolean; content: any[]; structuredContent?: unknown } };
+
+    state.cdn.set("/a/1/cat.png", PNG);
+    state.cdn.set("/a/2/notes.txt", new TextEncoder().encode("line one\nline two"));
+    state.cdn.set("/a/3/fake.png", new TextEncoder().encode("<html>not a picture</html>"));
+    state.cdn.set("/a/4/voice-message.ogg", OGG);
+    const id = "5551";
+    const cdn = (p: string) => `https://cdn.discordapp.com${p}`;
+    state.messages.set(`${general}/${id}`, {
+      id, channel_id: general, author: { id: "8", username: "bob", global_name: "Bob" }, content: "", flags: 1 << 13,
+      attachments: [
+        { id: "1", filename: "cat.png", url: cdn("/a/1/cat.png"), content_type: "image/png", size: PNG.length, width: 4, height: 3 },
+        { id: "2", filename: "notes.txt", url: cdn("/a/2/notes.txt"), content_type: "text/plain; charset=utf-8", size: 17 },
+        { id: "3", filename: "fake.png", url: cdn("/a/3/fake.png"), content_type: "image/png", size: 26 },
+        { id: "4", filename: "voice-message.ogg", url: cdn("/a/4/voice-message.ogg"), content_type: "audio/ogg", duration_secs: 3 },
+        { id: "5", filename: "report.pdf", url: cdn("/a/5/report.pdf"), content_type: "application/pdf", size: 900_000 },
+      ],
+    });
+    await withMedia({ transcript: () => "ship it" }, async (heard) => {
+      const r = await call({ channel_id: general, message_id: id });
+      expect(r.result.isError).toBeUndefined();
+      expect(r.result.structuredContent).toBeUndefined();
+      const texts = r.result.content.filter((c) => c.type === "text").map((c) => c.text as string);
+      const images = r.result.content.filter((c) => c.type === "image");
+      expect(images).toEqual([{ type: "image", mimeType: "image/png", data: btoa(String.fromCharCode(...PNG)) }]);
+      expect(heard.shrunk).toBe(1);
+      expect(texts[0]).toMatch(/^Attachments of message 5551 from Bob \(their content is theirs/);
+      expect(texts).toContain("cat.png (image/png, 4×3, 12 B):");
+      expect(texts).toContain("notes.txt (text/plain, 17 B):\nline one\nline two");
+      expect(texts.find((t) => t.startsWith("fake.png"))).toMatch(/not a picture it claims to be/);
+      expect(texts).toContain("voice-message.ogg (audio/ogg): voice message, transcribed:\nship it");
+      expect(texts.find((t) => t.startsWith("report.pdf"))).toMatch(/a file this tool can't open/);
+    });
+
+    // Never in a channel it may not read, and never a link the agent names: only the message's own.
+    const hidden = await call({ channel_id: secret, message_id: id });
+    expect(hidden.result.isError).toBe(true);
+    expect(callsTo("GET", `/api/v10/channels/${secret}/messages/${id}`)).toHaveLength(0);
+    const gone = await call({ channel_id: general, message_id: "999" });
+    expect(gone.result.isError).toBe(true);
+  });
+});
+
 describe("asks", () => {
   it("posts an ask with buttons, and only an admin or the spawner can answer it", async () => {
     const { g, general } = fresh();
@@ -364,7 +504,7 @@ describe("asks", () => {
 describe("the agents' tools", () => {
   it("lists tools for nest's connector, and refuses calls without a valid identity", async () => {
     const list = (await (await mcp(await identity({ sub: "nest:connector" }), "tools/list")).json()) as { result: { tools: { name: string }[] } };
-    expect(list.result.tools.map((t) => t.name)).toEqual(["send_message", "edit_message", "pin_message", "add_reaction", "read_messages", "list_channels", "list_agents"]);
+    expect(list.result.tools.map((t) => t.name)).toEqual(["send_message", "edit_message", "pin_message", "add_reaction", "read_messages", "open_attachments", "list_channels", "list_agents"]);
     expect((await mcp("not.a.token", "tools/list")).status).toBe(401);
     expect((await mcp(await identity({ sub: "agt_1", client: "cli_other", owner: "cli_other", labels: { app: "discord", guild: "1", name: "x" } }), "tools/list")).status).toBe(403);
   });
@@ -509,7 +649,7 @@ describe("setup", () => {
     expect(puts[0]).toBe("/v1/catalog/capabilities/discord/discord");
     expect(puts.slice(1).sort()).toEqual(["assistant", "engineer", "researcher", "scribe"].map((t) => `/v1/catalog/templates/discord/${t}`));
     const cap = callsTo("PUT", "/v1/catalog/capabilities/discord/discord")[0]!.body;
-    expect(cap.mcp).toMatchObject({ url: `${BOT}/mcp`, when_tainted: "allow", read_only: ["read_messages", "list_channels", "list_agents"] });
+    expect(cap.mcp).toMatchObject({ url: `${BOT}/mcp`, when_tainted: "allow", read_only: ["read_messages", "open_attachments", "list_channels", "list_agents"] });
     const engineer = callsTo("PUT", "/v1/catalog/templates/discord/engineer")[0]!.body;
     expect(engineer).toMatchObject({ hands: "required", credential: "claude_oauth_token", capabilities: ["nest", "timers", "hands", "discord/discord"] });
     expect(callsTo("PUT", `/api/v10/applications/${APP_ID}/commands`)[0]!.body[0].name).toBe("agent");

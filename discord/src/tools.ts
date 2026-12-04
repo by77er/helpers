@@ -56,6 +56,14 @@ export const TOOLS: ToolDef[] = [
     readOnly: true,
     idempotent: true,
   },
+  {
+    name: "open_attachments",
+    description:
+      "Open a message's attachments: shows you its pictures (up to 4 at a time, scaled down), the text of text files (code, CSV, JSON, logs, up to 100 KB each), and a voice message's transcript. Other kinds of file are only described.",
+    inputSchema: obj({ channel_id: snowflake("The channel or thread id."), message_id: snowflake("The message id.") }, ["channel_id", "message_id"]),
+    readOnly: true,
+    idempotent: true,
+  },
   { name: "list_channels", description: "The server's text channels: id, name and topic.", inputSchema: obj({}), readOnly: true, idempotent: true },
   { name: "list_agents", description: "The other agents in this server: name, kind and the role to mention them by.", inputSchema: obj({}), readOnly: true, idempotent: true },
 ];

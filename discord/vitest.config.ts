@@ -24,6 +24,9 @@ export default defineConfig({
         plugins: [
           cloudflareTest({
             wrangler: { configPath: "./wrangler.jsonc" },
+            // Workers AI and Images are Cloudflare's: tests never reach them (they stub GuildDO's transcribe and
+            // shrink), and CI has no account to proxy them through.
+            remoteBindings: false,
             miniflare: {
               bindings: {
                 NEST_CONTROL_PLANE: "https://nest.test",

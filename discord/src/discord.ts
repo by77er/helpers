@@ -44,6 +44,11 @@ export interface Attachment {
   url: string;
   content_type?: string;
   size?: number;
+  /** A picture's or video's dimensions. */
+  width?: number | null;
+  height?: number | null;
+  /** A voice message's length. */
+  duration_secs?: number;
 }
 
 export interface Message {
@@ -57,6 +62,8 @@ export interface Message {
   webhook_id?: string;
   mention_roles?: string[];
   attachments?: Attachment[];
+  /** Bit flags: 1 << 13 is a voice message. */
+  flags?: number;
   message_reference?: { message_id?: string; channel_id?: string };
   referenced_message?: Message | null;
 }
@@ -174,6 +181,10 @@ export class Discord {
 
   messages(channel: string, q: { limit: number; before?: string }): Promise<Message[]> {
     return this.call("GET", `/channels/${channel}/messages`, undefined, { query: { limit: String(q.limit), ...(q.before ? { before: q.before } : {}) } });
+  }
+
+  getMessage(channel: string, id: string): Promise<Message> {
+    return this.call("GET", `/channels/${channel}/messages/${id}`);
   }
 
   createRole(guild: string, name: string, reason: string): Promise<{ id: string }> {

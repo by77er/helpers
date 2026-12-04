@@ -8,6 +8,10 @@ export interface Env {
   GUILD: DurableObjectNamespace<GuildDO>;
   DIRECTORY: DurableObjectNamespace<DirectoryDO>;
   SESSIONS: DurableObjectNamespace<SessionDO>;
+  /** Workers AI: voice notes are transcribed with Whisper (src/media.ts). */
+  AI?: Ai;
+  /** Cloudflare Images: open_attachments shrinks big pictures for the model. */
+  IMAGES?: ImagesBinding;
   /** The dashboard's built page (Vite's client build). */
   ASSETS?: Fetcher;
 

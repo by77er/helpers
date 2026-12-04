@@ -57,6 +57,10 @@ export const state = {
   refuseCapabilities: false,
   /** While set, nest holds every agent create until it resolves (a slow nest). */
   holdCreates: null as Promise<void> | null,
+  /** Discord's CDN: attachment bytes by path (`https://cdn.discordapp.com<path>`). */
+  cdn: new Map<string, Uint8Array>(),
+  /** Messages `GET /channels/<c>/messages/<id>` answers, by `<c>/<id>`. */
+  messages: new Map<string, unknown>(),
   /** Servers the bot is in (`GET /users/@me/guilds` with the bot's token). */
   botGuilds: new Set<string>(),
   /** Discord accounts by OAuth code: who signs in with it, and their servers. */
@@ -230,6 +234,10 @@ async function discord(method: string, url: URL, body: any, headers: Headers): P
     return json({ id: next("8"), token: next("tok"), application_id: APP_ID, channel_id: m[1] });
   }
   if ((m = /^\/channels\/(\d+)\/messages$/.exec(p)) && method === "GET") return json(state.history.get(m[1]!) ?? []);
+  if ((m = /^\/channels\/(\d+)\/messages\/(\d+)$/.exec(p)) && method === "GET") {
+    const msg = state.messages.get(`${m[1]}/${m[2]}`);
+    return msg ? json(msg) : json({ code: 10008, message: "Unknown Message" }, 404);
+  }
   if (/^\/channels\/\d+\/messages\/\d+\/reactions\/.+\/@me$/.test(p) && method === "PUT") return empty();
   if ((m = /^\/webhooks\/(\d+)\/([^/]+)$/.exec(p)) && method === "POST") {
     const fail = state.failExecute.shift();
@@ -267,6 +275,10 @@ export function install(): void {
     state.calls.push({ method: req.method, url, body, headers: req.headers });
     if (url.host === "nest.test") return nest(req.method, url, body, req.headers);
     if (url.host === "discord.com") return discord(req.method, url, body, req.headers);
+    if (url.host === "cdn.discordapp.com") {
+      const bytes = state.cdn.get(url.pathname);
+      return bytes ? new Response(bytes as Uint8Array<ArrayBuffer>, { headers: { "content-length": String(bytes.length) } }) : new Response("gone", { status: 404 });
+    }
     if (url.host.endsWith("discord.gg") && req.headers.get("upgrade") === "websocket") {
       const pair = new WebSocketPair();
       state.gateway.push(new GatewaySocket(url, pair[1]));
