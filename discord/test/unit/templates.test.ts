@@ -48,8 +48,14 @@ describe("server templates", () => {
   });
 
   it("leave the prebuilt templates as they were", () => {
-    expect(COMMON_PROMPT).toBe(commonPrompt({ timers: true, connections: true }));
-    expect(COMMON_PROMPT.split("\n")).toHaveLength(10);
+    expect(COMMON_PROMPT).toBe(commonPrompt({ timers: true, connections: true, sandbox: true }));
+    expect(COMMON_PROMPT.split("\n")).toHaveLength(11);
+    // Only an agent with a sandbox is told how files reach it and how it sends them.
+    expect(commonPrompt({ timers: true, connections: true }).split("\n")).toHaveLength(10);
+    expect(template({ title: "", description: "", prompt: "", hands: false }).launch.system_prompt.text).not.toContain("publish_file");
+    expect(template({ title: "", description: "", prompt: "", hands: true }).launch.system_prompt.text).toContain("call publish_file with its path");
+    expect(customTemplate({ ...base, sandbox: true }).launch.system_prompt.text).toContain("send_message with files");
+    expect(customTemplate(base).launch.system_prompt.text).not.toContain("publish_file");
     // A prebuilt as a starting point makes the same agent as the prebuilt.
     const pre = prebuiltSpec("scribe")!;
     expect(customTemplate(pre).launch.builtin_tools).toEqual(template({ title: "", description: "", prompt: "", hands: false }).launch.builtin_tools);

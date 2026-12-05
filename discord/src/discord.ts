@@ -112,6 +112,22 @@ export const THREAD_TYPES = new Set([10, 11, 12]);
 /** Channel types an agent may post to and read: text, announcement, the threads, voice text, forum posts. */
 export const TEXT_TYPES = new Set([0, 2, 5, 10, 11, 12, 15]);
 
+/** A file to attach to a message. */
+export interface OutgoingFile {
+  name: string;
+  type: string;
+  bytes: Uint8Array;
+}
+
+/**
+ * The most file bytes the app attaches to one message: Discord's upload limit on a server without boosts
+ * (boosted servers allow more; the app doesn't ask which).
+ */
+export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+
+/** Files on one message, at most (Discord takes 10; agents attach up to 4). */
+export const MAX_FILES_OUT = 4;
+
 /** Message content is at most 2000 characters. */
 export const MAX_CONTENT = 2000;
 
@@ -127,16 +143,18 @@ export class Discord {
   async call<T>(method: string, path: string, body?: unknown, o: { query?: Record<string, string>; reason?: string; auth?: boolean } = {}): Promise<T> {
     const url = new URL(API + path);
     for (const [k, v] of Object.entries(o.query ?? {})) url.searchParams.set(k, v);
+    // A FormData body goes as multipart/form-data (fetch writes its content-type, with the boundary).
+    const form = body instanceof FormData;
     const res = await fetch(url.toString(), {
       method,
       headers: {
         ...(o.auth === false ? {} : { authorization: `Bot ${this.config.token}` }),
         "user-agent": `DiscordBot (${this.config.userAgentUrl ?? "https://github.com/nest-discord"}, 1)`,
-        ...(body === undefined ? {} : { "content-type": "application/json" }),
+        ...(body === undefined || form ? {} : { "content-type": "application/json" }),
         ...(o.reason ? { "x-audit-log-reason": encodeURIComponent(o.reason) } : {}),
       },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      signal: AbortSignal.timeout(15_000),
+      ...(body === undefined ? {} : { body: form ? body : JSON.stringify(body) }),
+      signal: AbortSignal.timeout(form ? 120_000 : 15_000),
     });
     const text = await res.text();
     if (res.ok) return (text ? JSON.parse(text) : {}) as T;
@@ -210,6 +228,23 @@ export class Discord {
     threadId?: string,
   ): Promise<Message> {
     return this.call("POST", `/webhooks/${webhook.id}/${webhook.token}`, body, { query: { wait: "true", ...(threadId ? { thread_id: threadId } : {}) }, auth: false });
+  }
+
+  /**
+   * Post as `username` through a webhook with files attached: multipart/form-data, the message as
+   * `payload_json` and each file as `files[n]`, named in its `attachments` by `n`.
+   * https://discord.com/developers/docs/reference#uploading-files
+   */
+  executeWebhookWithFiles(
+    webhook: { id: string; token: string },
+    body: { content: string; username: string; avatar_url?: string; allowed_mentions: unknown; components?: unknown[] },
+    files: OutgoingFile[],
+    threadId?: string,
+  ): Promise<Message> {
+    const form = new FormData();
+    form.set("payload_json", JSON.stringify({ ...body, attachments: files.map((f, i) => ({ id: i, filename: f.name })) }));
+    files.forEach((f, i) => form.set(`files[${i}]`, new Blob([f.bytes as Uint8Array<ArrayBuffer>], { type: f.type }), f.name));
+    return this.call("POST", `/webhooks/${webhook.id}/${webhook.token}`, form, { query: { wait: "true", ...(threadId ? { thread_id: threadId } : {}) }, auth: false });
   }
 
   /** Edit a message a webhook posted, with that webhook's token (no bot permission needed). */

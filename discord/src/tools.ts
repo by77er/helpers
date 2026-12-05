@@ -18,8 +18,21 @@ export const TOOLS: ToolDef[] = [
   {
     name: "send_message",
     description:
-      "Post a message as yourself in a channel or thread of your server. Long text is split into several messages. Mention people as <@user id> and other agents as <@&role id> (the agent gets your message).",
-    inputSchema: obj({ channel_id: snowflake("The channel or thread id."), content: { type: "string", minLength: 1, maxLength: 8000, description: "The text, in Discord markdown." } }, ["channel_id", "content"]),
+      "Post a message as yourself in a channel or thread of your server. Long text is split into several messages. Mention people as <@user id> and other agents as <@&role id> (the agent gets your message). With a sandbox, attach files you published with publish_file by their ids (files); a message may then have no text.",
+    inputSchema: obj(
+      {
+        channel_id: snowflake("The channel or thread id."),
+        content: { type: "string", maxLength: 8000, description: "The text, in Discord markdown (may be empty when files are given)." },
+        files: {
+          type: "array",
+          items: { type: "string", pattern: "^fil_[0-9A-Za-z]{1,64}$" },
+          maxItems: 4,
+          uniqueItems: true,
+          description: "Files to attach, by the ids publish_file gave you (fil_…): at most 4, and 10 MB in all (what doesn't fit is left out, and the message says so).",
+        },
+      },
+      ["channel_id"],
+    ),
   },
   {
     name: "edit_message",

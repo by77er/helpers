@@ -43,7 +43,11 @@ export async function verifySignature(secret: string, header: string | null, bod
   return match;
 }
 
-/** The events the app acts on; any other type is acknowledged and ignored. */
+/**
+ * The events the app acts on; any other type is acknowledged and ignored, so a new kind of event never fails a
+ * delivery. `agent.file_published` (a sandbox agent's publish_file) is one: the agent posts its file with
+ * send_message's `files`, which is where the bot learns which channel it's for.
+ */
 export type NestEvent =
   | { id: string; type: "agent.turn_completed"; agent: string; turn?: unknown; text?: string }
   | { id: string; type: "agent.exited"; agent: string; reason?: string; text?: string }
@@ -62,6 +66,7 @@ export function routable(raw: unknown): NestEvent | null {
       return e as unknown as NestEvent;
     case "agent.ask":
       return typeof e.ask === "string" ? (e as unknown as NestEvent) : null;
+    case "agent.file_published":
     default:
       return null;
   }

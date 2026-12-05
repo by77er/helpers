@@ -10,15 +10,18 @@ import {
   connectionBody, connectionCapability, AUTHORIZE_PARAM_KEYS, AUTHORIZE_PARAM_VALUE, connectionClientSecret, connectionSecret, OAUTH_SCOPE, customTemplate, guildTemplateName, PREBUILT, prebuilt, readTemplateSpec, spawnOverrides, template, templateId, templateName,
   type TemplateSpec, versionChange, versionTemplateName,
 } from "./catalog";
-import { type Channel, type Discord, DiscordError, discordFrom, ERR, everyoneCanView, type Message, PERM, TEXT_TYPES, THREAD_TYPES } from "./discord";
+import {
+  type Attachment, type Channel, type Discord, DiscordError, discordFrom, ERR, everyoneCanView, MAX_CONTENT, MAX_FILES_OUT, MAX_UPLOAD_BYTES, type Message, type OutgoingFile, PERM,
+  TEXT_TYPES, THREAD_TYPES,
+} from "./discord";
 import { directory, gateway, type Env } from "./env";
 import { agentLabel, allowedMentions, avatarProblem, inboxText, isSilent, nameProblem, readableMentions, roleMentions, senderLabel, splitMessage } from "./format";
 import { APP_LABEL } from "./identity";
 import {
-  ANSWER_BUDGET, attachmentKind, base64Length, clock, describeAttachment, FetchProblem, fetchAttachment, MAX_FETCH_BYTES, MAX_IMAGES, MAX_TEXT_BYTES,
-  shrinkImage, sniffImage, toBase64, transcribe, VOICE_DAILY_SECS, VOICE_MAX_SECS, voiceNote,
+  ANSWER_BUDGET, attachmentKind, base64Length, clock, describeAttachment, FetchProblem, fetchAttachment, humanBytes, MAX_FETCH_BYTES, MAX_IMAGES, MAX_TEXT_BYTES,
+  readUpTo, safeFilename, shrinkImage, sniffImage, toBase64, transcribe, VOICE_DAILY_SECS, VOICE_MAX_SECS, voiceNote,
 } from "./media";
-import { type Nest, NestError, nestFrom } from "./nest";
+import { FILE_ID, MAX_FILE_BYTES, type Nest, NestError, nestFrom } from "./nest";
 import type { NestEvent } from "./nest-webhook";
 
 /** Live agents a guild may have at once (nest's grant bounds the whole app too). */
@@ -27,6 +30,14 @@ export const MAX_AGENTS = 10;
 export const MAX_HOPS = 3;
 /** Attempts of a job before it's given up (about an hour of backoff). */
 const MAX_ATTEMPTS = 12;
+/** Attachments put in a sandbox agent's sandbox from one message, at most (nest's limit for an inbox message). */
+export const MAX_FILES_IN = 10;
+/** Attempts of an inbox delivery that wait for its attachments' uploads; the next one goes without those that failed. */
+const UPLOAD_ATTEMPTS = 3;
+/** How long the bot stops uploading after nest answered that it has no files route (a nest from before files). */
+const NO_FILES_ROUTE_MS = 10 * 60_000;
+/** Characters a message's last part keeps free for the notes about files that couldn't be attached. */
+const FILE_NOTES_ROOM = 700;
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 /** How long a channel's or the @everyone role's permissions are trusted from cache. */
@@ -158,6 +169,8 @@ export type Job =
       /** A note from the app (an error, a departure): pings nobody and is never relayed. */
       notice?: boolean;
       components?: unknown[];
+      /** The agent's files (`fil_…` ids) to attach to the last part: fetched from nest when it's posted, never kept here. */
+      files?: string[];
       sent: number;
       posted: string[];
     }
@@ -255,6 +268,10 @@ export class GuildDO extends DurableObject<Env> {
     if (!postedCols.includes("notice")) this.sql.exec("ALTER TABLE posted ADD COLUMN notice INTEGER NOT NULL DEFAULT 1");
     // Added with voice notes: each one's transcript, made once however many agents get it (or a retry asks again).
     this.sql.exec("CREATE TABLE IF NOT EXISTS transcripts (attachment_id TEXT PRIMARY KEY, text TEXT NOT NULL, secs REAL NOT NULL, ms INTEGER NOT NULL)");
+    // Added with sandbox files: an attachment uploaded to nest for an agent with a sandbox, once per (attachment,
+    // agent) however often its delivery is retried: its file id, or why it couldn't be (file_id null).
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS uploads (
+      attachment_id TEXT NOT NULL, agent_id TEXT NOT NULL, file_id TEXT, why TEXT, ms INTEGER NOT NULL, PRIMARY KEY (attachment_id, agent_id))`);
   }
 
   // ---- state ----
@@ -338,7 +355,7 @@ export class GuildDO extends DurableObject<Env> {
 
   private async runJob(id: number, job: Job, attempts: number): Promise<void> {
     try {
-      await this.run(id, job);
+      await this.run(id, job, attempts);
       this.sql.exec("DELETE FROM jobs WHERE id = ?", id);
     } catch (e) {
       const permanent = e instanceof Permanent || ((e instanceof DiscordError || e instanceof NestError) && e.permanent);
@@ -370,15 +387,16 @@ export class GuildDO extends DurableObject<Env> {
     this.sql.exec("DELETE FROM seen WHERE ms < ?", now - 8 * DAY);
     this.sql.exec("DELETE FROM mcp_calls WHERE ms < ?", now - DAY);
     this.sql.exec("DELETE FROM transcripts WHERE ms < ?", now - 8 * DAY);
+    this.sql.exec("DELETE FROM uploads WHERE ms < ?", now - 8 * DAY);
     this.sql.exec("DELETE FROM channels WHERE fetched_ms < ?", now - DAY);
   }
 
-  private async run(id: number, job: Job): Promise<void> {
+  private async run(id: number, job: Job, attempts: number): Promise<void> {
     switch (job.kind) {
       case "spawn":
         return this.runSpawn(job);
       case "inbox":
-        return this.runInbox(job);
+        return this.runInbox(job, attempts);
       case "sync_home":
         return gateway(this.env).setHomeChannels(this.guildId(), this.homeChannels());
       case "post":
@@ -1226,7 +1244,7 @@ export class GuildDO extends DurableObject<Env> {
     await this.enqueue({ kind: "inbox", agent_id: a.agent_id!, message: m, from_agent: fromAgent }, `inbox:${m.id}:${a.agent_id}`);
   }
 
-  private async runInbox(job: Extract<Job, { kind: "inbox" }>): Promise<void> {
+  private async runInbox(job: Extract<Job, { kind: "inbox" }>, attempts = 0): Promise<void> {
     const row = this.agentById(job.agent_id);
     if (!row || row.state === "ending") return;
     const agents = this.liveAgents();
@@ -1243,14 +1261,111 @@ export class GuildDO extends DurableObject<Env> {
       channelName: ch?.name ?? null, agents, repliedTo, ...(job.from_agent ? { fromAgent: job.from_agent } : {}),
       home: row.home_channel === m.channel_id, voice: await this.voiceLine(m),
     });
-    try {
-      await this.nest().postInbox(job.agent_id, text, {
+    const files = await this.sandboxFiles(row, m, attempts);
+    const post = (t: string, ids: string[]) =>
+      this.nest().postInbox(job.agent_id, t, {
         from: job.from_agent ? agentLabel(job.from_agent) : senderLabel(m.author.username),
         requestId: `msg:${m.id}`,
+        ...(ids.length ? { files: ids } : {}),
       });
+    const withLines = [text, ...files.lines].join("\n");
+    try {
+      try {
+        await post(withLines, files.ids);
+      } catch (e) {
+        // nest refused the files (gone since, or a nest that takes none): the message goes without them.
+        if (!(files.ids.length && e instanceof NestError && e.status === 400)) throw e;
+        await post(`${withLines}\n[files] the attachments couldn't be put in your sandbox (${nestProblem(e)})`, []);
+      }
     } catch (e) {
       // An agent that ended under us takes no more messages.
       if (e instanceof NestError && e.status === 404) return;
+      throw e;
+    }
+  }
+
+  // ---- files into a sandbox ----
+
+  /**
+   * For an agent with a sandbox: a message's attachments (not its voice note, at most MAX_FILES_IN) uploaded to
+   * nest as the agent's files, for the inbox post's `files` (nest's runner puts each in the sandbox and tells the
+   * agent where). Each is uploaded once per agent (kept by attachment, and under an Idempotency-Key), so a retried
+   * delivery doesn't upload again. A line for each that couldn't be. A transient failure retries the delivery
+   * UPLOAD_ATTEMPTS times, then it goes without that file; a nest without files (404 or 405 for the route) gets none.
+   */
+  private async sandboxFiles(row: AgentRow, m: Message, attempts: number): Promise<{ ids: string[]; lines: string[] }> {
+    const none = { ids: [], lines: [] };
+    const voiceId = voiceNote(m)?.id;
+    const atts = (m.attachments ?? []).filter((a) => a.id !== voiceId);
+    if (!atts.length || !row.agent_id || !(this.kindOf(row)?.hands ?? !!row.sandbox_id)) return none;
+    if (Number(this.meta("no_files_route_until") ?? 0) > Date.now()) return none;
+    const ids: string[] = [];
+    const lines: string[] = [];
+    const line = (a: Attachment, why: string) => lines.push(`[file] ${safeFilename(a.filename)}: not put in your sandbox (${why})`);
+    for (const a of atts.slice(0, MAX_FILES_IN)) {
+      const done = this.sql.exec<{ file_id: string | null; why: string | null }>("SELECT file_id, why FROM uploads WHERE attachment_id = ? AND agent_id = ?", a.id, row.agent_id).toArray()[0];
+      if (done) {
+        if (done.file_id) ids.push(done.file_id);
+        else line(a, done.why ?? "it couldn't be uploaded");
+        continue;
+      }
+      let out: { file: string } | { why: string };
+      try {
+        out = await this.uploadAttachment(row.agent_id, m, a);
+      } catch (e) {
+        if (e instanceof NestError && (e.status === 404 || e.status === 405)) {
+          // The agent is gone (its inbox post will say so too), or nest has no files route yet.
+          if (e.code !== "unknown_agent") this.setMeta("no_files_route_until", String(Date.now() + NO_FILES_ROUTE_MS));
+          return none;
+        }
+        if (attempts + 1 < UPLOAD_ATTEMPTS) throw e;
+        console.log("attachment not uploaded", String(e instanceof Error ? e.message : e).slice(0, 200));
+        line(a, "it couldn't be uploaded");
+        continue;
+      }
+      // Kept once: another delivery's attempt may have kept it while this one awaited, and its answer stands.
+      this.sql.exec(
+        "INSERT OR IGNORE INTO uploads (attachment_id, agent_id, file_id, why, ms) VALUES (?, ?, ?, ?, ?)",
+        a.id, row.agent_id, "file" in out ? out.file : null, "why" in out ? out.why : null, Date.now(),
+      );
+      if ("file" in out) ids.push(out.file);
+      else line(a, out.why);
+    }
+    if (atts.length > MAX_FILES_IN) lines.push(`[file] ${atts.length - MAX_FILES_IN} more attachments not put in your sandbox (${MAX_FILES_IN} at most)`);
+    return { ids, lines };
+  }
+
+  /**
+   * One attachment's bytes, from Discord's CDN only, uploaded to nest for `agent`: its file id, or why it can't
+   * be (for good). A transient failure throws.
+   */
+  private async uploadAttachment(agent: string, m: Message, a: Attachment): Promise<{ file: string } | { why: string }> {
+    const tooBig = (n: number) => ({ why: `it's ${humanBytes(n)}, over the ${humanBytes(MAX_FILE_BYTES)} a sandbox file can be` });
+    if ((a.size ?? 0) > MAX_FILE_BYTES) return tooBig(a.size!);
+    let bytes: Uint8Array;
+    try {
+      try {
+        bytes = (await fetchAttachment(a.url, MAX_FILE_BYTES)).bytes;
+      } catch (e) {
+        // Its link may have expired (a message that waited long in the queue): Discord gives a fresh one.
+        if (!(e instanceof FetchProblem && e.gone)) throw e;
+        const fresh = (await this.discord().getMessage(m.channel_id, m.id)).attachments?.find((x) => x.id === a.id);
+        if (!fresh) return { why: "it was deleted" };
+        bytes = (await fetchAttachment(fresh.url, MAX_FILE_BYTES)).bytes;
+      }
+    } catch (e) {
+      if ((e instanceof FetchProblem && e.gone) || (e instanceof DiscordError && e.permanent)) return { why: `Discord wouldn't give it: ${e.message.slice(0, 100)}` };
+      throw e;
+    }
+    try {
+      const f = await this.nest().uploadFile(agent, safeFilename(a.filename), bytes, {
+        ...(a.content_type ? { mediaType: a.content_type } : {}),
+        idempotencyKey: `discord-attachment/${a.id}/${agent}`,
+      });
+      return { file: f.id };
+    } catch (e) {
+      if (e instanceof NestError && e.status === 413) return tooBig(bytes.length);
+      if (e instanceof NestError && e.permanent && e.status !== 404 && e.status !== 405) return { why: `nest refused it: ${nestProblem(e)}` };
       throw e;
     }
   }
@@ -1539,24 +1654,30 @@ export class GuildDO extends DurableObject<Env> {
    * twice). Answers the posted message ids, and relays pings of other agents.
    */
   private async postAs(p: Extract<Job, { kind: "post" }>, save: () => void): Promise<string[]> {
-    const parts = splitMessage(p.content);
+    const fileIds = p.files?.length ? p.files : null;
+    // With files, the last part keeps room for a note about any that couldn't be attached, and may be only them.
+    const parts = splitMessage(p.content, fileIds ? MAX_CONTENT - FILE_NOTES_ROOM : MAX_CONTENT);
+    if (fileIds && parts.length === 0) parts.push("");
     const { hook, threadId } = await this.webhookFor(p.channel_id);
     const roles = this.liveAgents().map((a) => a.role_id).filter((r): r is string => !!r);
+    // Fetched before any part is posted, so a file that can't be fetched yet fails the post before it starts.
+    const attach = fileIds && p.sent < parts.length ? await this.filesToAttach(p.agent_id, fileIds) : null;
     for (let i = p.sent; i < parts.length; i++) {
-      const content = parts[i]!;
+      const last = i === parts.length - 1;
+      const text = parts[i]!;
+      const content = last && attach?.notes.length ? [text, ...attach.notes].filter(Boolean).join("\n") : text;
+      const body = {
+        content,
+        username: p.name,
+        avatar_url: p.avatar_url ?? avatarUrl(this.env.PUBLIC_BASE_URL, agentAvatarSeed(this.guildId(), p.name)),
+        allowed_mentions: p.notice ? { parse: [] } : allowedMentions(text, roles),
+        ...(p.components && last ? { components: p.components } : {}),
+      };
       let m: Message;
       try {
-        m = await this.discord().executeWebhook(
-          hook,
-          {
-            content,
-            username: p.name,
-            avatar_url: p.avatar_url ?? avatarUrl(this.env.PUBLIC_BASE_URL, agentAvatarSeed(this.guildId(), p.name)),
-            allowed_mentions: p.notice ? { parse: [] } : allowedMentions(content, roles),
-            ...(p.components && i === parts.length - 1 ? { components: p.components } : {}),
-          },
-          threadId,
-        );
+        m = last && attach?.files.length
+          ? await this.discord().executeWebhookWithFiles(hook, body, attach.files, threadId)
+          : await this.discord().executeWebhook(hook, body, threadId);
       } catch (e) {
         if (e instanceof DiscordError && e.code === ERR.UNKNOWN_WEBHOOK) {
           // Deleted by hand: the next attempt makes a new one.
@@ -1572,6 +1693,44 @@ export class GuildDO extends DurableObject<Env> {
     }
     if (!p.notice) await this.relay(p);
     return p.posted;
+  }
+
+  /**
+   * An agent's files to attach to a message, fetched from nest as that agent (so only its own), in order, up to
+   * MAX_UPLOAD_BYTES in all. A note for each left out: too big for what's left, or not the agent's file (or
+   * expired). A failure that may pass throws.
+   */
+  private async filesToAttach(agent: string, ids: string[]): Promise<{ files: OutgoingFile[]; notes: string[] }> {
+    const nest = this.nest();
+    const files: OutgoingFile[] = [];
+    const notes: string[] = [];
+    let room = MAX_UPLOAD_BYTES;
+    const tooBig = (name: string, size: number) =>
+      notes.push(`*${name.slice(0, 60)} wasn't attached: it's ${humanBytes(size)}, over the ${humanBytes(MAX_UPLOAD_BYTES)} a message here can carry${files.length ? " with the other files" : ""}.*`);
+    for (const id of [...new Set(ids)].slice(0, MAX_FILES_OUT)) {
+      let f: Awaited<ReturnType<Nest["getFile"]>>;
+      try {
+        f = await nest.getFile(agent, id);
+      } catch (e) {
+        if (!(e instanceof NestError && e.permanent)) throw e;
+        notes.push(`*${id} wasn't attached: ${e.status === 404 ? "there's no such file of yours (files are kept 7 days)" : nestProblem(e)}.*`);
+        continue;
+      }
+      const name = safeFilename(f.name);
+      if (f.size > room) {
+        await f.body.cancel();
+        tooBig(name, f.size);
+        continue;
+      }
+      const bytes = await readUpTo(f.body, room);
+      if (!bytes) {
+        tooBig(name, Math.max(f.size, room + 1));
+        continue;
+      }
+      room -= bytes.length;
+      files.push({ name, type: f.media_type ?? "application/octet-stream", bytes });
+    }
+    return { files, notes };
   }
 
   /** Agents an agent's post pings get it, within MAX_HOPS of the last person's message. */
@@ -1626,12 +1785,17 @@ export class GuildDO extends DurableObject<Env> {
     switch (tool) {
       case "send_message": {
         const channel = snowflake("channel_id");
-        const content = str("content")?.trim();
-        if (!channel || !content) return { error: "send_message needs channel_id and content" };
+        const content = str("content")?.trim() ?? "";
+        const files = args.files ?? [];
+        if (!Array.isArray(files) || files.length > MAX_FILES_OUT || !files.every((f) => typeof f === "string" && FILE_ID.test(f))) {
+          return { error: `files is a list of at most ${MAX_FILES_OUT} file ids (fil_…), from publish_file` };
+        }
+        if (!channel || (!content && !files.length)) return { error: "send_message needs channel_id, and content or files" };
         const ch = await this.reachable(row, channel);
         if (typeof ch === "string") return { error: ch };
         const p: Extract<Job, { kind: "post" }> = {
-          kind: "post", agent_id: row.agent_id!, name: row.name, avatar_url: row.avatar_url, channel_id: channel, content: content.slice(0, 8000), depth: row.depth + 1, sent: 0, posted: [],
+          kind: "post", agent_id: row.agent_id!, name: row.name, avatar_url: row.avatar_url, channel_id: channel, content: content.slice(0, 8000), depth: row.depth + 1,
+          ...(files.length ? { files: files as string[] } : {}), sent: 0, posted: [],
         };
         const ids = await this.postAs(p, () => undefined);
         return { result: { message_ids: ids } };

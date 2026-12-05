@@ -65,7 +65,25 @@ export const state = {
   botGuilds: new Set<string>(),
   /** Discord accounts by OAuth code: who signs in with it, and their servers. */
   oauth: new Map<string, OAuthUser>(),
+  /** nest's files, by id: whose they are, and which way they went (`in`: uploaded by the client). */
+  files: new Map<string, { agent: string; name: string; type: string; bytes: Uint8Array; direction: "in" | "out" }>(),
+  /** While false, nest has no files routes (a nest from before files): they answer 404. */
+  filesRoute: true,
+  /** File uploads to fail (503, retryable) before they succeed again. */
+  failUploads: 0,
+  /** Inbox posts to fail (503, retryable) before they succeed again. */
+  failInbox: 0,
 };
+
+/** A file the agent published from its sandbox (publish_file), as nest keeps it. */
+export function publishedFile(agent: string, name: string, bytes: Uint8Array, type = "application/octet-stream"): string {
+  const id = next("fil_");
+  state.files.set(id, { agent, name, type, bytes, direction: "out" });
+  return id;
+}
+
+/** Bytes of `n` (a pattern, so a test can tell files apart). */
+export const bytesOf = (n: number, fill = 7) => new Uint8Array(n).fill(fill);
 
 export interface OAuthUser {
   user: { id: string; username: string; global_name?: string; avatar?: string | null };
@@ -83,6 +101,9 @@ export function reset(): void {
   state.failExecute.length = 0;
   state.refusePins = false;
   state.gateway.length = 0;
+  state.filesRoute = true;
+  state.failUploads = 0;
+  state.failInbox = 0;
 }
 
 /** A text channel in `guild`; `hidden` denies @everyone the view. */
@@ -150,9 +171,44 @@ async function nest(method: string, url: URL, body: any, headers: Headers): Prom
     const a = state.agents.get(m[1]!);
     return a ? json(a) : json({ error: { code: "unknown_agent", message: "", retryable: false } }, 404);
   }
+  m = /^\/v1\/agents\/([^/]+)\/files(?:\/([^/]+))?$/.exec(p);
+  if (m) {
+    if (!state.filesRoute) return json({ error: { code: "not_found", message: `no route ${method} ${p}`, retryable: false } }, 404);
+    if (!state.agents.has(m[1]!)) return json({ error: { code: "unknown_agent", message: "", retryable: false } }, 404);
+    if (method === "POST" && !m[2]) {
+      if (state.failUploads > 0) {
+        state.failUploads--;
+        return json({ error: { code: "internal", message: "busy", retryable: true } }, 503);
+      }
+      const bytes = body as Uint8Array;
+      if (bytes.length > 25 * 1024 * 1024) return json({ error: { code: "too_large", message: "over 25 MiB", retryable: false } }, 413);
+      const known = key && state.idem.get(`file:${m[1]}:${key}`);
+      const id = known || next("fil_");
+      if (key) state.idem.set(`file:${m[1]}:${key}`, id);
+      const name = url.searchParams.get("name") ?? "file";
+      state.files.set(id, { agent: m[1]!, name, type: headers.get("content-type") ?? "application/octet-stream", bytes, direction: "in" });
+      return json({ file: { id, name, size: bytes.length, sha256: "0".repeat(64) } }, 201);
+    }
+    if (method === "GET" && m[2]) {
+      const f = state.files.get(decodeURIComponent(m[2]));
+      // Only the agent's own: another agent's file is as unknown as a missing one.
+      if (!f || f.agent !== m[1]) return json({ error: { code: "not_found", message: "no such file", retryable: false } }, 404);
+      return new Response(f.bytes as Uint8Array<ArrayBuffer>, {
+        headers: { "content-type": f.type, "content-length": String(f.bytes.length), "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(f.name)}` },
+      });
+    }
+  }
   m = /^\/v1\/agents\/([^/]+)\/(inbox|stop|interrupt|asks\/[^/]+\/answer)$/.exec(p);
   if (method === "POST" && m) {
     if (!state.agents.has(m[1]!)) return json({ error: { code: "unknown_agent", message: "", retryable: false } }, 404);
+    if (m[2] === "inbox" && state.failInbox > 0) {
+      state.failInbox--;
+      return json({ error: { code: "internal", message: "busy", retryable: true } }, 503);
+    }
+    if (m[2] === "inbox" && body.files !== undefined) {
+      const ok = Array.isArray(body.files) && body.files.length <= 10 && body.files.every((f: string) => state.files.get(f)?.agent === m![1] && state.files.get(f)?.direction === "in");
+      if (!ok) return json({ error: { code: "invalid_message", message: "files must be up to 10 of this agent's uploaded files", retryable: false } }, 400);
+    }
     return json({ ok: true });
   }
   m = /^\/v1\/catalog\/(templates|capabilities)\/([^/]+)\/([^/]+)(\/oauth)?$/.exec(p);
@@ -242,7 +298,16 @@ async function discord(method: string, url: URL, body: any, headers: Headers): P
   if ((m = /^\/webhooks\/(\d+)\/([^/]+)$/.exec(p)) && method === "POST") {
     const fail = state.failExecute.shift();
     if (fail) return json({ code: fail.code ?? 0, message: "nope", ...(fail.retry_after !== undefined ? { retry_after: fail.retry_after } : {}) }, fail.status);
-    return json({ id: next("5"), channel_id: url.searchParams.get("thread_id") ?? "", content: body.content, webhook_id: m[1], author: { id: m[1], username: body.username } });
+    const files = (body.files ?? []) as SentFile[];
+    // An unboosted server's upload limit, and every file named in `attachments` by its field's index.
+    if (files.reduce((n, f) => n + f.bytes.length, 0) > 10 * 1024 * 1024) return json({ code: 40005, message: "Request entity too large" }, 413);
+    const named = (body.attachments ?? []) as { id: number; filename: string }[];
+    if (files.some((f) => !named.some((a) => f.field === `files[${a.id}]` && a.filename === f.name))) return json({ code: 50035, message: "Invalid Form Body" }, 400);
+    if (!body.content && !files.length) return json({ code: 50006, message: "Cannot send an empty message" }, 400);
+    return json({
+      id: next("5"), channel_id: url.searchParams.get("thread_id") ?? "", content: body.content, webhook_id: m[1], author: { id: m[1], username: body.username },
+      attachments: files.map((f, i) => ({ id: String(i), filename: f.name, size: f.bytes.length })),
+    });
   }
   if (/^\/webhooks\/\d+\/[^/]+\/messages\/@original$/.test(p) && method === "PATCH") return json({ id: "1" });
   if ((m = /^\/webhooks\/\d+\/[^/]+\/messages\/(\d+)$/.exec(p)) && method === "PATCH") return json({ id: m[1], content: body.content });
@@ -261,17 +326,43 @@ async function discord(method: string, url: URL, body: any, headers: Headers): P
   return json({ code: 0, message: `fake has no ${method} ${p}` }, 404);
 }
 
+/** A file a multipart request carried: its form field (`files[n]`), name, type and bytes. */
+export interface SentFile {
+  field: string;
+  name: string;
+  type: string;
+  bytes: Uint8Array;
+}
+
+/**
+ * A request's body as the fakes read it: multipart/form-data as its `payload_json` with the files beside it
+ * (`files`), a nest file upload as its bytes, anything else as JSON (or text when it isn't).
+ */
+async function bodyOf(req: Request, url: URL): Promise<any> {
+  if (req.method === "GET" || req.method === "HEAD") return null;
+  const type = req.headers.get("content-type") ?? "";
+  if (type.startsWith("multipart/form-data")) {
+    const form = await req.formData();
+    const files: SentFile[] = [];
+    for (const [field, v] of form.entries()) {
+      if (typeof v !== "string") files.push({ field, name: (v as File).name, type: (v as File).type, bytes: new Uint8Array(await (v as File).arrayBuffer()) });
+    }
+    return { ...JSON.parse(String(form.get("payload_json") ?? "{}")), files };
+  }
+  if (url.host === "nest.test" && /\/files$/.test(url.pathname)) return new Uint8Array(await req.arrayBuffer());
+  const text = await req.text();
+  try {
+    return text ? JSON.parse(text) : null;
+  } catch {
+    return text;
+  }
+}
+
 export function install(): void {
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = new Request(input as RequestInfo, init);
     const url = new URL(req.url);
-    const text = req.method === "GET" || req.method === "HEAD" ? "" : await req.text();
-    let body: any = null;
-    try {
-      body = text ? JSON.parse(text) : null;
-    } catch {
-      body = text;
-    }
+    const body = await bodyOf(req, url);
     state.calls.push({ method: req.method, url, body, headers: req.headers });
     if (url.host === "nest.test") return nest(req.method, url, body, req.headers);
     if (url.host === "discord.com") return discord(req.method, url, body, req.headers);

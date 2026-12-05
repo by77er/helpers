@@ -10,7 +10,7 @@ import { gateway, guild } from "../../src/env";
 import { mayConcernAgents } from "../../src/gateway";
 import { GuildDO } from "../../src/guild";
 import { OP } from "../../src/gateway-core";
-import { APP_ID, BOT, BOT_USER, CLIENT, callsTo, channel, command, identity, install, interact, mcp, member, nestEvent, reset, state } from "./fakes";
+import { APP_ID, BOT, BOT_USER, CLIENT, bytesOf, callsTo, channel, command, identity, install, interact, mcp, member, nestEvent, publishedFile, reset, type SentFile, state } from "./fakes";
 
 beforeAll(install);
 beforeEach(reset);
@@ -470,6 +470,180 @@ describe("attachments", () => {
     expect(callsTo("GET", `/api/v10/channels/${secret}/messages/${id}`)).toHaveLength(0);
     const gone = await call({ channel_id: general, message_id: "999" });
     expect(gone.result.isError).toBe(true);
+  });
+});
+
+describe("sandbox files", () => {
+  const MiB = 1024 * 1024;
+  const cdn = (p: string) => `https://cdn.discordapp.com${p}`;
+  type ToolAnswer = { result: { isError?: boolean; content: { text: string }[]; structuredContent?: any } };
+  const asAgent = async (g: string, row: { agent_id: string | null }, name: string) => {
+    const token = await identity({ sub: row.agent_id, labels: { app: "discord", guild: g, name } });
+    return async (tool: string, args: Record<string, unknown>) =>
+      (await (await mcp(token, "tools/call", { name: tool, arguments: args, _meta: { "nest/call": `${tool}-${Math.random()}` } })).json()) as ToolAnswer;
+  };
+  const uploads = (agent: string) => callsTo("POST", `/v1/agents/${agent}/files`);
+  const sent = (c: { body: { files?: SentFile[] } }) => (c.body.files ?? []).map((f) => [f.field, f.name, f.type, f.bytes.length]);
+
+  it("send_message attaches the calling agent's own published files to its last part, as multipart through the webhook", async () => {
+    const { g, general } = fresh();
+    const eng = await spawn(g, general, "Builder", "engineer");
+    const rival = await spawn(g, general, "Rival", "engineer");
+    const send = await asAgent(g, eng, "Builder");
+    const png = publishedFile(eng.agent_id!, "plot.png", bytesOf(1000, 1), "image/png");
+    const csv = publishedFile(eng.agent_id!, "data é.csv", bytesOf(50, 2), "text/csv");
+    const theirs = publishedFile(rival.agent_id!, "secret.txt", bytesOf(10, 3));
+    const para = "word ".repeat(300).trim();
+    const r = await send("send_message", { channel_id: general, content: `${para}\n\n${para}`, files: [png, csv, theirs] });
+    expect(r.result.isError).toBeUndefined();
+    const posts = webhookPosts();
+    expect(posts.length).toBeGreaterThan(1);
+    for (const p of posts) expect((p.body.content as string).length).toBeLessThanOrEqual(2000);
+    // Only the last part carries files.
+    for (const p of posts.slice(0, -1)) expect(p.body.files).toBeUndefined();
+    const last = posts.at(-1)!;
+    expect(last.headers.get("content-type")).toMatch(/^multipart\/form-data; boundary=/);
+    expect(sent(last)).toEqual([["files[0]", "plot.png", "image/png", 1000], ["files[1]", "data é.csv", "text/csv", 50]]);
+    expect(last.body.attachments).toEqual([{ id: 0, filename: "plot.png" }, { id: 1, filename: "data é.csv" }]);
+    expect(last.body.username).toBe("Builder");
+    // Another agent's file is fetched only as the caller, so nest answers 404 and it's left out.
+    expect(last.body.content).toContain(`*${theirs} wasn't attached: there's no such file of yours (files are kept 7 days).*`);
+    const fetched = callsTo("GET", /^\/v1\/agents\/[^/]+\/files\//);
+    expect(fetched).toHaveLength(3);
+    for (const c of fetched) expect(c.url.pathname.startsWith(`/v1/agents/${eng.agent_id}/files/`)).toBe(true);
+    expect(r.result.structuredContent.message_ids).toHaveLength(posts.length);
+
+    // A file alone, with no text.
+    const alone = await send("send_message", { channel_id: general, files: [png] });
+    expect(alone.result.isError).toBeUndefined();
+    expect(webhookPosts().at(-1)!.body).toMatchObject({ content: "", username: "Builder" });
+    expect(sent(webhookPosts().at(-1)!)).toEqual([["files[0]", "plot.png", "image/png", 1000]]);
+    // Neither text nor files, a malformed id, or too many.
+    const before = webhookPosts().length;
+    for (const args of [{}, { content: "x", files: ["../etc/passwd"] }, { content: "x", files: [png, csv, png, csv, png] }, { content: "x", files: "fil_1" }]) {
+      expect((await send("send_message", { channel_id: general, ...args })).result.isError, JSON.stringify(args)).toBe(true);
+    }
+    expect(webhookPosts()).toHaveLength(before);
+  });
+
+  it("attaches what fits in Discord's 10 MB a message, and says which file was too big", async () => {
+    const { g, general } = fresh();
+    const eng = await spawn(g, general, "Builder", "engineer");
+    const send = await asAgent(g, eng, "Builder");
+    const a = publishedFile(eng.agent_id!, "a.bin", bytesOf(6 * MiB, 1));
+    const b = publishedFile(eng.agent_id!, "b.bin", bytesOf(6 * MiB, 2));
+    const c = publishedFile(eng.agent_id!, "c.txt", bytesOf(100, 3), "text/plain");
+    expect((await send("send_message", { channel_id: general, content: "results", files: [a, b, c] })).result.isError).toBeUndefined();
+    const post = webhookPosts().at(-1)!;
+    expect(sent(post)).toEqual([["files[0]", "a.bin", "application/octet-stream", 6 * MiB], ["files[1]", "c.txt", "text/plain", 100]]);
+    expect(post.body.content).toBe("results\n*b.bin wasn't attached: it's 6.0 MB, over the 10.0 MB a message here can carry with the other files.*");
+  });
+
+  it("keeps only file ids in a queued post, fetches them when it runs, and waits out a 429 on the multipart post", async () => {
+    const { runInDurableObject } = await import("cloudflare:test");
+    const { g, general } = fresh();
+    const eng = await spawn(g, general, "Builder", "engineer");
+    const file = publishedFile(eng.agent_id!, "out.txt", bytesOf(3000, 5), "text/plain");
+    state.failExecute.push({ status: 429, retry_after: 0.05 });
+    const stored = await runInDurableObject(guild(env, g), async (o, st) => {
+      const job = { kind: "post", agent_id: eng.agent_id, name: "Builder", avatar_url: null, channel_id: general, content: "here it is", depth: 1, files: [file], sent: 0, posted: [] };
+      await (o as unknown as { enqueue(job: unknown, key: string): Promise<void> }).enqueue(job, "files-post");
+      return st.storage.sql.exec<{ payload: string }>("SELECT payload FROM jobs WHERE key = 'files-post'").one().payload;
+    });
+    expect(JSON.parse(stored).files).toEqual([file]);
+    expect(stored.length).toBeLessThan(1000);
+    await until(() => webhookPosts().length === 2);
+    await new Promise((r) => setTimeout(r, 200));
+    const posts = webhookPosts();
+    expect(posts).toHaveLength(2);
+    for (const p of posts) expect(sent(p)).toEqual([["files[0]", "out.txt", "text/plain", 3000]]);
+    expect(posts[1]!.body.content).toBe("here it is");
+    expect(callsTo("GET", `/v1/agents/${eng.agent_id}/files/${file}`)).toHaveLength(2);
+  });
+
+  it("uploads a sandbox agent's attachments to nest once and hands them over with the message; an agent without one is unchanged", async () => {
+    const { g, general } = fresh();
+    const eng = await spawn(g, general, "Builder", "engineer");
+    const scout = await spawn(g, general, "Scout");
+    state.cdn.set("/a/9/notes.txt", new TextEncoder().encode("hello"));
+    const m = message(g, general, {
+      content: "look", mention_roles: [eng.role_id!, scout.role_id!],
+      attachments: [
+        { id: "91", filename: "notes.txt", url: cdn("/a/9/notes.txt"), content_type: "text/plain", size: 5 },
+        { id: "92", filename: "huge.iso", url: cdn("/a/9/huge.iso"), content_type: "application/octet-stream", size: 30 * MiB },
+        { id: "93", filename: "elsewhere.bin", url: "https://evil.test/x.bin", size: 3 },
+      ],
+    });
+    state.messages.set(`${general}/${m.id}`, m);
+    // The first delivery fails after its upload: the retry hands over the same file and uploads nothing again.
+    state.failInbox = 3;
+    expect(await guild(env, g).onMessage(g, m)).toBe(2);
+    const mine = () => inboxPosts(eng.agent_id!).filter((c) => c.body.request_id === `msg:${m.id}`);
+    await until(() => mine().length === 4);
+    const post = mine().at(-1)!;
+    const up = uploads(eng.agent_id!);
+    expect(up).toHaveLength(1);
+    expect(up[0]!.url.searchParams.get("name")).toBe("notes.txt");
+    expect(up[0]!.headers.get("content-type")).toBe("text/plain");
+    expect(up[0]!.headers.get("idempotency-key")).toBe(`discord-attachment/91/${eng.agent_id}`);
+    expect(new TextDecoder().decode(up[0]!.body as Uint8Array)).toBe("hello");
+    const fil = [...state.files.entries()].find(([, f]) => f.agent === eng.agent_id && f.name === "notes.txt")![0];
+    for (const c of mine()) expect(c.body.files).toEqual([fil]);
+    expect(post.body.text).toContain("Attachments: notes.txt");
+    expect(post.body.text).toContain("[file] huge.iso: not put in your sandbox (it's 30.0 MB, over the 25.0 MB a sandbox file can be)");
+    expect(post.body.text).toContain("[file] elsewhere.bin: not put in your sandbox (Discord wouldn't give it: not a Discord attachment)");
+    // Never fetched from anywhere but Discord's CDN.
+    expect(state.calls.some((c) => c.url.host === "evil.test")).toBe(false);
+
+    const plain = await until(() => inboxPosts(scout.agent_id!).find((c) => c.body.request_id === `msg:${m.id}`));
+    expect(plain.body.files).toBeUndefined();
+    expect(plain.body.text).not.toContain("[file]");
+    expect(uploads(scout.agent_id!)).toHaveLength(0);
+  });
+
+  it("retries a delivery whose upload failed for a while, then hands the file over", async () => {
+    const { g, general } = fresh();
+    const eng = await spawn(g, general, "Builder", "engineer");
+    state.cdn.set("/a/8/report.pdf", bytesOf(2048, 9));
+    const m = message(g, general, { content: "", mention_roles: [eng.role_id!], attachments: [{ id: "81", filename: "report.pdf", url: cdn("/a/8/report.pdf"), content_type: "application/pdf", size: 2048 }] });
+    // nest's client tries three times; then the delivery is retried from the outbox.
+    state.failUploads = 3;
+    await guild(env, g).onMessage(g, m);
+    const post = await until(() => inboxPosts(eng.agent_id!).find((c) => c.body.request_id === `msg:${m.id}`));
+    expect(uploads(eng.agent_id!)).toHaveLength(4);
+    const fil = [...state.files.entries()].find(([, f]) => f.agent === eng.agent_id && f.name === "report.pdf")![0];
+    expect(post.body.files).toEqual([fil]);
+    expect(state.files.get(fil)!.type).toBe("application/pdf");
+  });
+
+  it("delivers without files while nest has no files route, and stops trying for a while", async () => {
+    const { g, general } = fresh();
+    const eng = await spawn(g, general, "Builder", "engineer");
+    state.filesRoute = false;
+    state.cdn.set("/a/7/a.txt", new TextEncoder().encode("a"));
+    const send = async () => {
+      const m = message(g, general, { content: "see", mention_roles: [eng.role_id!], attachments: [{ id: String(Math.random()).slice(2), filename: "a.txt", url: cdn("/a/7/a.txt"), content_type: "text/plain", size: 1 }] });
+      await guild(env, g).onMessage(g, m);
+      return until(() => inboxPosts(eng.agent_id!).find((c) => c.body.request_id === `msg:${m.id}`));
+    };
+    const first = await send();
+    expect(first.body.files).toBeUndefined();
+    expect(first.body.text).toContain("Attachments: a.txt");
+    expect(first.body.text).not.toContain("[file]");
+    expect(uploads(eng.agent_id!)).toHaveLength(1);
+    await send();
+    expect(uploads(eng.agent_id!)).toHaveLength(1);
+  });
+
+  it("acknowledges agent.file_published and any new kind of event, and posts nothing for them", async () => {
+    const { g, general } = fresh();
+    const eng = await spawn(g, general, "Builder", "engineer");
+    const published = await nestEvent({ id: `fp-${g}`, type: "agent.file_published", agent: eng.agent_id, file: { id: "fil_1", name: "a.txt", size: 1, sha256: "0".repeat(64) } });
+    expect(published.status).toBe(200);
+    expect(await published.json()).toEqual({ ignored: true });
+    expect((await nestEvent({ id: `new-${g}`, type: "agent.something_new", agent: eng.agent_id })).status).toBe(200);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(webhookPosts()).toHaveLength(0);
   });
 });
 

@@ -143,6 +143,40 @@ export async function fetchAttachment(url: string, max: number, clip = false): P
   return { bytes, clipped };
 }
 
+/** A stream's bytes, or null (the stream cancelled) once it's over `max`. */
+export async function readUpTo(body: ReadableStream<Uint8Array>, max: number): Promise<Uint8Array | null> {
+  const reader = body.getReader();
+  const parts: Uint8Array[] = [];
+  let n = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    n += value.length;
+    if (n > max) {
+      await reader.cancel();
+      return null;
+    }
+    parts.push(value);
+  }
+  const out = new Uint8Array(n);
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+}
+
+/**
+ * A file name fit for a Discord attachment and a line of text: no path, no control characters, nothing
+ * that marks up or mentions (`<>@` and backticks), at most 100 characters.
+ */
+export function safeFilename(name: string): string {
+  const base = name.split(/[\\/]/).pop() ?? "";
+  const clean = base.replace(/[\u0000-\u001f\u007f<>@`|*]/g, "_").trim().slice(0, 100);
+  return clean.replace(/^\.+/, (d) => "_".repeat(d.length)) || "file";
+}
+
 export function toBase64(b: Uint8Array): string {
   let s = "";
   for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000));
