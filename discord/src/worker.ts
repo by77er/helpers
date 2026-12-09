@@ -10,6 +10,7 @@
 // gateway's watchdog in case its alarm chain ever broke.
 
 import { handleApi } from "./api";
+import { audit } from "./audit";
 import { handleAvatar } from "./avatar";
 import { callback, login, logout } from "./auth";
 import { catalogFor } from "./catalog";
@@ -118,6 +119,10 @@ async function admin(request: Request, env: Env, path: string): Promise<Response
       return json({ gateway: await gateway(env).start() });
     case "POST /admin/gateway/stop":
       return json({ gateway: await gateway(env).stop() });
+    case "GET /admin/audit":
+      // Read-only: what nest holds for the app that no server's rows know, and the other way round (src/audit.ts).
+      if (!nest) return json({ error: "NEST_CLIENT_TOKEN must be set" }, 503);
+      return json(await audit(env, nest));
     default:
       return new Response(null, { status: 404 });
   }

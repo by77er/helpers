@@ -1,0 +1,23 @@
+name: discord audit
+
+# Read-only: asks the deployed bot what nest holds for it that no server's rows know (agents, sandboxes), and which
+# rows nest no longer backs (discord/src/audit.ts), and prints the report. Run by hand.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    environment: discord
+    steps:
+      - name: Audit
+        env:
+          ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+          BASE: ${{ vars.PUBLIC_BASE_URL || 'https://discord-nest.bitcru.sh' }}
+        run: |
+          curl -fsS --max-time 60 -H "authorization: Bearer $ADMIN_TOKEN" "$BASE/admin/audit" > audit.json
+          jq . audit.json
+          jq -r '"unknown agents: \(.unknown_agents|length), unknown sandboxes: \(.unknown_sandboxes|length), dormant sandboxes: \(.dormant_sandboxes|length), stale rows: \(.stale_rows|length)"' audit.json >> "$GITHUB_STEP_SUMMARY"

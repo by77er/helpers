@@ -28,6 +28,9 @@ export interface NestConfig {
 
 export type Labels = Record<string, string>;
 
+/** A row of nest's listings: an agent or sandbox id, its labels and when it was made. */
+export type Listed = { id: string; labels: Labels; created_ms: number | null };
+
 /** A file nest stores for an agent (nest: the client API's files): ids are `fil_…`. */
 export interface FileRef {
   id: string;
@@ -119,6 +122,29 @@ export class Nest {
 
   getAgent(agent: string): Promise<AgentView> {
     return this.call("GET", `/v1/agents/${encodeURIComponent(agent)}`);
+  }
+
+  /** Every live agent or sandbox in the app's subtree (`GET /v1/agents`, `/v1/sandboxes`), all pages. */
+  async listLive(kind: "agent" | "sandbox"): Promise<Listed[]> {
+    const plural = kind === "agent" ? "agents" : "sandboxes";
+    const out: Listed[] = [];
+    let cursor: string | null = null;
+    for (let page = 0; page < 100; page++) {
+      const r: { [k: string]: unknown; next_cursor?: string | null } = await this.call("GET", `/v1/${plural}`, undefined, {
+        query: { state: "live", limit: "100", ...(cursor ? { cursor } : {}) },
+      });
+      for (const m of (r[plural] as Record<string, unknown>[] | undefined) ?? []) {
+        out.push({ id: String(m[kind]), labels: (m.labels as Labels | undefined) ?? {}, created_ms: typeof m.created_ms === "number" ? m.created_ms : null });
+      }
+      cursor = r.next_cursor ?? null;
+      if (!cursor) return out;
+    }
+    throw new Error(`more than 100 pages of ${plural}`);
+  }
+
+  /** A sandbox's record: whether it's dormant (no agent attached, no VM up) since when, and its idle TTL. */
+  getSandbox(sandbox: string): Promise<{ sandbox: string; labels?: Labels; dormant_since_ms?: number; idle_ttl_ms?: number; host?: string | null }> {
+    return this.call("GET", `/v1/sandboxes/${encodeURIComponent(sandbox)}`);
   }
 
   /**

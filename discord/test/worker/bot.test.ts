@@ -121,6 +121,46 @@ describe("spawning", () => {
   });
 });
 
+describe("the audit", () => {
+  it("finds what nest holds that no server's rows know, and rows nest no longer backs", async () => {
+    const { g, general } = fresh();
+    const builder = await spawn(g, general, "Builder", "engineer");
+    const scout = await spawn(g, general, "Scout");
+    // An engineer ended the usual way leaves nothing behind: nest destroys its sandbox with it.
+    const temp = await spawn(g, general, "Temp", "engineer");
+    await command(g, general, ADMIN, "end", { name: "temp" });
+    await until(async () => !(await guild(env, g).list(g)).some((a) => a.name === "Temp"));
+    // An agent (with its sandbox) and a dormant sandbox no row knows; Builder's sandbox detached; Scout gone in nest.
+    const labels = (name: string) => ({ app: "discord", guild: g, name });
+    state.sandboxes.set(`sbx_lost${g}`, { sandbox: `sbx_lost${g}`, labels: labels("Ghost"), created_ms: 1 });
+    state.agents.set(`agt_lost${g}`, { agent: `agt_lost${g}`, owner: CLIENT, client: CLIENT, labels: labels("Ghost"), template: "discord/engineer", sandbox: `sbx_lost${g}`, created_ms: 1 });
+    state.sandboxes.set(`sbx_old${g}`, { sandbox: `sbx_old${g}`, labels: labels("Old"), created_ms: 2 });
+    delete state.agents.get(builder.agent_id!)!.sandbox;
+    state.agents.get(scout.agent_id!)!.ended = true;
+    // Several pages of each listing.
+    state.listPage = 2;
+
+    expect((await SELF.fetch(`${BOT}/admin/audit`)).status).toBe(401);
+    const res = await SELF.fetch(`${BOT}/admin/audit`, { headers: { authorization: "Bearer admin-token" } });
+    expect(res.status).toBe(200);
+    const r = (await res.json()) as {
+      unknown_agents: { agent: string; guild: string; name: string }[];
+      unknown_sandboxes: { sandbox: string; guild: string; dormant_since_ms: number | null }[];
+      dormant_sandboxes: { sandbox: string; guild: string; agent_name: string }[];
+      stale_rows: { guild: string; name: string; agent_id: string }[];
+    };
+    const mine = <T extends { guild: string | null }>(xs: T[]) => xs.filter((x) => x.guild === g);
+    expect(mine(r.unknown_agents)).toEqual([{ agent: `agt_lost${g}`, guild: g, name: "Ghost", created_ms: 1 }]);
+    expect(mine(r.unknown_sandboxes).map((x) => [x.sandbox, x.dormant_since_ms])).toEqual([[`sbx_lost${g}`, null], [`sbx_old${g}`, 2]]);
+    expect(mine(r.dormant_sandboxes).map((x) => [x.sandbox, x.agent_name])).toEqual([[builder.sandbox_id, "Builder"]]);
+    expect(mine(r.stale_rows).map((x) => [x.name, x.agent_id])).toEqual([["Scout", scout.agent_id]]);
+    // Temp's agent and sandbox are gone from nest, so it's in none of the lists.
+    const all = JSON.stringify(r);
+    expect(all).not.toContain(temp.agent_id!);
+    expect(all).not.toContain(temp.sandbox_id!);
+  });
+});
+
 describe("an end during a spawn", () => {
   it("ends the nest agent a slow create made after the bot was removed, instead of leaving it running", async () => {
     const { g, general } = fresh();

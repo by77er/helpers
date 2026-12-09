@@ -34,7 +34,11 @@ const next = (p: string) => `${p}${++seq}`;
 
 export const state = {
   calls: [] as Call[],
-  agents: new Map<string, { agent: string; owner: string; client: string; labels: Record<string, string>; template: string; sandbox?: string }>(),
+  agents: new Map<string, { agent: string; owner: string; client: string; labels: Record<string, string>; template: string; sandbox?: string; ended?: boolean; created_ms?: number }>(),
+  /** nest's sandboxes: `ended` once destroyed (an end with `destroy_sandbox`, or a DELETE). */
+  sandboxes: new Map<string, { sandbox: string; labels: Record<string, string>; ended?: boolean; created_ms: number }>(),
+  /** The most rows a page of `GET /v1/agents` or `/v1/sandboxes` holds, whatever `limit` asks. */
+  listPage: 100,
   idem: new Map<string, string>(),
   channels: new Map<string, FakeChannel>(),
   history: new Map<string, unknown[]>(),
@@ -104,6 +108,7 @@ export function reset(): void {
   state.filesRoute = true;
   state.failUploads = 0;
   state.failInbox = 0;
+  state.listPage = 100;
 }
 
 /** A text channel in `guild`; `hidden` denies @everyone the view. */
@@ -149,7 +154,33 @@ async function nest(method: string, url: URL, body: any, headers: Headers): Prom
   if (method === "POST" && p === "/v1/sandboxes") {
     const id = (key && state.idem.get(key)) || next("sbx_");
     if (key) state.idem.set(key, id);
+    if (!state.sandboxes.has(id)) state.sandboxes.set(id, { sandbox: id, labels: body.labels ?? {}, created_ms: Date.now() });
     return json({ sandbox: id, state: "placing" }, 201);
+  }
+  if (method === "GET" && (p === "/v1/agents" || p === "/v1/sandboxes")) {
+    // Live only (the bot asks for nothing else), paged by an index cursor.
+    const kind = p === "/v1/agents" ? "agent" : "sandbox";
+    const live = kind === "agent"
+      ? [...state.agents.values()].filter((a) => !a.ended).map((a) => ({ agent: a.agent, labels: a.labels, created_ms: a.created_ms ?? 0 }))
+      : [...state.sandboxes.values()].filter((x) => !x.ended).map((x) => ({ sandbox: x.sandbox, labels: x.labels, created_ms: x.created_ms }));
+    const from = Number(url.searchParams.get("cursor") ?? 0);
+    const size = Math.min(Number(url.searchParams.get("limit") ?? 100), state.listPage);
+    const end = from + size;
+    return json({ [kind === "agent" ? "agents" : "sandboxes"]: live.slice(from, end), next_cursor: end < live.length ? String(end) : null });
+  }
+  const sm = /^\/v1\/sandboxes\/([^/]+)$/.exec(p);
+  if (sm) {
+    const x = state.sandboxes.get(sm[1]!);
+    if (!x || x.ended) return json({ error: { code: "unknown_sandbox", message: "", retryable: false } }, 404);
+    if (method === "DELETE") {
+      x.ended = true;
+      return json({ sandbox: x.sandbox, destroyed: true });
+    }
+    if (method === "GET") {
+      // Dormant while no live agent is attached (the fake has no VMs).
+      const attached = [...state.agents.values()].some((a) => !a.ended && a.sandbox === x.sandbox);
+      return json({ sandbox: x.sandbox, labels: x.labels, ...(attached ? {} : { dormant_since_ms: x.created_ms }) });
+    }
   }
   if (method === "POST" && p === "/v1/agents") {
     if (state.holdCreates) await state.holdCreates;
@@ -162,8 +193,8 @@ async function nest(method: string, url: URL, body: any, headers: Headers): Prom
     if (/-v\d+$/.test(body.template) && !state.catalog.templates.has(body.template)) return json({ error: { code: "not_found", message: `no template ${body.template}`, retryable: false } }, 404);
     const id = (key && state.idem.get(key)) || next("agt_");
     if (key) state.idem.set(key, id);
-    const a = { agent: id, owner: CLIENT, client: CLIENT, labels: body.labels, template: body.template, ...(body.sandbox ? { sandbox: body.sandbox } : {}) };
-    state.agents.set(id, a);
+    const a = { agent: id, owner: CLIENT, client: CLIENT, labels: body.labels, template: body.template, ...(body.sandbox ? { sandbox: body.sandbox } : {}), created_ms: Date.now() };
+    if (!state.agents.has(id)) state.agents.set(id, a);
     return json({ ...a, state: "starting" }, 201);
   }
   let m = /^\/v1\/agents\/([^/]+)$/.exec(p);
@@ -201,6 +232,13 @@ async function nest(method: string, url: URL, body: any, headers: Headers): Prom
   m = /^\/v1\/agents\/([^/]+)\/(inbox|stop|interrupt|asks\/[^/]+\/answer)$/.exec(p);
   if (method === "POST" && m) {
     if (!state.agents.has(m[1]!)) return json({ error: { code: "unknown_agent", message: "", retryable: false } }, 404);
+    if (m[2] === "stop" && body?.end) {
+      // nest destroys a sandbox the client made once its agent is gone (`destroy_sandbox`).
+      const a = state.agents.get(m[1]!)!;
+      a.ended = true;
+      const x = body.destroy_sandbox && a.sandbox ? state.sandboxes.get(a.sandbox) : undefined;
+      if (x) x.ended = true;
+    }
     if (m[2] === "inbox" && state.failInbox > 0) {
       state.failInbox--;
       return json({ error: { code: "internal", message: "busy", retryable: true } }, 503);

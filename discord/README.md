@@ -205,6 +205,12 @@ Limits: 10 agents per server (`MAX_AGENTS` in `src/guild.ts`), within the nest g
 Admin routes all take `Authorization: Bearer $ADMIN_TOKEN`:
 - `GET /admin/status`: the gateway's state;
 - `POST /admin/gateway/start` and `POST /admin/gateway/stop`: turn the gateway on or off. Start also clears a fatal stop, such as a bad token (close 4004) or disallowed intents (4014).
+- `GET /admin/audit` (read-only): what nest holds for the app that no server's rows know, and the other way round. It lists the app's live agents and sandboxes in nest, reads each sandbox, and compares them with every server's rows:
+  - `unknown_agents`: live in nest, on no row. Nothing ends one, and a sandbox attached to it is never destroyed by its idle TTL: the leak that lasts.
+  - `unknown_sandboxes`: live in nest, on no row. A dormant one goes by its idle TTL.
+  - `dormant_sandboxes`: a row's sandbox with no agent attached and no VM up.
+  - `stale_rows`: a live row whose agent nest doesn't list as live.
+  - The **discord audit** workflow (`.github/workflows/discord-audit.yml`, run by hand) calls it with the environment's admin token and prints the report.
 
 ## Deploy from GitHub
 
