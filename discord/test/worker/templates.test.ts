@@ -38,7 +38,7 @@ const until = <T>(fn: () => T | undefined | false | Promise<T | undefined | fals
 const gcDone = (g: string) =>
   runInDurableObject(guild(env, g), (_o, st) => st.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM jobs WHERE kind = 'gc_templates'").one().n === 0);
 
-type Agent = { name: string; state: string; template: string; template_title: string; template_version: number | null; template_latest: number | null; template_change: string | null };
+type Agent = { name: string; state: string; template: string; template_title: string; template_version: number | null; template_latest: number | null; template_change: string | null; app_behind: boolean };
 type Tpl = { id: string; kind: string; title: string; version: number | null; agents?: number; behind?: number; spec: { connections: { entry: string; ask: boolean }[] } };
 const view = async (g: string, cookie: string) => (await (await get(`/api/guilds/${g}`, cookie)).json()) as { agents: Agent[]; templates: Tpl[] };
 
@@ -120,6 +120,33 @@ describe("a server's own templates", () => {
     // Only the latest version stays in nest once no spawn needs the others.
     await until(() => !state.catalog.templates.has(`discord/g${g}-support-desk-v1`) && !state.catalog.templates.has(`discord/g${g}-support-desk-v2`));
     expect(state.catalog.templates.has(`discord/g${g}-support-desk-v3`)).toBe(true);
+  });
+
+  it("shows agents an app update left behind, and a respawn catches them up", async () => {
+    const { g, general, cookie } = await world();
+    await send("POST", `/api/guilds/${g}/templates`, cookie, { ...SPEC, connections: [] });
+    await send("POST", `/api/guilds/${g}/agents`, cookie, { template: "support-desk", name: "Helper", channel_id: general });
+    await send("POST", `/api/guilds/${g}/agents`, cookie, { template: "scribe", name: "Notes", channel_id: general });
+    const live = () => until(async () => {
+      const agents = (await view(g, cookie)).agents;
+      return agents.length === 2 && agents.every((a) => a.state === "live") && agents;
+    });
+    // Spawned by this code: current.
+    expect((await live()).map((a) => a.app_behind)).toEqual([false, false]);
+    // New instructions by message don't make it behind (its template's versions track those).
+    await send("PUT", `/api/guilds/${g}/templates/support-desk`, cookie, { ...SPEC, instructions: "Answer in #help.", connections: [], base_version: 1 });
+    expect((await send("POST", `/api/guilds/${g}/agents/Helper/update`, cookie)).status).toBe(200);
+    expect((await view(g, cookie)).agents.find((a) => a.name === "Helper")!.app_behind).toBe(false);
+    // One spawned by an older app, and one from before the fingerprint was recorded.
+    await runInDurableObject(guild(env, g), (_o, st) => {
+      st.storage.sql.exec("UPDATE agents SET spawn_fingerprint = 'older' WHERE name = 'Helper'");
+      st.storage.sql.exec("UPDATE agents SET spawn_fingerprint = NULL WHERE name = 'Notes'");
+    });
+    expect((await view(g, cookie)).agents.map((a) => a.app_behind)).toEqual([true, true]);
+    // A respawn records the current app.
+    expect((await send("POST", `/api/guilds/${g}/agents/Helper/respawn`, cookie)).status).toBe(202);
+    await until(async () => (await view(g, cookie)).agents.find((a) => a.name === "Helper" && a.state === "live" && !a.app_behind));
+    expect((await view(g, cookie)).agents.find((a) => a.name === "Notes")!.app_behind).toBe(true);
   });
 
   it("keeps a version in nest while a spawn from it still has to create its agent, even after a newer save", async () => {

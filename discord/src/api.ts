@@ -187,7 +187,7 @@ async function overview(env: Env, g: UserGuild) {
       // What the agent posts with: its own, or the one generated from its server and name.
       avatar: a.avatar_url ?? avatarUrl(env.PUBLIC_BASE_URL, agentAvatarSeed(g.id, a.name)),
       instructions: a.instructions, created_by: a.created_by_name, created_ms: a.created_ms, channel_id: a.reply_channel, home_channel: a.home_channel ?? null, connections: a.connections,
-      template_title: a.template_title, template_version: a.template_version, template_latest: a.template_latest, template_change: a.template_change, template_gone: a.template_gone,
+      template_title: a.template_title, template_version: a.template_version, template_latest: a.template_latest, template_change: a.template_change, template_gone: a.template_gone, app_behind: a.app_behind,
     })),
     connections,
     // The prebuilt templates (read-only starting points), then the server's own at their latest versions.

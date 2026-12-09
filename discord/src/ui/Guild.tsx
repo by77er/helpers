@@ -152,6 +152,7 @@ function AgentRow({ guild, agent: a, view, reload }: { guild: string; agent: Age
           {a.template_version !== null ? ` v${a.template_version}` : ""}
           {behind ? ` (template now v${a.template_latest})` : ""}
           {a.template_gone ? " (template deleted)" : ""}
+          {a.app_behind ? " · spawned before the bot's latest update: respawn for its new tools" : ""}
           {a.hands ? " · own sandbox" : ""}
           {homeName ? ` · home #${homeName}` : ""}
           {channel && channel !== homeName ? ` · last in #${channel}` : ""} · by {a.created_by} · {ago(a.created_ms)}
@@ -198,7 +199,7 @@ function AgentRow({ guild, agent: a, view, reload }: { guild: string; agent: Age
             <span>
               Respawn <strong>{a.name}</strong>
               {a.template_version !== null ? ` from v${a.template_latest ?? a.template_version} of its template` : " with the server's connections as they are now"}? It keeps its name,
-              role, avatar and instructions, but starts a fresh conversation.
+              role, avatar and instructions, but starts a fresh conversation{a.app_behind ? ", with the bot's latest tools" : ""}.
             </span>
             <div className="actions">
               <button type="button" className="button primary" disabled={busy} onClick={() => void act(() => api.respawn(guild, a.name))}>

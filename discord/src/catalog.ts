@@ -99,7 +99,10 @@ export function capability(base: string) {
     mcp: {
       // No `auth`: nest sends no bearer, and the Nest-Identity token is the only credential.
       url: `${base}/mcp`,
-      tools: TOOLS.map((t) => t.name),
+      // No `tools` allowlist: nest gives an agent whatever this server lists, and a tool added later reaches
+      // live agents through nest's relisting. This app writes both the server and the capability, so a list
+      // here would only freeze each agent at the tools of its spawn. The lists below are still copied at spawn:
+      // a read-only tool added later counts as a sink until a respawn, which `when_tainted: "allow"` makes moot.
       read_only: TOOLS.filter((t) => t.readOnly).map((t) => t.name),
       idempotent: TOOLS.filter((t) => t.idempotent).map((t) => t.name),
       // Every agent reads strangers' messages by design, so its session is always tainted; posting to
@@ -298,6 +301,40 @@ export function versionChange(from: TemplateSpec, to: TemplateSpec): "same" | "i
   const shape = (s: TemplateSpec) => JSON.stringify([s.model, s.web, s.tasks, s.timers, s.sandbox, s.connections]);
   if (shape(from) !== shape(to)) return "respawn";
   return from.instructions === to.instructions ? "same" : "instructions";
+}
+
+/**
+ * What a spawn gives an agent from this app's own code, as a short digest: the nest template it spawns from
+ * (the shared prompt, the prebuilt's prompt, the built-ins), its overrides and the Discord capability. nest
+ * copies all of it at spawn, so an agent whose digest differs from what the code gives now runs an older app
+ * and needs a respawn to catch up. A server template's instructions are left out: its versions track them.
+ */
+export function spawnFingerprint(base: string, kind: { template: string; spec: TemplateSpec | null }, connections: string[]): string | null {
+  let tpl: unknown;
+  let overrides: unknown = null;
+  if (kind.spec) {
+    tpl = customTemplate({ ...kind.spec, instructions: "" });
+    overrides = spawnOverrides(kind.spec);
+  } else {
+    const p = prebuilt(kind.template);
+    if (!p) return null;
+    tpl = template(p, connections);
+  }
+  return digest(JSON.stringify([tpl, overrides, capability(base)]));
+}
+
+/** A 53-bit hash (cyrb53) as hex: enough to tell versions apart, not a security measure. */
+function digest(text: string): string {
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 2654435761);
+    h2 = Math.imul(h2 ^ c, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16);
 }
 
 export function catalogFor(base: string): { capabilities: Record<string, unknown>; templates: Record<string, unknown> } {

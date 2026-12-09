@@ -7,7 +7,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { agentAvatarSeed, avatarUrl } from "./avatar";
 import {
-  connectionBody, connectionCapability, AUTHORIZE_PARAM_KEYS, AUTHORIZE_PARAM_VALUE, connectionClientSecret, connectionSecret, OAUTH_SCOPE, customTemplate, guildTemplateName, PREBUILT, prebuilt, readTemplateSpec, spawnOverrides, template, templateId, templateName,
+  connectionBody, connectionCapability, AUTHORIZE_PARAM_KEYS, AUTHORIZE_PARAM_VALUE, connectionClientSecret, connectionSecret, OAUTH_SCOPE, customTemplate, guildTemplateName, PREBUILT, prebuilt, readTemplateSpec, spawnFingerprint, spawnOverrides, template, templateId, templateName,
   type TemplateSpec, versionChange, versionTemplateName,
 } from "./catalog";
 import {
@@ -71,6 +71,8 @@ export type AgentRow = {
   connections: string | null;
   /** For a server template: the version it was spawned from (null: a prebuilt). */
   template_version: number | null;
+  /** What the app's code gave it at spawn (`spawnFingerprint`); null: spawned before it was recorded. */
+  spawn_fingerprint: string | null;
 };
 
 /** A server's own template; its versions are in `template_versions`. `deleted`: no new spawns, kept for its agents. */
@@ -112,7 +114,7 @@ export type ConnectionView = Omit<ConnectionRow, "state" | "scopes" | "own_clien
 export const MAX_CONNECTIONS = 8;
 
 /** An agent as the dashboard shows it: the guild's record and nest's state of it. */
-export type AgentOverview = Omit<AgentRow, "spawn_key" | "sandbox_id" | "depth" | "spawn_template" | "connections"> & {
+export type AgentOverview = Omit<AgentRow, "spawn_key" | "sandbox_id" | "depth" | "spawn_template" | "connections" | "spawn_fingerprint"> & {
   nest_state: string | null;
   hands: boolean;
   /** The connections it was spawned with (entries). */
@@ -123,6 +125,8 @@ export type AgentOverview = Omit<AgentRow, "spawn_key" | "sandbox_id" | "depth" 
   template_latest: number | null;
   template_change: "same" | "instructions" | "respawn" | null;
   template_gone: boolean;
+  /** Spawned by an older version of the app (its tools or prompt have changed since): a respawn catches it up. */
+  app_behind: boolean;
 };
 
 type ChannelRow = {
@@ -257,6 +261,9 @@ export class GuildDO extends DurableObject<Env> {
     if (!cols.includes("template_version")) this.sql.exec("ALTER TABLE agents ADD COLUMN template_version INTEGER");
     // Added with home channels: a channel whose every message (from a person) reaches the agent.
     if (!cols.includes("home_channel")) this.sql.exec("ALTER TABLE agents ADD COLUMN home_channel TEXT");
+    // Added when the Discord tools stopped being an allowlist: what the app's code gave an agent at spawn, so the
+    // dashboard can show which agents an app update left behind (nest copies tools and prompts at spawn).
+    if (!cols.includes("spawn_fingerprint")) this.sql.exec("ALTER TABLE agents ADD COLUMN spawn_fingerprint TEXT");
     // Added with a connection's own OAuth client (Google's MCP servers need one): its scopes, and whether it has one.
     const connCols = this.sql.exec<{ name: string }>("PRAGMA table_info(connections)").toArray().map((c) => c.name);
     if (!connCols.includes("scopes")) this.sql.exec("ALTER TABLE connections ADD COLUMN scopes TEXT");
@@ -563,7 +570,8 @@ export class GuildDO extends DurableObject<Env> {
         if (conns.length) await nest.putCatalog("templates", tpl, template(prebuilt(row.template)!, conns));
       }
       if (!current()) return;
-      this.sql.exec("UPDATE agents SET spawn_template = ?, connections = ? WHERE spawn_key = ?", tpl, JSON.stringify(conns), key);
+      const fingerprint = spawnFingerprint(this.env.PUBLIC_BASE_URL, { template: row.template, spec: kind.spec }, conns);
+      this.sql.exec("UPDATE agents SET spawn_template = ?, connections = ?, spawn_fingerprint = ? WHERE spawn_key = ?", tpl, JSON.stringify(conns), fingerprint, key);
       row = current()!;
     }
     if (!row.agent_id) {
@@ -683,14 +691,18 @@ export class GuildDO extends DurableObject<Env> {
             // shown as unknown
           }
         }
-        const { spawn_key: _k, sandbox_id: _s, depth: _d, spawn_template: _t, connections, ...rest } = r;
+        const { spawn_key: _k, sandbox_id: _s, depth: _d, spawn_template: _t, connections, spawn_fingerprint, ...rest } = r;
         const kind = this.kindOf(r);
         const latest = this.latestChange(r);
+        const conns = connections ? (JSON.parse(connections) as string[]) : [];
+        const now = kind ? spawnFingerprint(this.env.PUBLIC_BASE_URL, { template: r.template, spec: kind.spec }, conns) : null;
         return {
-          ...rest, nest_state, hands: !!kind?.hands, connections: connections ? (JSON.parse(connections) as string[]) : [],
+          ...rest, nest_state, hands: !!kind?.hands, connections: conns,
           template_title: kind?.title ?? r.template, template_latest: latest?.version ?? null, template_change: latest?.change ?? null,
           // A server template that was deleted: no respawn from it.
           template_gone: !!r.template_version && !latest,
+          // Only once it exists in nest: a spawn still choosing its template records the current app.
+          app_behind: !!r.agent_id && now !== null && spawn_fingerprint !== now,
         };
       }),
     );

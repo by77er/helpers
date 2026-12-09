@@ -34,6 +34,8 @@ export interface Agent {
   template_change: "same" | "instructions" | "respawn" | null;
   /** Its server template was deleted: it can't be respawned from it. */
   template_gone: boolean;
+  /** Spawned by an older version of the bot, whose tools or prompt have changed since: a respawn catches it up. */
+  app_behind: boolean;
 }
 
 export interface Connection {

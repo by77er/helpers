@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { COMMON_PROMPT, commonPrompt, customTemplate, prebuiltSpec, readTemplateSpec, spawnOverrides, template, templateId, versionChange, type TemplateSpec } from "../../src/catalog";
+import { capability, COMMON_PROMPT, commonPrompt, customTemplate, prebuiltSpec, readTemplateSpec, spawnFingerprint, spawnOverrides, template, templateId, versionChange, type TemplateSpec } from "../../src/catalog";
 
 const base: TemplateSpec = { title: "Desk", description: "", instructions: "Help.", model: "default", web: true, tasks: true, timers: true, sandbox: false, connections: [] };
 
@@ -60,5 +60,29 @@ describe("server templates", () => {
     const pre = prebuiltSpec("scribe")!;
     expect(customTemplate(pre).launch.builtin_tools).toEqual(template({ title: "", description: "", prompt: "", hands: false }).launch.builtin_tools);
     expect(prebuiltSpec("nope")).toBeNull();
+  });
+
+  it("give the Discord tools without an allowlist, so a tool added later reaches live agents", () => {
+    const mcp = capability("https://bot.test").mcp as Record<string, unknown>;
+    expect(mcp).not.toHaveProperty("tools");
+    expect(mcp.read_only).toContain("open_attachments");
+  });
+
+  it("fingerprint what the app's code gives a spawn, leaving out what template versions track", () => {
+    const B = "https://bot.test";
+    const fp = (spec: TemplateSpec) => spawnFingerprint(B, { template: "desk", spec }, []);
+    // The same inputs, the same digest; a server template's instructions don't count (its versions track them).
+    expect(fp(base)).toBe(fp({ ...base }));
+    expect(fp({ ...base, instructions: "Other." })).toBe(fp(base));
+    // What an agent would notice does.
+    expect(fp({ ...base, sandbox: true })).not.toBe(fp(base));
+    expect(fp({ ...base, connections: [{ entry: "ca", ask: true }] })).not.toBe(fp({ ...base, connections: [{ entry: "ca", ask: false }] }));
+    // So does the capability (another server URL stands in for any change to it).
+    expect(spawnFingerprint("https://other.test", { template: "desk", spec: base }, [])).not.toBe(fp(base));
+    // A prebuilt: its own template, with the connections it was given.
+    const scribe = spawnFingerprint(B, { template: "scribe", spec: null }, []);
+    expect(scribe).toMatch(/^[0-9a-f]+$/);
+    expect(spawnFingerprint(B, { template: "scribe", spec: null }, ["ca"])).not.toBe(scribe);
+    expect(spawnFingerprint(B, { template: "nope", spec: null }, [])).toBeNull();
   });
 });
