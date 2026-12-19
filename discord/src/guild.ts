@@ -108,7 +108,7 @@ type ActionRow = {
 /** The roles and members a server change acts on: its approver must rank above them all (`outranks`). */
 type Touches = { roles?: string[]; members?: string[] };
 /** A template an agent proposed (`create_template`), until someone with Manage Server decides. */
-type ProposalRow = { id: string; agent_name: string; agent_id: string; spec: string; channel_id: string; state: "pending" | "deciding" | "approved" | "denied" | "failed"; template_id: string | null; ms: number };
+type ProposalRow = { id: string; agent_name: string; agent_id: string; spec: string; channel_id: string; state: "pending" | "deciding" | "approved" | "denied" | "failed"; template_id: string | null; ms: number; post: string };
 
 /** A server's own template; its versions are in `template_versions`. `deleted`: no new spawns, kept for its agents. */
 export type TemplateRow = { id: string; state: "active" | "deleted"; current: number; created_by: string; created_ms: number };
@@ -330,6 +330,9 @@ export class GuildDO extends DurableObject<Env> {
         id TEXT PRIMARY KEY, agent_name TEXT NOT NULL, agent_id TEXT NOT NULL, spec TEXT NOT NULL, channel_id TEXT NOT NULL,
         state TEXT NOT NULL, template_id TEXT, ms INTEGER NOT NULL);
     `);
+    // Added with approving only the post as the bot wrote it: a proposal's posted text ('' for one posted before).
+    const propCols = this.sql.exec<{ name: string }>("PRAGMA table_info(proposals)").toArray().map((c) => c.name);
+    if (!propCols.includes("post")) this.sql.exec("ALTER TABLE proposals ADD COLUMN post TEXT NOT NULL DEFAULT ''");
     // Added with report_problem: what agents said is broken, once per agent and text, for the dashboard.
     this.sql.exec(`CREATE TABLE IF NOT EXISTS problems (
       id INTEGER PRIMARY KEY, agent TEXT NOT NULL, text TEXT NOT NULL, count INTEGER NOT NULL, first_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL,
@@ -405,8 +408,13 @@ export class GuildDO extends DurableObject<Env> {
   // ---- the outbox ----
 
   private async enqueue(job: Job, key: string | null = null, delayMs = 0): Promise<void> {
+    await this.enqueueAll([[job, key]], delayMs);
+  }
+
+  /** Jobs that go together, inserted in one synchronous step (no await between them), then the alarm armed. */
+  private async enqueueAll(jobs: [Job, string | null][], delayMs = 0): Promise<void> {
     const due = Date.now() + delayMs;
-    this.sql.exec("INSERT INTO jobs (key, kind, payload, due_ms) VALUES (?, ?, ?, ?) ON CONFLICT (key) DO NOTHING", key, job.kind, JSON.stringify(job), due);
+    for (const [job, key] of jobs) this.sql.exec("INSERT INTO jobs (key, kind, payload, due_ms) VALUES (?, ?, ?, ?) ON CONFLICT (key) DO NOTHING", key, job.kind, JSON.stringify(job), due);
     const alarm = await this.ctx.storage.getAlarm();
     if (alarm === null || alarm > due) await this.ctx.storage.setAlarm(due);
   }
@@ -522,8 +530,10 @@ export class GuildDO extends DurableObject<Env> {
       if (!a) return;
       const why = String(e instanceof Error ? e.message : e).slice(0, 300);
       this.sql.exec("UPDATE actions SET state = 'failed' WHERE id = ?", a.id);
-      await this.enqueue({ kind: "followup", interaction: job.interaction, content: withVerdict(job.content, `Approved by <@${job.user.id}>, but it failed: ${why}`), components: [] });
-      await this.enqueue({ kind: "note", agent_id: a.agent_id, text: `${job.user.username} approved your ${a.tool}, but it failed: ${why}`, from: senderLabel(job.user.username), request_id: `acted:${a.id}` });
+      await this.enqueueAll([
+        [{ kind: "followup", interaction: job.interaction, content: withVerdict(job.content, `Approved by <@${job.user.id}>, but it failed: ${why}`), components: [] }, null],
+        [{ kind: "note", agent_id: a.agent_id, text: `${job.user.username} approved your ${a.tool}, but it failed: ${why}`, from: senderLabel(job.user.username), request_id: `acted:${a.id}` }, null],
+      ]);
       return;
     }
     if (job.kind === "decide_template") {
@@ -962,10 +972,11 @@ export class GuildDO extends DurableObject<Env> {
     if (p.state !== "pending") return { error: p.state === "deciding" ? "someone is answering that proposal right now" : `that proposal was already ${p.state}` };
     if (!(BigInt(user.permissions || "0") & (PERM.MANAGE_GUILD | PERM.ADMINISTRATOR))) return { error: "only someone with Manage Server can approve or deny a template" };
     // As for a server change: approved only from the message as the bot posted it.
-    if (approve && content !== this.proposalPost(p.agent_name, JSON.parse(p.spec) as TemplateSpec)) return { error: "that message doesn't read as the bot posted it: ask an admin to look at the proposal again" };
+    if (approve && !p.post) return { error: "that proposal was posted before an update and can't be checked: the agent can propose it again" };
+    if (approve && content !== p.post) return { error: "that message doesn't read as the bot posted it: ask an admin to look at the proposal again" };
     // In this synchronous step: a second click finds it taken.
     this.sql.exec("UPDATE proposals SET state = 'deciding' WHERE id = ?", id);
-    await this.enqueue({ kind: "decide_template", proposal: id, approve, user: { id: user.id, username: user.username }, interaction, content }, `decide:${id}`);
+    await this.enqueue({ kind: "decide_template", proposal: id, approve, user: { id: user.id, username: user.username }, interaction, content: p.post || content }, `decide:${id}`);
     return { ok: true };
   }
 
@@ -999,12 +1010,14 @@ export class GuildDO extends DurableObject<Env> {
         note = `${by} approved the template you proposed, "${spec.title}", but it couldn't be added: ${r.error}.`;
       } else {
         this.sql.exec("UPDATE proposals SET state = 'approved', template_id = ? WHERE id = ?", r.id, p.id);
-        verdict = `✅ Approved by <@${job.user.id}>: spawn from **${spec.title}** (\`${r.id}\`)`;
+        verdict = `✅ Approved by <@${job.user.id}>: spawn from ${quoted(spec.title)} (\`${r.id}\`)`;
         note = `${by} approved the template you proposed, "${spec.title}" (id ${r.id}). Spawn agents from it with spawn_agent.`;
       }
     }
-    await this.enqueue({ kind: "followup", interaction: job.interaction, content: withVerdict(job.content, verdict), components: [] });
-    await this.enqueue({ kind: "note", agent_id: p.agent_id, text: note, from: senderLabel(by), request_id: `decided:${p.id}` });
+    await this.enqueueAll([
+      [{ kind: "followup", interaction: job.interaction, content: withVerdict(job.content, verdict), components: [] }, null],
+      [{ kind: "note", agent_id: p.agent_id, text: note, from: senderLabel(by), request_id: `decided:${p.id}` }, null],
+    ]);
   }
 
   /** The approval post for a proposed template: everything it would give an agent, whole (within one message). */
@@ -1012,7 +1025,7 @@ export class GuildDO extends DurableObject<Env> {
     const tools = ["Discord", spec.web && "web", spec.tasks && "task list", spec.timers && "timers", spec.sandbox && "own sandbox", spec.server && "manages the server", spec.spawning && "spawns agents and proposes templates"]
       .filter(Boolean).join(", ");
     return [
-      `🧩 **${agent}** proposes a new template, **${spec.title}**${spec.description ? `: ${spec.description}` : ""}`,
+      oneLine(`🧩 ${bold(agent)} proposes a new template, ${quoted(spec.title)}${spec.description ? `: ${quoted(spec.description)}` : ""}`),
       `Model: ${spec.model}${spec.effort ? ` · Effort: ${spec.effort}` : ""} · Tools: ${tools}`,
       "Instructions:",
       "```",
@@ -1056,7 +1069,7 @@ export class GuildDO extends DurableObject<Env> {
     if (!admin && !spawner) return { error: approve ? "only an administrator can approve this" : `only an administrator, or whoever spawned ${a.agent_name}, can deny this` };
     // In this synchronous step: a second click finds it taken.
     this.sql.exec("UPDATE actions SET state = 'running' WHERE id = ?", id);
-    await this.enqueue({ kind: "run_action", action: id, approve, user: { id: user.id, username: user.username }, interaction, content, at: Date.now() }, `act:${id}`);
+    await this.enqueue({ kind: "run_action", action: id, approve, user: { id: user.id, username: user.username }, interaction, content: a.post || content, at: Date.now() }, `act:${id}`);
     return { ok: true };
   }
 
@@ -1137,8 +1150,10 @@ export class GuildDO extends DurableObject<Env> {
         note = `${by} approved your ${a.tool}; it's done.${result ? ` Result: ${result}` : ""}`;
       }
     }
-    await this.enqueue({ kind: "followup", interaction: job.interaction, content: withVerdict(job.content, verdict), components: [] });
-    if (note) await this.enqueue({ kind: "note", agent_id: a.agent_id, text: note, from: senderLabel(by), request_id: `acted:${a.id}` });
+    await this.enqueueAll([
+      [{ kind: "followup", interaction: job.interaction, content: withVerdict(job.content, verdict), components: [] }, null],
+      ...(note ? [[{ kind: "note", agent_id: a.agent_id, text: note, from: senderLabel(by), request_id: `acted:${a.id}` }, null] as [Job, null]] : []),
+    ]);
   }
 
   /**
@@ -1169,7 +1184,7 @@ export class GuildDO extends DurableObject<Env> {
       id, row.agent_id, row.name, tool, JSON.stringify(args), channel, Date.now(), shown, JSON.stringify(touches),
     );
     const components = [{ type: 1, components: [{ type: 2, style: 3, label: "Approve", custom_id: `act:y:${id}` }, { type: 2, style: 4, label: "Deny", custom_id: `act:n:${id}` }] }];
-    const content = [`🛡️ **${row.name}** asks to ${shown}`, `An administrator can approve it; they or <@${row.created_by}> can deny it.`].join("\n");
+    const content = [`🛡️ ${bold(row.name)} asks to ${shown}`, `An administrator can approve it${row.created_by ? `; they or <@${row.created_by}> can deny it` : ""}.`].join("\n");
     this.sql.exec("UPDATE actions SET post = ? WHERE id = ?", content, id);
     await this.enqueuePost(row, channel, content, MAX_HOPS + 1, `action:${id}`, { notice: true, components });
     return { result: { pending: true, request: id, note: `Posted in <#${channel}> for an administrator to approve; you'll get a message with the result.` } };
@@ -2069,6 +2084,8 @@ export class GuildDO extends DurableObject<Env> {
         username: p.name,
         avatar_url: p.avatar_url ?? avatarUrl(this.env.PUBLIC_BASE_URL, agentAvatarSeed(this.guildId(), p.name)),
         allowed_mentions: p.notice ? { parse: [] } : allowedMentions(text, roles),
+        // The bot's own posts show no link previews: an approval shows only the text it stored.
+        ...(p.notice ? { flags: SUPPRESS_EMBEDS } : {}),
         ...(p.components && last ? { components: p.components } : {}),
       };
       let m: Message;
@@ -2594,9 +2611,11 @@ export class GuildDO extends DurableObject<Env> {
           const cat = ch.type === CHANNEL.CATEGORY ? " (only channels made in it later: those in it now keep their own permissions)" : "";
           const warn = before === then ? "" : then ? `⚠️ makes <#${id}> visible to everyone${cat}. ` : `makes <#${id}> private${cat}. `;
           // A private channel's overwrites aren't told where the post goes (wherever the agent was last talked to).
-          const now = !(await this.isPublic(ch)) ? "not shown (a private channel)" : cur ? show(cur.allow, cur.deny) : "nothing of its own";
-          const [a2, d2] = [keep(cur?.allow, allow.bits), keep(cur?.deny, deny.bits)];
-          return ask(`set what ${who} may do in <#${id}>: ${warn}Now: ${now}. After: ${a2 === "0" && d2 === "0" ? "nothing of its own (its overwrite is removed)" : `${show(a2, d2)} (the whole overwrite)`}.`);
+          const open = await this.isPublic(ch);
+          const now = !open ? "not shown (a private channel)" : cur ? show(cur.allow, cur.deny) : "nothing of its own";
+          // A private channel's bits the app can't name (which the run keeps) aren't counted either.
+          const [a2, d2] = open ? [keep(cur?.allow, allow.bits), keep(cur?.deny, deny.bits)] : [allow.bits, deny.bits];
+          return ask(`set what ${who} may do in <#${id}>: ${warn}Now: ${now}. After: ${a2 === "0" && d2 === "0" ? "nothing of its own (its overwrite is removed)" : `${show(a2, d2)} (the whole overwrite${open ? "" : ", keeping any permissions the app can't name"})`}.`);
         }
         const was = (JSON.parse(ch.overwrites) as { id: string; allow: string; deny: string }[]).find((o) => o.id === target);
         try {
@@ -3048,7 +3067,9 @@ export class GuildDO extends DurableObject<Env> {
             ],
           },
         ];
-        await this.enqueuePost(row, channel, this.proposalPost(row.name, spec), MAX_HOPS + 1, `proposal:${id}`, { notice: true, components });
+        const post = this.proposalPost(row.name, spec);
+        this.sql.exec("UPDATE proposals SET post = ? WHERE id = ?", post, id);
+        await this.enqueuePost(row, channel, post, MAX_HOPS + 1, `proposal:${id}`, { notice: true, components });
         return { result: { pending: true, proposal: id, note: `Posted in <#${channel}> for someone with Manage Server to approve; you'll get a message with the decision.` } };
       }
       default:
@@ -3169,14 +3190,23 @@ const SERVER_ONLY = [
   "manage_guild_expressions", "moderate_members", "create_guild_expressions", "view_creator_monetization_analytics",
 ].reduce((b, k) => b | (1n << BigInt(PERMISSION_BITS[k]!)), 0n);
 
+/** A message flag: no link previews or embeds shown. */
+const SUPPRESS_EMBEDS = 1 << 2;
+
 /** Every bit this app has a name for. */
 const NAMED_BITS = Object.values(PERMISSION_BITS).reduce((b, i) => b | (1n << BigInt(i)), 0n);
 
-/** Text an agent wrote, in an approval post: quoted, with Discord's markdown shown as typed. */
+/**
+ * Text an agent or a member wrote, in an approval post: an inline code span, where Discord shows markdown, mentions
+ * and links as typed. Its backticks become a lookalike, so the text can't close the span and read as the bot's words.
+ */
 function quoted(v: unknown): string {
-  const t = typeof v === "string" ? v : JSON.stringify(v);
-  return typeof v === "string" ? `"${t.replace(/[\\*_~`|>[\]()<@"]/g, (c) => `\\${c}`)}"` : t;
+  const t = (typeof v === "string" ? v : JSON.stringify(v) ?? String(v)).replace(/`/g, "ˋ");
+  return t.trim() ? `\`${t}\`` : "(nothing)";
 }
+
+/** A name in bold in a notice: its markdown shown as typed, so it can't end the bold and go on as the bot's words. */
+const bold = (name: string) => `**${name.replace(/[\\*_~`|>[\]()<@:]/g, (c) => `\\${c}`)}**`;
 
 /** A message with an approval's verdict under it, within Discord's 2,000 characters. */
 const withVerdict = (content: string, verdict: string) => {
@@ -3185,7 +3215,12 @@ const withVerdict = (content: string, verdict: string) => {
 };
 
 /** An approval post's text: one line, so nothing an agent wrote can look like the bot's own line or a verdict. */
-const oneLine = (what: string) => what.replace(/[\p{Cf}\u2800\u3164\u115F\u1160\uFFA0]/gu, "").replace(/\s+/g, " ").trim();
+const oneLine = (what: string) =>
+  what
+    .replace(/[\p{Cf}\u2800\u3164\u115F\u1160\uFFA0\u034F\u17B4\u17B5\u180B-\u180F\uFE00-\uFE0D\u{E0100}-\u{E01EF}]/gu, "")
+    .replace(/(\p{Mn}{2})\p{Mn}+/gu, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
 
 /** A time an agent gave, as Discord takes it (ISO 8601 with a zone), or null. */
 function isoTime(v: unknown): string | null {
