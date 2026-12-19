@@ -135,7 +135,7 @@ export const SERVER_TOOLS: ToolDef[] = [
   {
     name: "edit_channel",
     description:
-      "Change a channel, category or thread: rename it, set its topic, slowmode or age restriction, move it to another category (or none, with category_id null); for a thread, archive, unarchive, lock or unlock it. Locking, unlocking, unarchiving, slowmode and age restriction are a moderator's: posted for an administrator to approve, on any channel. The rest happens at once on a channel agents made; on a person's, only archiving a public thread (or when it archives itself) does, and anything else is posted for approval.",
+      "Change a channel, category or thread: rename it, set its topic, slowmode or age restriction, move it to another category (or none, with category_id null); for a thread, archive, unarchive, lock or unlock it. Locking, unlocking, unarchiving, slowmode and age restriction are a moderator's: posted for an administrator to approve, on any channel. So does moving a channel into a private category. The rest happens at once on a channel agents made; on a person's, only archiving a public thread (or when it archives itself) does, and anything else is posted for approval.",
     inputSchema: obj(
       {
         channel_id: snowflake("The channel, category or thread."),
@@ -271,7 +271,7 @@ export const SERVER_TOOLS: ToolDef[] = [
   // ---- invites and events ----
   {
     name: "create_invite",
-    description: "An invite link to a channel of the server. One to a private channel, or lasting more than 24 hours: posted for an administrator to approve.",
+    description: "An invite link to a channel of the server. One to a private channel, one where members may not make invites, or lasting more than 24 hours: posted for an administrator to approve.",
     inputSchema: obj(
       {
         channel_id: snowflake("The channel people land in."),

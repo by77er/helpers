@@ -103,7 +103,7 @@ export type AgentRow = {
  */
 type ActionRow = {
   id: string; agent_id: string; agent_name: string; tool: string; args: string; channel_id: string;
-  state: "pending" | "running" | "done" | "denied" | "failed"; ms: number; shown: string; checked: number; touches: string;
+  state: "pending" | "running" | "done" | "denied" | "failed"; ms: number; shown: string; checked: number; touches: string; post: string;
 };
 /** The roles and members a server change acts on: its approver must rank above them all (`outranks`). */
 type Touches = { roles?: string[]; members?: string[] };
@@ -339,7 +339,7 @@ export class GuildDO extends DurableObject<Env> {
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS actions (
         id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, agent_name TEXT NOT NULL, tool TEXT NOT NULL, args TEXT NOT NULL, channel_id TEXT NOT NULL,
-        state TEXT NOT NULL, ms INTEGER NOT NULL, shown TEXT NOT NULL DEFAULT '', checked INTEGER NOT NULL DEFAULT 0, touches TEXT NOT NULL DEFAULT '{}');
+        state TEXT NOT NULL, ms INTEGER NOT NULL, shown TEXT NOT NULL DEFAULT '', checked INTEGER NOT NULL DEFAULT 0, touches TEXT NOT NULL DEFAULT '{}', post TEXT NOT NULL DEFAULT '');
       CREATE TABLE IF NOT EXISTS made_roles (role_id TEXT PRIMARY KEY, agent TEXT NOT NULL, ms INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS made_events (event_id TEXT PRIMARY KEY, agent TEXT NOT NULL, ms INTEGER NOT NULL);
     `);
@@ -961,6 +961,8 @@ export class GuildDO extends DurableObject<Env> {
     }
     if (p.state !== "pending") return { error: p.state === "deciding" ? "someone is answering that proposal right now" : `that proposal was already ${p.state}` };
     if (!(BigInt(user.permissions || "0") & (PERM.MANAGE_GUILD | PERM.ADMINISTRATOR))) return { error: "only someone with Manage Server can approve or deny a template" };
+    // As for a server change: approved only from the message as the bot posted it.
+    if (approve && content !== this.proposalPost(p.agent_name, JSON.parse(p.spec) as TemplateSpec)) return { error: "that message doesn't read as the bot posted it: ask an admin to look at the proposal again" };
     // In this synchronous step: a second click finds it taken.
     this.sql.exec("UPDATE proposals SET state = 'deciding' WHERE id = ?", id);
     await this.enqueue({ kind: "decide_template", proposal: id, approve, user: { id: user.id, username: user.username }, interaction, content }, `decide:${id}`);
@@ -1038,6 +1040,9 @@ export class GuildDO extends DurableObject<Env> {
       if (below) return { error: below };
     }
     const a = this.sql.exec<ActionRow>("SELECT * FROM actions WHERE id = ?", id).toArray()[0];
+    // The button's message must read as the bot posted it: whoever can manage the channel's webhooks can edit a
+    // webhook's message (its buttons stay) or post another with the same button.
+    if (approve && a && content !== a.post) return { error: "that message doesn't read as the bot posted it: ask an admin to look at the request again" };
     if (a?.state === "running" && !this.sql.exec("SELECT 1 FROM jobs WHERE key = ?", `act:${id}`).toArray().length) {
       this.sql.exec("UPDATE actions SET state = 'pending', checked = 0 WHERE id = ?", id);
       a.state = "pending";
@@ -1165,6 +1170,7 @@ export class GuildDO extends DurableObject<Env> {
     );
     const components = [{ type: 1, components: [{ type: 2, style: 3, label: "Approve", custom_id: `act:y:${id}` }, { type: 2, style: 4, label: "Deny", custom_id: `act:n:${id}` }] }];
     const content = [`🛡️ **${row.name}** asks to ${shown}`, `An administrator can approve it; they or <@${row.created_by}> can deny it.`].join("\n");
+    this.sql.exec("UPDATE actions SET post = ? WHERE id = ?", content, id);
     await this.enqueuePost(row, channel, content, MAX_HOPS + 1, `action:${id}`, { notice: true, components });
     return { result: { pending: true, request: id, note: `Posted in <#${channel}> for an administrator to approve; you'll get a message with the result.` } };
   }
@@ -2454,7 +2460,8 @@ export class GuildDO extends DurableObject<Env> {
         // when it archives itself) goes at once.
         const made = !!this.sql.exec("SELECT 1 FROM made_channels WHERE channel_id = ?", id).toArray().length;
         // Moving into a private category also waits: Discord shows a category to whoever sees a channel in it.
-        const intoPrivate = typeof args.category_id === "string" && !(await this.channelIsPublic(args.category_id));
+        const into = snowflake("category_id");
+        const intoPrivate = !!into && !(await this.channelIsPublic(into));
         const moderation = args.locked !== undefined || args.slowmode_s !== undefined || args.nsfw !== undefined || args.archived === false || intoPrivate;
         const light = Object.keys(args).every((k) => k === "channel_id" || k === "auto_archive_minutes" || (k === "archived" && args.archived === true));
         const open = !moderation && (made || (light && (await this.isPublic(ch))));
@@ -2568,6 +2575,8 @@ export class GuildDO extends DurableObject<Env> {
           const bad = this.roleProblem(await this.discord().guildRoles(this.guildId()), target, { everyone: true });
           if (bad) return { error: bad };
         }
+        // Bits this app has no name for stay as they are, as set_role_permissions keeps them.
+        const keep = (b: string | undefined, named: string) => ((BigInt(b ?? "0") & ~NAMED_BITS) | BigInt(named)).toString();
         if (hold()) {
           const who = kind === 1 ? `<@${target}>` : target === this.guildId() ? "@everyone" : `<@&${target}>`;
           const cur = (JSON.parse(ch.overwrites) as { id: string; allow: string; deny: string }[]).find((o) => o.id === target);
@@ -2586,11 +2595,10 @@ export class GuildDO extends DurableObject<Env> {
           const warn = before === then ? "" : then ? `⚠️ makes <#${id}> visible to everyone${cat}. ` : `makes <#${id}> private${cat}. `;
           // A private channel's overwrites aren't told where the post goes (wherever the agent was last talked to).
           const now = !(await this.isPublic(ch)) ? "not shown (a private channel)" : cur ? show(cur.allow, cur.deny) : "nothing of its own";
-          return ask(`set what ${who} may do in <#${id}>: ${warn}Now: ${now}. After: ${allow.bits === "0" && deny.bits === "0" ? "nothing of its own (its overwrite is removed)" : `${show(allow.bits, deny.bits)} (the whole overwrite)`}.`);
+          const [a2, d2] = [keep(cur?.allow, allow.bits), keep(cur?.deny, deny.bits)];
+          return ask(`set what ${who} may do in <#${id}>: ${warn}Now: ${now}. After: ${a2 === "0" && d2 === "0" ? "nothing of its own (its overwrite is removed)" : `${show(a2, d2)} (the whole overwrite)`}.`);
         }
-        // Bits this app has no name for stay as they are, as set_role_permissions keeps them.
         const was = (JSON.parse(ch.overwrites) as { id: string; allow: string; deny: string }[]).find((o) => o.id === target);
-        const keep = (b: string | undefined, named: string) => ((BigInt(b ?? "0") & ~NAMED_BITS) | BigInt(named)).toString();
         try {
           await this.discord().setOverwrite(id, target, kind, keep(was?.allow, allow.bits), keep(was?.deny, deny.bits), `set by agent ${row.name}`);
         } catch (e) {
@@ -2856,7 +2864,11 @@ export class GuildDO extends DurableObject<Env> {
         const uses = args.max_uses ?? 0;
         if (typeof hours !== "number" || !Number.isInteger(hours) || hours < 0 || hours > 168) return { error: "max_age_hours is 0-168" };
         if (typeof uses !== "number" || !Number.isInteger(uses) || uses < 0 || uses > 100) return { error: "max_uses is 0-100" };
-        if (hold(hours === 0 || hours > 24 || !(await this.isPublic(ch)))) {
+        // Where members may not make invites themselves, an agent's waits too.
+        const ev = (JSON.parse(ch.overwrites) as { id: string; allow: string; deny: string }[]).find((o) => o.id === this.guildId());
+        const inviteBit = 1n << BigInt(PERMISSION_BITS.create_instant_invite!);
+        const membersMay = !!((((await this.everyonePerms()) & ~BigInt(ev?.deny ?? "0")) | BigInt(ev?.allow ?? "0")) & inviteBit);
+        if (hold(hours === 0 || hours > 24 || !membersMay || !(await this.isPublic(ch)))) {
           return ask(`make an invite to <#${channel}> that ${hours === 0 ? "never expires" : `lasts ${hours} hours`}${uses ? `, for ${uses} uses` : ", for any number of people"}.`);
         }
         const inv = await this.discord().createInvite(channel, { max_age: hours * 3600, max_uses: uses, unique: true }, `made by agent ${row.name}`);
