@@ -132,6 +132,9 @@ export function reset(): void {
   state.failManage = 0;
   state.loseDeletes = 0;
   state.everyone.clear();
+  state.roles.clear();
+  state.members.clear();
+  state.events.clear();
   state.bans.clear();
   state.gateway.length = 0;
   state.filesRoute = true;
@@ -380,7 +383,9 @@ async function discord(method: string, url: URL, body: any, headers: Headers): P
   if ((m = /^\/guilds\/(\d+)\/channels$/.exec(p)) && method === "POST") {
     const refused = manage();
     if (refused) return refused;
-    const c: FakeChannel = { id: next("6"), type: body.type, guild_id: m[1]!, name: body.type === 0 ? String(body.name).toLowerCase().replace(/\s+/g, "-") : body.name, ...(body.parent_id ? { parent_id: body.parent_id } : {}), topic: body.topic ?? null, permission_overwrites: [] };
+    const c: FakeChannel = { id: next("6"), type: body.type, guild_id: m[1]!, name: body.type === 0 ? String(body.name).toLowerCase().replace(/\s+/g, "-") : body.name, ...(body.parent_id ? { parent_id: body.parent_id } : {}), topic: body.topic ?? null,
+      // Made in a category without overwrites of its own: Discord copies the category's.
+      permission_overwrites: body.permission_overwrites ?? (body.parent_id ? [...(state.channels.get(body.parent_id)?.permission_overwrites ?? [])] : []) };
     state.channels.set(c.id, c);
     return json(c, 201);
   }

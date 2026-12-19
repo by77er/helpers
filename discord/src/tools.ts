@@ -162,7 +162,7 @@ export const SERVER_TOOLS: ToolDef[] = [
   {
     name: "set_permissions",
     description:
-      "Set what a role or member may do in a channel or category (its permission overwrite): allow and deny take permission names like view_channel, send_messages, read_message_history, manage_messages, connect, speak. Both empty removes the overwrite. To make a channel private, deny view_channel to @everyone (the server's id is its role id) and allow it to who should see it. A category's overwrites apply to channels moved into it later, not to the ones already there. Server-wide permissions (kick_members, ban_members, administrator, manage_guild, moderate_members, …) aren't per channel. Posted for an administrator to approve: answers at once, and you get a message with the result.",
+      "Set what a role or member may do in a channel or category (its permission overwrite): allow and deny take permission names like view_channel, send_messages, read_message_history, manage_messages, connect, speak. Both empty removes the overwrite. To make a channel private, deny view_channel to @everyone (the server's id is its role id) and allow it to who should see it. A category's overwrites reach channels made in it later; channels already in it, or moved into it, keep their own. Server-wide permissions (kick_members, ban_members, administrator, manage_guild, moderate_members, …) aren't per channel. Posted for an administrator to approve: answers at once, and you get a message with the result.",
     inputSchema: obj(
       {
         channel_id: snowflake("The channel or category."),

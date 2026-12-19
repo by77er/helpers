@@ -1030,7 +1030,7 @@ export class GuildDO extends DurableObject<Env> {
     this.bind(guildId);
     const a = this.sql.exec<ActionRow>("SELECT * FROM actions WHERE id = ?", id).toArray()[0];
     if (a?.state === "running" && !this.sql.exec("SELECT 1 FROM jobs WHERE key = ?", `act:${id}`).toArray().length) {
-      this.sql.exec("UPDATE actions SET state = 'pending' WHERE id = ?", id);
+      this.sql.exec("UPDATE actions SET state = 'pending', checked = 0 WHERE id = ?", id);
       a.state = "pending";
     }
     if (!a || (a.state === "pending" && a.ms < Date.now() - ACTION_MS)) return { error: "that request has expired (they last a day): the agent can ask again" };
@@ -1542,6 +1542,7 @@ export class GuildDO extends DurableObject<Env> {
   roleDeleted(guildId: string, roleId: string): void {
     this.bind(guildId);
     this.sql.exec("UPDATE agents SET role_id = NULL WHERE role_id = ?", roleId);
+    this.sql.exec("DELETE FROM made_roles WHERE role_id = ?", roleId);
   }
 
   /**
@@ -2470,7 +2471,7 @@ export class GuildDO extends DurableObject<Env> {
         }
         if (!Object.keys(body).length) return { error: "nothing to change: give a name, topic, category_id, slowmode_s, nsfw, or a thread's archived, locked or auto_archive_minutes" };
         if (hold(!open)) {
-          const changes = Object.entries(body).map(([k, v]) => `${k} → ${v === null ? "none" : quoted(v)}`).join(", ");
+          const changes = Object.entries(body).map(([k, v]) => `${k} → ${v === null ? "none" : k === "parent_id" ? `<#${v}>` : quoted(v)}`).join(", ");
           return ask(`change ${(await this.isPublic(ch)) ? "" : "the private channel "}<#${id}>: ${changes}.`);
         }
         try {
@@ -2536,10 +2537,13 @@ export class GuildDO extends DurableObject<Env> {
           const show = (a: string, d: string) =>
             [a !== "0" && `allow ${permissionNames(a).join(", ")}`, d !== "0" && `deny ${permissionNames(d).join(", ")}`].filter(Boolean).join("; ") || "nothing of its own";
           // The overwrite is replaced whole, so the post says what it is and what it becomes, and what that means.
-          const view = 1n << BigInt(PERMISSION_BITS.view_channel!);
-          const hiddenNow = !!cur && (BigInt(cur.deny) & view) !== 0n;
-          const hiddenAfter = (BigInt(deny.bits) & view) !== 0n;
-          const warn = target === this.guildId() && hiddenNow !== hiddenAfter ? (hiddenNow ? `⚠️ makes <#${id}> visible to everyone. ` : `makes <#${id}> private. `) : "";
+          const overwrites = JSON.parse(ch.overwrites) as { id: string; type: number; allow: string; deny: string }[];
+          const after = [...overwrites.filter((o) => o.id !== target), ...(allow.bits === "0" && deny.bits === "0" ? [] : [{ id: target, type: kind, allow: allow.bits, deny: deny.bits }])];
+          const everyone = await this.everyonePerms();
+          const seen = (o: typeof overwrites) => everyoneCanView(this.guildId(), everyone, { id, type: ch.type, permission_overwrites: o });
+          const [before, then] = [seen(overwrites), seen(after)];
+          const cat = ch.type === CHANNEL.CATEGORY ? " (only channels made in it later: those in it now keep their own permissions)" : "";
+          const warn = before === then ? "" : then ? `⚠️ makes <#${id}> visible to everyone${cat}. ` : `makes <#${id}> private${cat}. `;
           return ask(`set what ${who} may do in <#${id}>: ${warn}Now: ${cur ? show(cur.allow, cur.deny) : "nothing of its own"}. After: ${allow.bits === "0" && deny.bits === "0" ? "nothing of its own (its overwrite is removed)" : `${show(allow.bits, deny.bits)} (the whole overwrite)`}.`);
         }
         try {
@@ -2615,8 +2619,15 @@ export class GuildDO extends DurableObject<Env> {
         }
         try {
           if (!editing) {
-            const made = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM made_roles").one().n;
-            if (made >= MAX_MADE_ROLES) return { error: `agents have made ${MAX_MADE_ROLES} roles here already: delete one first` };
+            const count = () => this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM made_roles").one().n;
+            if (count() >= MAX_MADE_ROLES) {
+              // At the limit: forget the ones deleted while the gateway wasn't listening.
+              const live = new Set((await this.discord().guildRoles(this.guildId())).map((r) => r.id));
+              for (const { role_id } of this.sql.exec<{ role_id: string }>("SELECT role_id FROM made_roles").toArray()) {
+                if (!live.has(role_id)) this.sql.exec("DELETE FROM made_roles WHERE role_id = ?", role_id);
+              }
+            }
+            if (count() >= MAX_MADE_ROLES) return { error: `agents have made ${MAX_MADE_ROLES} roles here already: delete one first` };
             const r = await this.discord().newRole(this.guildId(), { name: body.name as string, permissions: "0", ...body }, `made by agent ${row.name}`);
             this.sql.exec("INSERT OR REPLACE INTO made_roles (role_id, agent, ms) VALUES (?, ?, ?)", r.id, row.name, Date.now());
             return { result: { role_id: r.id, name: r.name, mention: `<@&${r.id}>` } };
@@ -3040,8 +3051,10 @@ export class GuildDO extends DurableObject<Env> {
       const names = permissionNames(r.permissions);
       const server = names.includes("administrator") ? "⚠️ administrator" : names.length ? `permissions: ${names.join(", ")}` : "";
       const here = channels.flatMap((c) => {
-        const o = c.permission_overwrites?.find((x) => x.id === r.id && x.type === 0 && x.allow !== "0");
-        return o ? [`in <#${c.id}>: ${permissionNames(o.allow).join(", ")}`] : [];
+        const o = c.permission_overwrites?.find((x) => x.id === r.id && x.type === 0 && (x.allow !== "0" || x.deny !== "0"));
+        if (!o) return [];
+        const parts = [o.allow !== "0" && permissionNames(o.allow).join(", "), o.deny !== "0" && `denies ${permissionNames(o.deny).join(", ")}`].filter(Boolean);
+        return [`in <#${c.id}>: ${parts.join("; ")}`];
       });
       return [server, ...here].filter(Boolean).join("; ") || "no permissions";
     };
@@ -3100,7 +3113,7 @@ const NAMED_BITS = Object.values(PERMISSION_BITS).reduce((b, i) => b | (1n << Bi
 /** Text an agent wrote, in an approval post: quoted, with Discord's markdown shown as typed. */
 function quoted(v: unknown): string {
   const t = typeof v === "string" ? v : JSON.stringify(v);
-  return typeof v === "string" ? `"${t.replace(/[\\*_~`|>[\]()<@]/g, (c) => `\\${c}`)}"` : t;
+  return typeof v === "string" ? `"${t.replace(/[\\*_~`|>[\]()<@"]/g, (c) => `\\${c}`)}"` : t;
 }
 
 /** A message with an approval's verdict under it, within Discord's 2,000 characters. */
@@ -3110,7 +3123,7 @@ const withVerdict = (content: string, verdict: string) => {
 };
 
 /** An approval post's text: one line, so nothing an agent wrote can look like the bot's own line or a verdict. */
-const oneLine = (what: string) => what.replace(/\s+/g, " ").trim();
+const oneLine = (what: string) => what.replace(/[\p{Cf}\u2800\u3164\u115F\u1160\uFFA0]/gu, "").replace(/\s+/g, " ").trim();
 
 /** A time an agent gave, as Discord takes it (ISO 8601 with a zone), or null. */
 function isoTime(v: unknown): string | null {
