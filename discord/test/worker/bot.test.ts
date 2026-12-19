@@ -700,10 +700,16 @@ describe("asks", () => {
     expect(buttons.map((b) => b.custom_id)).toEqual([`ask:y:${row.agent_id}:ask_1`, `ask:n:${row.agent_id}:ask_1`]);
 
     const click = (who: ReturnType<typeof member>, id: string) =>
-      interact({ type: 3, id: "x", token: "t", application_id: APP_ID, guild_id: g, channel_id: general, member: who, data: { custom_id: id }, message: { content: post.body.content } });
+      interact({ type: 3, id: "x", token: "t", application_id: APP_ID, guild_id: g, channel_id: general, member: who, data: { custom_id: id }, message: { content: post.body.content, components: post.body.components } });
     const denied = (await (await click(BOB, buttons[0]!.custom_id)).json()) as { type: number; data: { content: string } };
     expect(denied.type).toBe(4);
     expect(denied.data.content).toMatch(/Manage Server/);
+    expect(callsTo("POST", /\/asks\/ask_1\/answer$/)).toHaveLength(0);
+
+    // A post whose buttons were rewired (Deny sending approve) isn't answered from.
+    const swapped = [{ type: 1, components: [{ type: 2, style: 4, label: "Deny", custom_id: buttons[0]!.custom_id }, { type: 2, style: 3, label: "Approve", custom_id: buttons[1]!.custom_id }] }];
+    const rewired = await interact({ type: 3, id: "x", token: "t0", application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: buttons[0]!.custom_id }, message: { content: post.body.content, components: swapped } });
+    expect(((await rewired.json()) as { data: { content: string } }).data.content).toMatch(/buttons aren't as the bot posted them/);
     expect(callsTo("POST", /\/asks\/ask_1\/answer$/)).toHaveLength(0);
 
     // Acknowledged at once (Discord's 3 s), answered from the outbox, then the message is edited.

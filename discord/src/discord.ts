@@ -4,6 +4,22 @@
 
 export const API = "https://discord.com/api/v10";
 
+/** An approval post's Approve and Deny buttons, for `<prefix>:y|n:<id>`. */
+export const approvalButtons = (prefix: string, id: string) => [
+  { type: 1, components: [{ type: 2, style: 3, label: "Approve", custom_id: `${prefix}:y:${id}` }, { type: 2, style: 4, label: "Deny", custom_id: `${prefix}:n:${id}` }] },
+];
+
+/**
+ * A message's buttons as people see and click them (kind, colour, label, emoji, link, disabled, and what a click
+ * sends), to compare with what the bot posted: someone who can edit a webhook's post could rewire Deny to approve.
+ */
+export function buttonFace(rows: unknown): string {
+  const list = (v: unknown) => (Array.isArray(v) ? (v as Record<string, unknown>[]) : []);
+  return JSON.stringify(
+    list(rows).map((r) => [r.type, list(r.components).map((c) => [c.type, c.style, c.label ?? null, c.emoji ?? null, c.url ?? null, !!c.disabled, c.custom_id ?? null])]),
+  );
+}
+
 export class DiscordError extends Error {
   constructor(
     readonly status: number,

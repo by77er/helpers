@@ -3,7 +3,7 @@
 // command answers at once, deferred, and the job edits that answer when it's done.
 // https://discord.com/developers/docs/interactions/receiving-and-responding
 
-import { verifyInteraction } from "./discord";
+import { buttonFace, verifyInteraction } from "./discord";
 import { type Env, guild } from "./env";
 
 const T = { PING: 1, COMMAND: 2, COMPONENT: 3, AUTOCOMPLETE: 4 } as const;
@@ -28,7 +28,7 @@ export interface Interaction {
   member?: { user: { id: string; username: string }; permissions: string; roles?: string[] };
   user?: { id: string; username: string };
   data?: { name?: string; options?: Option[]; custom_id?: string };
-  message?: { content?: string; embeds?: unknown[]; attachments?: unknown[] };
+  message?: { content?: string; embeds?: unknown[]; attachments?: unknown[]; components?: unknown[] };
 }
 
 const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
@@ -68,23 +68,24 @@ export async function interaction(i: Interaction, env: Env): Promise<Response> {
     // (an embed, a file) was added to it, so an edited approval post can't be approved.
     const extra = (i.message?.embeds?.length ?? 0) + (i.message?.attachments?.length ?? 0);
     const shown = extra ? `${i.message?.content ?? ""}\n[and ${extra} embed(s) or file(s)]` : i.message?.content ?? "";
+    const buttons = buttonFace(i.message?.components);
     // An agent's proposed template: the template is made from the guild's outbox, which then edits the message.
     const t = /^tpl:([yn]):(p[0-9a-f]{1,32})$/.exec(i.data?.custom_id ?? "");
     if (t) {
-      const r = await g.answerProposal(i.guild_id, t[2]!, t[1] === "y", { id: user.id, username: user.username, permissions: i.member.permissions }, { app: i.application_id, token: i.token }, shown);
+      const r = await g.answerProposal(i.guild_id, t[2]!, t[1] === "y", { id: user.id, username: user.username, permissions: i.member.permissions }, { app: i.application_id, token: i.token }, shown, buttons);
       return "error" in r ? reply(r.error) : json({ type: R.DEFERRED_UPDATE });
     }
     // A server change an agent asked for: made from the guild's outbox, which then edits the message.
     const act = /^act:([yn]):(a[0-9a-f]{1,32})$/.exec(i.data?.custom_id ?? "");
     if (act) {
       const who = { id: user.id, username: user.username, permissions: i.member.permissions, roles: i.member.roles ?? [] };
-      const r = await g.answerAction(i.guild_id, act[2]!, act[1] === "y", who, { app: i.application_id, token: i.token }, shown);
+      const r = await g.answerAction(i.guild_id, act[2]!, act[1] === "y", who, { app: i.application_id, token: i.token }, shown, buttons);
       return "error" in r ? reply(r.error) : json({ type: R.DEFERRED_UPDATE });
     }
     const m = /^ask:([yn]):(agt_[A-Za-z0-9]+):(.+)$/.exec(i.data?.custom_id ?? "");
     if (!m) return reply("That button isn't one of mine any more.");
     const approve = m[1] === "y";
-    const r = await g.answerAsk(i.guild_id, m[2]!, m[3]!, approve, { id: user.id, permissions: i.member.permissions }, { app: i.application_id, token: i.token }, i.message?.content ?? "");
+    const r = await g.answerAsk(i.guild_id, m[2]!, m[3]!, approve, { id: user.id, permissions: i.member.permissions }, { app: i.application_id, token: i.token }, i.message?.content ?? "", buttons);
     if ("error" in r) return reply(r.error);
     // Acknowledged now; the answer goes to nest from the guild's outbox, which then edits the message.
     return json({ type: R.DEFERRED_UPDATE });

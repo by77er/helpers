@@ -86,6 +86,8 @@ export const state = {
   failTemplatePuts: 0,
   /** While set, nest holds every agent create until it resolves (a slow nest). */
   holdCreates: null as Promise<void> | null,
+  /** While set, awaited before `GET /channels/<id>` answers (to act while the bot is between its awaits). */
+  onChannelGet: null as (() => Promise<void>) | null,
   /** Discord's CDN: attachment bytes by path (`https://cdn.discordapp.com<path>`). */
   cdn: new Map<string, Uint8Array>(),
   /** Messages `GET /channels/<c>/messages/<id>` answers, by `<c>/<id>`. */
@@ -138,6 +140,7 @@ export function reset(): void {
   state.roles.clear();
   state.members.clear();
   state.events.clear();
+  state.onChannelGet = null;
   state.bans.clear();
   state.gateway.length = 0;
   state.filesRoute = true;
@@ -360,6 +363,7 @@ async function discord(method: string, url: URL, body: any, headers: Headers): P
     return u ? json(u.guilds) : json({ code: 0, message: "401: Unauthorized" }, 401);
   }
   if ((m = /^\/channels\/(\d+)$/.exec(p)) && method === "GET") {
+    if (state.onChannelGet) await state.onChannelGet();
     const c = state.channels.get(m[1]!);
     return c ? json(c) : json({ code: 10003, message: "Unknown Channel" }, 404);
   }
