@@ -135,7 +135,7 @@ export const SERVER_TOOLS: ToolDef[] = [
   {
     name: "edit_channel",
     description:
-      "Change a channel, category or thread: rename it, set its topic, slowmode or age restriction, move it to another category (or none, with category_id null); for a thread, archive, unarchive, lock or unlock it. On a channel agents didn't make, only a public one's topic, or archiving or locking a thread, happen at once; anything else is posted for an administrator to approve.",
+      "Change a channel, category or thread: rename it, set its topic, slowmode or age restriction, move it to another category (or none, with category_id null); for a thread, archive, unarchive, lock or unlock it. Locking, unlocking, unarchiving, slowmode and age restriction are a moderator's: posted for an administrator to approve, on any channel. The rest happens at once on a channel agents made; on a person's, only archiving a public thread (or when it archives itself) does, and anything else is posted for approval.",
     inputSchema: obj(
       {
         channel_id: snowflake("The channel, category or thread."),
@@ -305,7 +305,7 @@ export const SERVER_TOOLS: ToolDef[] = [
   },
   {
     name: "edit_event",
-    description: "Change a scheduled event's name, description, start or end.",
+    description: "Change a scheduled event's name, description, start or end. One agents didn't schedule: posted for an administrator to approve.",
     inputSchema: obj(
       {
         event_id: snowflake("The event."),

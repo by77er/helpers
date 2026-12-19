@@ -53,6 +53,8 @@ export const state = {
   refuseManage: false,
   /** Server-management writes to fail (503) before they succeed again: Discord down for a while. */
   failManage: 0,
+  /** Channel deletes Discord does but whose answer is lost (503) before they answer again. */
+  loseDeletes: 0,
   /** Each server's roles besides @everyone. */
   roles: new Map<string, { id: string; name: string; permissions: string; color?: number; hoist?: boolean; mentionable?: boolean; managed?: boolean; position: number }[]>(),
   /** @everyone's permissions by server, where a test changed them (else view_channel). */
@@ -128,6 +130,7 @@ export function reset(): void {
   state.refusePins = false;
   state.refuseManage = false;
   state.failManage = 0;
+  state.loseDeletes = 0;
   state.everyone.clear();
   state.bans.clear();
   state.gateway.length = 0;
@@ -363,6 +366,7 @@ async function discord(method: string, url: URL, body: any, headers: Headers): P
     if (refused) return refused;
     if (method === "DELETE") {
       state.channels.delete(c.id);
+      if (state.loseDeletes > 0 && state.loseDeletes--) return json({ message: "Service Unavailable" }, 503);
       return json(c);
     }
     const { archived, locked, auto_archive_duration, rate_limit_per_user: _r, ...rest } = body;

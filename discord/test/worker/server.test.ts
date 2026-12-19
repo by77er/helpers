@@ -124,19 +124,22 @@ describe("managing the server", () => {
     const cat = await call("create_channel", { name: "Agents", kind: "category" });
     expect(state.channels.get(cat.result.structuredContent.channel_id)!.type).toBe(4);
 
-    const edited = await call("edit_channel", { channel_id: id, name: "launch", category_id: null, slowmode_s: 30, nsfw: false });
+    // One agents made: its name, topic and category at once; a moderator's settings wait for an admin even here.
+    const edited = await call("edit_channel", { channel_id: id, name: "launch", category_id: null, topic: "go" });
     expect(edited.result.isError).toBeUndefined();
-    expect(callsTo("PATCH", `/api/v10/channels/${id}`)[0]!.body).toEqual({ name: "launch", parent_id: null, rate_limit_per_user: 30, nsfw: false });
+    expect(callsTo("PATCH", `/api/v10/channels/${id}`)[0]!.body).toEqual({ name: "launch", parent_id: null, topic: "go" });
+    const slow = await decide(g, general, await call("edit_channel", { channel_id: id, slowmode_s: 30, nsfw: false }));
+    expect(slow.post.body.content).toContain(`asks to change <#${id}>: rate_limit_per_user → 30, nsfw → false.`);
+    expect(callsTo("PATCH", `/api/v10/channels/${id}`)[1]!.body).toEqual({ rate_limit_per_user: 30, nsfw: false });
     expect((await call("edit_channel", { channel_id: id, archived: true })).result.content[0]!.text).toBe("only a thread is archived");
     expect((await call("edit_channel", { channel_id: id })).result.content[0]!.text).toMatch(/^nothing to change/);
 
-    // A person's public channel: its topic at once, anything else (a rename, slowmode, age restriction) waits for an admin.
-    expect((await call("edit_channel", { channel_id: general, topic: "everything" })).result.isError).toBeUndefined();
-    expect(state.channels.get(general)!.topic).toBe("everything");
-    for (const change of [{ name: "rules" }, { slowmode_s: 0 }, { nsfw: false }, { topic: "x", name: "y" }]) {
+    // A person's channel: every change waits for an admin.
+    for (const change of [{ topic: "everything" }, { name: "rules" }, { slowmode_s: 0 }, { nsfw: false }]) {
       expect((await decide(g, general, await call("edit_channel", { channel_id: general, ...change }), ADMIN, false)).verdict).toMatch(/Denied/);
     }
-    expect(state.channels.get(general)!.name).toBe("general");
+    expect(state.channels.get(general)).toMatchObject({ name: "general" });
+    expect(state.channels.get(general)!.topic).toBeUndefined();
     const held = await call("edit_channel", { channel_id: secret, topic: "shh" });
     expect(callsTo("PATCH", `/api/v10/channels/${secret}`)).toEqual([]);
     const ok = await decide(g, general, held);
@@ -193,18 +196,20 @@ describe("managing the server", () => {
       { id: thread, name: "Launch prep", channel_id: general, agent_made: true },
       { id: `${g}7`, name: "bob's thread", channel_id: general, agent_made: false },
     ]);
-    // Anyone's thread is archived and locked at once; undoing a lock someone set waits for an admin.
-    expect((await call("edit_channel", { channel_id: `${g}7`, archived: true, locked: true })).result.isError).toBeUndefined();
+    // Anyone's public thread is archived at once; locking, unlocking and unarchiving are moderators' and wait.
+    expect((await call("edit_channel", { channel_id: `${g}7`, archived: true, auto_archive_minutes: 60 })).result.isError).toBeUndefined();
+    expect(state.channels.get(`${g}7`)!.thread_metadata).toMatchObject({ archived: true });
+    await decide(g, general, await call("edit_channel", { channel_id: `${g}7`, locked: true }));
     expect(state.channels.get(`${g}7`)!.thread_metadata).toMatchObject({ archived: true, locked: true });
     const unlock = await call("edit_channel", { channel_id: `${g}7`, archived: false, locked: false });
     expect(state.channels.get(`${g}7`)!.thread_metadata).toMatchObject({ archived: true, locked: true });
     expect((await decide(g, general, unlock)).post.body.content).toContain(`asks to change <#${g}7>: archived → false, locked → false.`);
     expect(state.channels.get(`${g}7`)!.thread_metadata).toMatchObject({ archived: false, locked: false });
-    expect((await call("edit_channel", { channel_id: `${g}7`, locked: true })).result.isError).toBeUndefined();
-    expect((await call("edit_channel", { channel_id: `${g}7`, locked: false })).result.structuredContent).toMatchObject({ pending: true });
-    // One agents made, at once.
-    expect((await call("edit_channel", { channel_id: thread, locked: true })).result.isError).toBeUndefined();
-    expect((await call("edit_channel", { channel_id: thread, locked: false })).result.isError).toBeUndefined();
+    // Even one agents made.
+    for (const change of [{ locked: true }, { locked: false }, { archived: false }]) {
+      expect((await call("edit_channel", { channel_id: thread, ...change })).result.structuredContent).toMatchObject({ pending: true });
+    }
+    expect((await call("edit_channel", { channel_id: thread, name: "Launch", archived: true })).result.isError).toBeUndefined();
     expect((await call("edit_channel", { channel_id: thread, topic: "x" })).result.content[0]!.text).toMatch(/only a text, announcement or forum channel has a topic/);
     expect((await call("set_permissions", { channel_id: thread, target_id: g, deny: ["view_channel"] })).result.content[0]!.text).toMatch(/a thread has its channel's permissions/);
   });
@@ -219,10 +224,10 @@ describe("managing the server", () => {
     const asked = await call("set_permissions", { channel_id: room.id, target_id: g, deny: ["View_Channel"] });
     expect(state.channels.get(room.id)!.permission_overwrites).toEqual([]);
     const r = await decide(g, general, asked);
-    expect(r.post.body.content).toContain(`asks to set what @everyone may do in <#${room.id}>: deny view_channel.`);
+    expect(r.post.body.content).toContain(`asks to set what @everyone may do in <#${room.id}>: makes <#${room.id}> private. Now: nothing of its own. After: deny view_channel (the whole overwrite).`);
     expect(result(r.note)).toMatchObject({ ok: true, deny: ["view_channel"], allow: [], removed: false });
     const t = await decide(g, general, await call("set_permissions", { channel_id: room.id, target_id: team, allow: ["view_channel", "send_messages"] }));
-    expect(t.post.body.content).toContain(`<@&${team}> may do in <#${room.id}>: allow view_channel, send_messages.`);
+    expect(t.post.body.content).toContain(`<@&${team}> may do in <#${room.id}>: Now: nothing of its own. After: allow view_channel, send_messages (the whole overwrite).`);
     expect(state.channels.get(room.id)!.permission_overwrites).toEqual([
       { id: g, type: 0, allow: "0", deny: String(1 << 10) },
       { id: team, type: 0, allow: String((1 << 10) | (1 << 11)), deny: "0" },
@@ -233,7 +238,7 @@ describe("managing the server", () => {
     expect(state.channels.get(room.id)!.permission_overwrites!.at(-1)).toMatchObject({ id: "123", type: 1 });
     // Both empty: the overwrite goes.
     const rm = await decide(g, general, await call("set_permissions", { channel_id: room.id, target_id: "123", target: "member" }));
-    expect(rm.post.body.content).toContain("remove its overwrite");
+    expect(rm.post.body.content).toContain("After: nothing of its own (its overwrite is removed).");
     expect(result(rm.note)).toMatchObject({ removed: true });
     expect(state.channels.get(room.id)!.permission_overwrites!.map((o) => o.id)).toEqual([g, team]);
 
@@ -344,14 +349,13 @@ describe("managing the server", () => {
     expect(callsTo("PUT", `/api/v10/guilds/${g}/bans/43`)[0]!.body).toEqual({ delete_message_seconds: 86400 });
     expect(state.bans.has(`${g}/43`)).toBe(true);
     await decide(g, general, await call("moderate_member", { user_id: "43", action: "unban", reason: "appeal" }));
-    // Checked again when it runs: what was true when it was asked may not be now.
+    // Not banned (any more): what was asked holds.
     const again = await decide(g, general, await call("moderate_member", { user_id: "43", action: "unban", reason: "again" }));
-    expect(again.verdict).toMatch(/Approved by <@7>, but it failed: they aren't banned$/);
-    expect(again.note).toBe("alice approved your moderate_member, but it failed: they aren't banned");
+    expect(result(again.note)).toEqual({ ok: true, note: "they weren't banned any more" });
 
     state.messages.set(`${general}/77`, { id: "77", channel_id: general, content: "spam", author: { id: "42", username: "dana" } });
     const d = await decide(g, general, await call("delete_message", { channel_id: general, message_id: "77", reason: "spam" }));
-    expect(d.post.body.content).toContain(`asks to delete https://discord.com/channels/${g}/${general}/77. Reason: "spam"`);
+    expect(d.post.body.content).toContain(`asks to delete https://discord.com/channels/${g}/${general}/77 (<@42>: "spam"). Reason: "spam"`);
     expect(result(d.note)).toEqual({ ok: true });
     expect(state.messages.has(`${general}/77`)).toBe(false);
 
@@ -388,7 +392,7 @@ describe("managing the server", () => {
     expect((await call("edit_event", { event_id: "9990001", name: "x" })).result.content[0]!.text).toBe("there's no such event");
     expect((await call("cancel_event", { event_id: "9990001" })).result.content[0]!.text).toBe("there's no such event");
     const c = await decide(g, general, await call("cancel_event", { event_id: meetup.event_id }));
-    expect(c.post.body.content).toContain("asks to cancel the event **Picnic** (");
+    expect(c.post.body.content).toContain("asks to cancel the event \"Picnic\" (");
     expect(result(c.note)).toEqual({ ok: true });
     expect(state.events.has(meetup.event_id)).toBe(false);
   });
@@ -482,6 +486,68 @@ describe("managing the server", () => {
     expect(result((await decide(g, general, again)).note)).toEqual({ ok: true, note: "they weren't a member any more" });
   });
 
+  it("runs only what the admin read: a change since it was asked is refused, to ask again", async () => {
+    const { g, general, secret } = fresh();
+    const row = await spawn(g, general, "Scout");
+    const call = as(g, row, "Scout", "/mcp/server");
+    state.members.set(`${g}/42`, { user: { id: "42", username: "dana" }, roles: [], joined_at: "2026-01-02T00:00:00.000Z" });
+    const room = channel(g, `${g}8`, "planning");
+
+    // An overwrite is replaced whole: the post says what it is now, what it becomes, and that a private channel opens.
+    const open = await call("set_permissions", { channel_id: secret, target_id: g, deny: ["send_messages"] });
+    const shown = await until(() => webhookPosts().find((c) => c.body.content?.includes(`in <#${secret}>`)));
+    expect(shown.body.content).toContain(`⚠️ makes <#${secret}> visible to everyone. Now: deny view_channel. After: deny send_messages (the whole overwrite).`);
+    expect(open.result.structuredContent).toMatchObject({ pending: true });
+
+    // A role that grants nothing when asked, given administrator before the approval: not given.
+    const crew = (await call("create_role", { name: "Crew" })).result.structuredContent.role_id as string;
+    const give = await call("set_member_roles", { user_id: "42", add: [crew] });
+    state.roles.get(g)!.find((r) => r.id === crew)!.permissions = "8";
+    const refused = await decide(g, general, give);
+    expect(refused.verdict).toContain(`but it failed: it changed since it was asked; ask again (it would now give <@42> <@&${crew}> (⚠️ administrator).)`);
+    expect(state.members.get(`${g}/42`)!.roles).toEqual([]);
+
+    // A channel's overwrites a person changed meanwhile (read afresh, not from the bot's cache): not replaced.
+    const set = await call("set_permissions", { channel_id: room.id, target_id: crew, allow: ["view_channel"] });
+    state.channels.get(room.id)!.permission_overwrites = [{ id: crew, type: 0, allow: "0", deny: String(1 << 11) }];
+    expect((await decide(g, general, set)).verdict).toMatch(/it changed since it was asked/);
+    expect(state.channels.get(room.id)!.permission_overwrites).toEqual([{ id: crew, type: 0, allow: "0", deny: String(1 << 11) }]);
+
+    // What a role grants includes the channels its overwrites open, and a role agents made that opens one is people's.
+    state.channels.get(room.id)!.permission_overwrites = [{ id: crew, type: 0, allow: String(1 << 10), deny: "0" }];
+    state.roles.get(g)!.find((r) => r.id === crew)!.permissions = "0";
+    const rename = await call("edit_role", { role_id: crew, name: "Visitors" });
+    expect(rename.result.structuredContent).toMatchObject({ pending: true });
+    await until(() => webhookPosts().find((c) => c.body.content?.includes(`change the role <@&${crew}> (in <#${room.id}>: view_channel): name → "Visitors".`)));
+
+    // Two clicks at once: it runs once.
+    const del = await call("delete_channel", { channel_id: room.id, name: "planning" });
+    const id = del.result.structuredContent.request as string;
+    const post = await until(() => webhookPosts().find((c) => c.body.components?.[0]?.components?.[0]?.custom_id === `act:y:${id}`));
+    const click = (token: string) =>
+      interact({ type: 3, id: "x", token, application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: `act:y:${id}` }, message: { content: post.body.content } }).then((r) => r.json() as Promise<{ type: number; data?: { content: string } }>);
+    const answers = await Promise.all([click("c1"), click("c2")]);
+    expect(answers.filter((a) => a.type === 6)).toHaveLength(1);
+    expect(answers.find((a) => a.type !== 6)!.data!.content).toMatch(/someone is answering that request right now|already done/);
+    await until(() => callsTo("POST", `/v1/agents/${row.agent_id}/inbox`).find((c) => c.body.request_id === `acted:${id}`));
+    expect(callsTo("DELETE", `/api/v10/channels/${room.id}`)).toHaveLength(1);
+  });
+
+  it("changes an agent's event at once, a person's once an admin approves", async () => {
+    const { g, general } = fresh();
+    const row = await spawn(g, general, "Scout");
+    const call = as(g, row, "Scout", "/mcp/server");
+    const start = new Date(Date.now() + 86_400_000).toISOString();
+    const later = new Date(Date.now() + 30 * 86_400_000).toISOString();
+    state.events.set("9990002", { id: "9990002", guild_id: g, name: "Community meetup", scheduled_start_time: start, scheduled_end_time: later, entity_type: 3, entity_metadata: { location: "x" }, status: 1, privacy_level: 2 });
+    const moved = await call("edit_event", { event_id: "9990002", start: new Date(Date.now() + 20 * 86_400_000).toISOString(), name: "Gone" });
+    expect(state.events.get("9990002").name).toBe("Community meetup");
+    const ok = await decide(g, general, moved);
+    expect(ok.post.body.content).toContain('asks to change the event "Community meetup" (');
+    expect(ok.post.body.content).toContain('name → "Gone", start → "');
+    expect(state.events.get("9990002").name).toBe("Gone");
+  });
+
   it("lets agents make at most 25 roles", async () => {
     const { g, general } = fresh();
     const row = await spawn(g, general, "Scout");
@@ -515,6 +581,29 @@ describe("managing the server", () => {
     expect(done.verdict).toMatch(/done$/);
     expect(state.channels.has(room.id)).toBe(false);
     expect(callsTo("POST", `/v1/agents/${row.agent_id}/inbox`).filter((c) => c.body.request_id === `acted:${asked.result.structuredContent.request}`)).toHaveLength(1);
+  });
+
+  it("finishes a change Discord made though its answer was lost, and times out from the approval", async () => {
+    const { g, general } = fresh();
+    const row = await spawn(g, general, "Scout");
+    const call = as(g, row, "Scout", "/mcp/server");
+    // The retry doesn't describe it again (the channel is gone: that would read as a change); it finds it done.
+    const room = channel(g, `${g}8`, "planning");
+    const asked = await call("delete_channel", { channel_id: room.id, name: "planning" });
+    state.loseDeletes = 1;
+    const done = await decide(g, general, asked);
+    expect(done.verdict).toMatch(/done$/);
+    expect(result(done.note)).toMatchObject({ ok: true });
+    expect(callsTo("DELETE", `/api/v10/channels/${room.id}`)).toHaveLength(2);
+
+    // A timeout retried while Discord is down lasts from when it was approved, not from the retry.
+    state.members.set(`${g}/42`, { user: { id: "42", username: "dana" }, roles: [], joined_at: "2026-01-02T00:00:00.000Z" });
+    const t = await call("moderate_member", { user_id: "42", action: "timeout", minutes: 10, reason: "spam" });
+    state.failManage = 1;
+    const clicked = Date.now();
+    const timed = await decide(g, general, t);
+    expect(Date.parse(result(timed.note).timed_out_until) - clicked).toBeLessThan(10 * 60_000 + 1500);
+    expect(callsTo("PATCH", `/api/v10/guilds/${g}/members/42`)).toHaveLength(2);
   });
 
   it("says the bot needs Administrator when Discord refuses", async () => {
