@@ -220,7 +220,7 @@ describe("bringing in agents", () => {
     const long = await call("create_template", { name: "Venue scout", instructions: "x".repeat(1401) });
     expect(long.result.content[0]!.text).toMatch(/1-1,400 characters/);
 
-    const r = await call("create_template", { name: "Venue scout", description: "Finds venues.", instructions: "Find and compare event venues.", model: "haiku", sandbox: true });
+    const r = await call("create_template", { name: "Venue scout", description: "Finds venues.", instructions: "Find and compare event venues.", model: "haiku", effort: "high", sandbox: true });
     expect(r.result.structuredContent).toMatchObject({ pending: true });
     const proposal = r.result.structuredContent.proposal as string;
     // Nothing is made yet.
@@ -229,7 +229,7 @@ describe("bringing in agents", () => {
 
     const post = await until(() => webhookPosts().find((c) => c.body.content?.includes("proposes a new template")));
     expect(post.body.content).toContain("**Scout** proposes a new template, **Venue scout**: Finds venues.");
-    expect(post.body.content).toContain("Model: haiku · Tools: Discord, web, task list, timers, own sandbox");
+    expect(post.body.content).toContain("Model: haiku · Effort: high · Tools: Discord, web, task list, timers, own sandbox");
     expect(post.body.content).toContain("Find and compare event venues.");
     // From the app: it pings nobody, and the agent can't edit it.
     expect(post.body.allowed_mentions).toEqual({ parse: [] });
@@ -247,7 +247,7 @@ describe("bringing in agents", () => {
     const tpl = await until(async () => (await guild(env, g).templates(g))[0]);
     expect(tpl).toMatchObject({ id: "venue-scout", version: 1, created_by: "Scout, approved by alice" });
     // One message, buttons and all, even at the longest.
-    expect(tpl.spec).toEqual({ title: "Venue scout", description: "Finds venues.", instructions: "Find and compare event venues.", model: "haiku", web: true, tasks: true, timers: true, sandbox: true, connections: [] });
+    expect(tpl.spec).toEqual({ title: "Venue scout", description: "Finds venues.", instructions: "Find and compare event venues.", model: "haiku", effort: "high", web: true, tasks: true, timers: true, sandbox: true, connections: [] });
     expect(state.catalog.templates.has(`discord/g${g}-venue-scout-v1`)).toBe(true);
     const edit = await until(() => callsTo("PATCH", /\/webhooks\/100\/tt\/messages\/@original$/)[0]);
     expect(edit.body.content).toContain("✅ Approved by <@7>: spawn from **Venue scout** (`venue-scout`)");
@@ -268,7 +268,7 @@ describe("bringing in agents", () => {
     const { g, general } = fresh();
     const scout = await spawn(g, general, "S".repeat(32));
     const r = await as(g, scout, "S".repeat(32), "/mcp/agents")("create_template", {
-      name: "T".repeat(40), description: "D".repeat(120), instructions: "x".repeat(1400), web: true, tasks: true, timers: true, sandbox: true, server: true, spawning: true,
+      name: "T".repeat(40), description: "D".repeat(120), instructions: "x".repeat(1400), model: "haiku", effort: "xhigh", web: true, tasks: true, timers: true, sandbox: true, server: true, spawning: true,
     });
     expect(r.result.isError).toBeUndefined();
     const post = await until(() => webhookPosts().find((c) => c.body.content?.includes("proposes a new template")));

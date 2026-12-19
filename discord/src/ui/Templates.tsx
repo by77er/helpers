@@ -3,7 +3,7 @@
 // behind, and offer an update (new instructions only) or a respawn.
 
 import { useState } from "react";
-import { api, type Connection, type GuildView, type Model, type Template, type TemplateSpec } from "./api";
+import { api, type Connection, type Effort, type GuildView, type Model, type Template, type TemplateSpec } from "./api";
 import { Monogram } from "./App";
 import { ago, Field } from "./parts";
 
@@ -13,6 +13,15 @@ const MODELS: { id: Model; label: string }[] = [
   { id: "opus", label: "Opus" },
   { id: "haiku", label: "Haiku" },
   { id: "fable", label: "Fable" },
+];
+
+const EFFORTS: { id: Effort | "default"; label: string }[] = [
+  { id: "default", label: "Default" },
+  { id: "low", label: "Low" },
+  { id: "medium", label: "Medium" },
+  { id: "high", label: "High" },
+  { id: "xhigh", label: "Extra high" },
+  { id: "max", label: "Max" },
 ];
 
 const BLANK: TemplateSpec = { title: "", description: "", instructions: "", model: "default", web: true, tasks: true, timers: true, sandbox: false, server: false, spawning: false, connections: [] };
@@ -86,7 +95,8 @@ function TemplateRow({ guild, t, view, reload }: { guild: string; t: Template; v
         </div>
         {t.description && <div className="template-desc">{t.description}</div>}
         <div className="row-meta label quiet">
-          {model} · {toolsOf(t.spec, view.connections)} · {agents === 0 ? "no agents" : agents === 1 ? "1 agent" : `${agents} agents`}
+          {model}
+          {t.spec.effort ? ` (${EFFORTS.find((e) => e.id === t.spec.effort)?.label.toLowerCase()} effort)` : ""} · {toolsOf(t.spec, view.connections)} · {agents === 0 ? "no agents" : agents === 1 ? "1 agent" : `${agents} agents`}
           {t.behind ? ` (${t.behind} on an older version)` : ""}
           {t.updated_by ? ` · saved by ${t.updated_by} ${ago(t.updated_ms ?? 0)}` : ""}
         </div>
@@ -234,6 +244,24 @@ function TemplateForm({
             </label>
           ))}
         </div>
+      </fieldset>
+      <fieldset className="kind">
+        <legend className="label">Effort</legend>
+        <div className="segmented" role="radiogroup">
+          {EFFORTS.map((e) => (
+            <label key={e.id} className={(spec.effort ?? "default") === e.id ? "chosen" : ""}>
+              <input
+                type="radio"
+                name={`effort-${editing?.id ?? "new"}`}
+                value={e.id}
+                checked={(spec.effort ?? "default") === e.id}
+                onChange={() => set("effort", e.id === "default" ? undefined : e.id)}
+              />
+              {e.label}
+            </label>
+          ))}
+        </div>
+        <p className="hint">How hard it thinks before answering: higher is slower and costs more.</p>
       </fieldset>
       <fieldset className="kind">
         <legend className="label">Tools</legend>

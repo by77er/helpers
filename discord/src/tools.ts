@@ -82,6 +82,13 @@ export const TOOLS: ToolDef[] = [
   },
   { name: "list_channels", description: "The server's text channels: id, name and topic.", inputSchema: obj({}), readOnly: true, idempotent: true },
   { name: "list_agents", description: "The other agents in this server: name, kind and the role to mention them by.", inputSchema: obj({}), readOnly: true, idempotent: true },
+  {
+    name: "report_problem",
+    description:
+      "Tell the server's admins that something you need is broken or missing: a connection failing, a tool erroring, a permission you lack, a file that isn't there. It shows on the bot's dashboard (not in Discord); the same report again only updates it.",
+    inputSchema: obj({ problem: { type: "string", minLength: 1, maxLength: 500, description: "What's wrong and what it stops you doing." } }, ["problem"]),
+    idempotent: true,
+  },
 ];
 
 const CHANNEL_NAME = { type: "string", minLength: 1, maxLength: 100 };
@@ -192,6 +199,7 @@ export const AGENT_TOOLS: ToolDef[] = [
         description: { type: "string", maxLength: 120, description: "One line: what it's for." },
         instructions: { type: "string", minLength: 1, maxLength: 1400, description: "Its role: what agents spawned from it do, and how." },
         model: { type: "string", enum: ["default", "sonnet", "opus", "haiku", "fable"], description: "default unless the work needs another." },
+        effort: { type: "string", enum: ["default", "low", "medium", "high", "xhigh", "max"], description: "How hard it thinks: default unless the work needs more or less." },
         web: { type: "boolean", description: "Web search and fetch (default true)." },
         tasks: { type: "boolean", description: "A task list (default true)." },
         timers: { type: "boolean", description: "Timers that wake it later (default true)." },

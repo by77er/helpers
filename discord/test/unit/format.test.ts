@@ -51,17 +51,17 @@ describe("inboxText", () => {
   it("says where, who and what, with the reply it answers and its attachments", () => {
     const text = inboxText(
       {
-        id: "900", channel_id: "50", author: { id: "7", username: "alice", global_name: "Alice" }, content: "<@&11> what's this?", mention_roles: ["11"],
+        id: "1583741298278400000", channel_id: "50", author: { id: "7", username: "alice", global_name: "Alice" }, content: "<@&11> what's this?", mention_roles: ["11"],
         attachments: [{ id: "1", filename: "a.png", url: "https://cdn/a.png", content_type: "image/png" }],
       },
       { channelName: "general", agents: [{ name: "Scout", role_id: "11" }], repliedTo: { author: "Scout (agent)", content: "an earlier\nanswer" } },
     );
     expect(text).toBe(
       [
-        "[Discord] #general (channel 50) · message 900 · from Alice (@alice, mention as <@7>)",
+        "[Discord] #general (channel 50) · message 1583741298278400000 · Sat 2026-12-19 07:02 UTC · from Alice (@alice, mention as <@7>)",
         '↪ replying to Scout (agent): "an earlier answer"',
         "@Scout what's this?",
-        "Attachments: a.png (image/png) (open_attachments with channel 50 and message 900 shows pictures and text files)",
+        "Attachments: a.png (image/png) (open_attachments with channel 50 and message 1583741298278400000 shows pictures and text files)",
       ].join("\n"),
     );
   });
@@ -77,7 +77,7 @@ describe("inboxText with a voice message", () => {
       ],
     };
     expect(inboxText(m, { channelName: "general", agents: [], voice: "[voice message, 0:42, auto-transcribed] hello there" }).split("\n")).toEqual([
-      "[Discord] #general (channel 50) · message 901 · from Alice (@alice, mention as <@7>)",
+      "[Discord] #general (channel 50) · message 901 · Thu 2015-01-01 00:00 UTC · from Alice (@alice, mention as <@7>)",
       "[voice message, 0:42, auto-transcribed] hello there",
       "Attachments: notes.txt (text/plain, 2 KB) (open_attachments with channel 50 and message 901 shows pictures and text files)",
     ]);

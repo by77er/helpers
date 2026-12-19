@@ -59,6 +59,7 @@ export interface Connection {
 }
 
 export type Model = "default" | "sonnet" | "opus" | "haiku" | "fable";
+export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
 
 /** What a template says: the server's own, or a prebuilt one's as a starting point. */
 export interface TemplateSpec {
@@ -66,6 +67,8 @@ export interface TemplateSpec {
   description: string;
   instructions: string;
   model: Model;
+  /** Absent: Claude Code's default. */
+  effort?: Effort;
   web: boolean;
   tasks: boolean;
   timers: boolean;
@@ -99,6 +102,18 @@ export interface GuildView {
   templates: Template[];
   channels: { id: string; name: string }[];
   connections: Connection[];
+  /** What agents reported broken, the latest first. */
+  problems: Problem[];
+}
+
+export interface Problem {
+  id: number;
+  agent: string;
+  text: string;
+  /** Times reported. */
+  count: number;
+  first_ms: number;
+  last_ms: number;
 }
 
 export class ApiError extends Error {
@@ -144,4 +159,5 @@ export const api = {
   authorize: (id: string, entry: string) => call<{ authorize_url: string }>("POST", `/api/guilds/${id}/connections/${entry}/authorize`),
   setConnectionMode: (id: string, entry: string, mode: "approve" | "allow") => call<{ ok: true }>("PATCH", `/api/guilds/${id}/connections/${entry}`, { mode }),
   disconnect: (id: string, entry: string) => call<{ ok: true }>("DELETE", `/api/guilds/${id}/connections/${entry}`),
+  dismissProblem: (id: string, problem: number) => call<{ ok: true }>("DELETE", `/api/guilds/${id}/problems/${problem}`),
 };

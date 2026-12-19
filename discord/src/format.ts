@@ -68,6 +68,15 @@ export function readableMentions(content: string, agents: AgentRef[]): string {
 
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s);
 
+const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/** When a message was sent, from its id (a snowflake: milliseconds since 2015 in its top bits), as `Sat 2026-12-19 07:02 UTC`. */
+export function sentAt(id: string): string | null {
+  if (!/^\d{1,25}$/.test(id)) return null;
+  const d = new Date(Number((BigInt(id) >> 22n) + 1420070400000n));
+  return `${DAYS[d.getUTCDay()]} ${d.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+}
+
 /** What an agent's inbox gets for a message it was pinged in or that replied to it. */
 export function inboxText(
   m: Message,
@@ -81,7 +90,8 @@ export function inboxText(
     ? `agent ${o.fromAgent}`
     : `${m.member?.nick ?? m.author.global_name ?? m.author.username} (@${m.author.username}, mention as <@${m.author.id}>)`;
   const where = o.channelName ? `#${o.channelName}` : "a channel";
-  const lines = [`[Discord] ${where} (channel ${m.channel_id})${o.home ? " · your home channel" : ""} · message ${m.id} · from ${who}`];
+  const at = sentAt(m.id);
+  const lines = [`[Discord] ${where} (channel ${m.channel_id})${o.home ? " · your home channel" : ""} · message ${m.id}${at ? ` · ${at}` : ""} · from ${who}`];
   if (o.repliedTo) lines.push(`↪ replying to ${o.repliedTo.author}: "${clip(o.repliedTo.content.replace(/\s+/g, " "), 300)}"`);
   const content = readableMentions(m.content, o.agents);
   if (content || !o.voice) lines.push(content || "(no text)");

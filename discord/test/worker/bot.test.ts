@@ -7,6 +7,7 @@ import { env, SELF } from "cloudflare:test";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Message } from "../../src/discord";
 import { gateway, guild } from "../../src/env";
+import { sentAt } from "../../src/format";
 import { mayConcernAgents } from "../../src/gateway";
 import { GuildDO } from "../../src/guild";
 import { OP } from "../../src/gateway-core";
@@ -191,7 +192,7 @@ describe("routing", () => {
     expect(await guild(env, g).onMessage(g, m)).toBe(1);
     const post = await until(() => inboxPosts(row.agent_id!).find((c) => c.body.request_id === `msg:${m.id}`));
     expect(post.body.from).toBe("discord/bob");
-    expect(post.body.text).toBe(`[Discord] #general (channel ${general}) · message ${m.id} · from Bob (@bob, mention as <@8>)\n@Scout what's the capital of France?`);
+    expect(post.body.text).toBe(`[Discord] #general (channel ${general}) · message ${m.id} · ${sentAt(m.id)} · from Bob (@bob, mention as <@8>)\n@Scout what's the capital of France?`);
     // The same message again (a resumed gateway replays it) is delivered once.
     expect(await guild(env, g).onMessage(g, m)).toBe(1);
     await new Promise((r) => setTimeout(r, 200));
@@ -328,7 +329,7 @@ describe("home channels", () => {
     const m = message(g, general, { content: "what's the weather like?" });
     expect(await guild(env, g).onMessage(g, m)).toBe(1);
     const post = await until(() => inboxPosts(scout.agent_id!).find((c) => c.body.request_id === `msg:${m.id}`));
-    expect(post.body.text).toBe(`[Discord] #general (channel ${general}) · your home channel · message ${m.id} · from Bob (@bob, mention as <@8>)\nwhat's the weather like?`);
+    expect(post.body.text).toBe(`[Discord] #general (channel ${general}) · your home channel · message ${m.id} · ${sentAt(m.id)} · from Bob (@bob, mention as <@8>)\nwhat's the weather like?`);
     expect(inboxPosts(ranger.agent_id!).find((c) => c.body.request_id === `msg:${m.id}`)).toBeUndefined();
 
     // Bots and webhooks there reach no one.
@@ -718,7 +719,7 @@ describe("asks", () => {
 describe("the agents' tools", () => {
   it("lists tools for nest's connector, and refuses calls without a valid identity", async () => {
     const list = (await (await mcp(await identity({ sub: "nest:connector" }), "tools/list")).json()) as { result: { tools: { name: string }[] } };
-    expect(list.result.tools.map((t) => t.name)).toEqual(["send_message", "edit_message", "pin_message", "add_reaction", "read_messages", "open_attachments", "list_channels", "list_agents"]);
+    expect(list.result.tools.map((t) => t.name)).toEqual(["send_message", "edit_message", "pin_message", "add_reaction", "read_messages", "open_attachments", "list_channels", "list_agents", "report_problem"]);
     expect((await mcp("not.a.token", "tools/list")).status).toBe(401);
     expect((await mcp(await identity({ sub: "agt_1", client: "cli_other", owner: "cli_other", labels: { app: "discord", guild: "1", name: "x" } }), "tools/list")).status).toBe(403);
   });

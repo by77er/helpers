@@ -46,6 +46,8 @@ const CACHE_MS = HOUR;
 export const MAX_MADE_CHANNELS = 50;
 /** Templates agents may have waiting for approval in a server at once. */
 export const MAX_PROPOSALS = 5;
+/** Problems agents reported, kept for the dashboard: the most recent ones. */
+export const MAX_PROBLEMS = 50;
 /** A template an agent proposes: its instructions are at most this, so the approval post shows them whole. */
 export const PROPOSAL_INSTRUCTIONS = 1400;
 /** How long a proposal's buttons work. */
@@ -307,6 +309,10 @@ export class GuildDO extends DurableObject<Env> {
         id TEXT PRIMARY KEY, agent_name TEXT NOT NULL, agent_id TEXT NOT NULL, spec TEXT NOT NULL, channel_id TEXT NOT NULL,
         state TEXT NOT NULL, template_id TEXT, ms INTEGER NOT NULL);
     `);
+    // Added with report_problem: what agents said is broken, once per agent and text, for the dashboard.
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS problems (
+      id INTEGER PRIMARY KEY, agent TEXT NOT NULL, text TEXT NOT NULL, count INTEGER NOT NULL, first_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL,
+      UNIQUE (agent, text))`);
   }
 
   // ---- state ----
@@ -737,6 +743,21 @@ export class GuildDO extends DurableObject<Env> {
     return this.list(guildId).map((r) => ({ ...r, template_title: this.kindOf(r)?.title ?? r.template }));
   }
 
+  /** Problems agents reported, the latest first (the dashboard's). */
+  problems(guildId: string): { id: number; agent: string; text: string; count: number; first_ms: number; last_ms: number }[] {
+    this.bind(guildId);
+    return this.sql
+      .exec<{ id: number; agent: string; text: string; count: number; first_ms: number; last_ms: number }>("SELECT * FROM problems ORDER BY last_ms DESC, id DESC")
+      .toArray();
+  }
+
+  /** An admin dealt with a reported problem: it goes (a new report of it comes back). */
+  dismissProblem(guildId: string, id: number): { ok: true } | { error: string } {
+    this.bind(guildId);
+    const gone = this.sql.exec("DELETE FROM problems WHERE id = ?", id).rowsWritten;
+    return gone ? { ok: true } : { error: "no such problem" };
+  }
+
   /** The dashboard's view: every agent here, with nest's state of each (null when nest didn't answer). */
   async overview(guildId: string): Promise<AgentOverview[]> {
     const rows = this.list(guildId);
@@ -948,7 +969,7 @@ export class GuildDO extends DurableObject<Env> {
       .filter(Boolean).join(", ");
     return [
       `🧩 **${agent}** proposes a new template, **${spec.title}**${spec.description ? `: ${spec.description}` : ""}`,
-      `Model: ${spec.model} · Tools: ${tools}`,
+      `Model: ${spec.model}${spec.effort ? ` · Effort: ${spec.effort}` : ""} · Tools: ${tools}`,
       "Instructions:",
       "```",
       spec.instructions.replace(/```/g, "ʼʼʼ"),
@@ -2080,6 +2101,18 @@ export class GuildDO extends DurableObject<Env> {
               .map((a) => ({ name: a.name, kind: a.template, ...(a.role_id ? { mention: `<@&${a.role_id}>` } : {}) })),
           },
         };
+      case "report_problem": {
+        const text = (str("problem") ?? "").replace(/\s+/g, " ").trim();
+        if (!text || text.length > 500) return { error: "problem is 1-500 characters" };
+        const now = Date.now();
+        this.sql.exec(
+          `INSERT INTO problems (agent, text, count, first_ms, last_ms) VALUES (?, ?, 1, ?, ?)
+           ON CONFLICT (agent, text) DO UPDATE SET count = count + 1, last_ms = excluded.last_ms`,
+          row.name, text, now, now,
+        );
+        this.sql.exec("DELETE FROM problems WHERE id NOT IN (SELECT id FROM problems ORDER BY last_ms DESC, id DESC LIMIT ?)", MAX_PROBLEMS);
+        return { result: { reported: true, note: "The server's admins see it on the bot's dashboard; nothing was posted in Discord." } };
+      }
       // ---- shaping the server (/mcp/server) ----
       case "create_channel": {
         const name = str("name")?.trim() ?? "";
@@ -2334,7 +2367,7 @@ export class GuildDO extends DurableObject<Env> {
         const on = (k: string, dflt: boolean) => (typeof args[k] === "boolean" ? (args[k] as boolean) : dflt);
         const read = readTemplateSpec(
           {
-            title: args.name, description: args.description ?? "", instructions: args.instructions, model: args.model ?? "default",
+            title: args.name, description: args.description ?? "", instructions: args.instructions, model: args.model ?? "default", effort: args.effort ?? "default",
             web: on("web", true), tasks: on("tasks", true), timers: on("timers", true), sandbox: on("sandbox", false), server: on("server", false), spawning: on("spawning", false),
             connections: [],
           },

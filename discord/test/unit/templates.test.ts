@@ -49,9 +49,9 @@ describe("server templates", () => {
 
   it("leave the prebuilt templates as they were", () => {
     expect(COMMON_PROMPT).toBe(commonPrompt({ timers: true, connections: true, sandbox: true }));
-    expect(COMMON_PROMPT.split("\n")).toHaveLength(11);
+    expect(COMMON_PROMPT.split("\n")).toHaveLength(12);
     // Only an agent with a sandbox is told how files reach it and how it sends them.
-    expect(commonPrompt({ timers: true, connections: true }).split("\n")).toHaveLength(10);
+    expect(commonPrompt({ timers: true, connections: true }).split("\n")).toHaveLength(11);
     expect(template({ title: "", description: "", prompt: "", hands: false }).launch.system_prompt.text).not.toContain("publish_file");
     expect(template({ title: "", description: "", prompt: "", hands: true }).launch.system_prompt.text).toContain("call publish_file with its path");
     expect(customTemplate({ ...base, sandbox: true }).launch.system_prompt.text).toContain("send_message with files");
@@ -94,12 +94,27 @@ describe("server templates", () => {
     expect(customTemplate({ ...base, server: true, spawning: true }).capabilities).toEqual(["nest", "timers", "discord/discord", SERVER_CAPABILITY, AGENTS_CAPABILITY]);
     expect(versionChange(base, { ...base, server: true })).toBe("respawn");
     expect(versionChange(base, { ...base, server: false })).toBe("same");
-    // The previous release's digest of the same version (`base`), so its agents aren't marked as behind.
-    expect(spawnFingerprint("https://bot.test", { template: "desk", spec: base }, [])).toBe("1c2281e86643d7");
-    expect(spawnFingerprint("https://bot.test", { template: "desk", spec: { ...base, server: true } }, [])).not.toBe("1c2281e86643d7");
+    // This release's digest of `base`: it changed on purpose (the message header's time, report_problem and a
+    // trimmed prompt reach an agent only at spawn); any other change to it marks every agent as behind.
+    expect(spawnFingerprint("https://bot.test", { template: "desk", spec: base }, [])).toBe("c092ee7d0c127");
+    expect(spawnFingerprint("https://bot.test", { template: "desk", spec: { ...base, server: true } }, [])).not.toBe("c092ee7d0c127");
     // The prebuilt ones get both, and a template proposed by an agent has shorter instructions.
     expect(template({ title: "", description: "", prompt: "", hands: false }).capabilities).toEqual(["nest", "timers", "discord/discord", SERVER_CAPABILITY, AGENTS_CAPABILITY]);
     expect(prebuiltSpec("assistant")).toMatchObject({ server: true, spawning: true });
     expect(readTemplateSpec({ ...base, instructions: "x".repeat(1501) }, [], { instructions: 1500 })).toEqual({ error: "a template's instructions are 1-1,500 characters" });
+  });
+});
+
+describe("a template's effort", () => {
+  it("is Claude Code's default unless set, goes into the launch, and needs a respawn to change", () => {
+    expect(readTemplateSpec({ ...base, effort: "default" }, [])).toEqual({ spec: base });
+    expect(readTemplateSpec({ ...base, effort: "high" }, [])).toEqual({ spec: { ...base, effort: "high" } });
+    expect(readTemplateSpec({ ...base, effort: "extreme" }, [])).toEqual({ error: "the effort is default or one of low, medium, high, xhigh, max" });
+    expect(customTemplate(base).launch).not.toHaveProperty("effort");
+    expect(customTemplate({ ...base, effort: "max" }).launch).toMatchObject({ effort: "max" });
+    expect(versionChange(base, { ...base, effort: "low" })).toBe("respawn");
+    expect(versionChange({ ...base, effort: "low" }, { ...base, effort: "low", instructions: "Other." })).toBe("instructions");
+    // A version without one keeps its digest; one with it differs.
+    expect(spawnFingerprint("https://bot.test", { template: "desk", spec: { ...base, effort: "low" } }, [])).not.toBe(spawnFingerprint("https://bot.test", { template: "desk", spec: base }, []));
   });
 });

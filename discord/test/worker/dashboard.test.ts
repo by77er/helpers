@@ -4,7 +4,7 @@
 import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { directory, guild, sessions } from "../../src/env";
-import { BOT, callsTo, channel, install, reset, signIn, state } from "./fakes";
+import { BOT, callsTo, channel, identity, install, mcp, reset, signIn, state } from "./fakes";
 
 beforeAll(install);
 beforeEach(reset);
@@ -162,6 +162,40 @@ describe("configuring agents", () => {
     expect((await send("DELETE", `/api/guilds/${g}/agents/Quill`, cookie)).status).toBe(202);
     await until(() => callsTo("POST", `/v1/agents/${row.agent_id}/stop`)[0]);
     await until(async () => (await guild(env, g).list(g)).length === 0);
+  });
+
+  it("shows the problems agents report, once per agent and text, the latest 50, until someone dismisses one", async () => {
+    const { g, general, user, code } = await world();
+    const cookie = await signIn(code, user);
+    expect((await send("POST", `/api/guilds/${g}/agents`, cookie, { template: "assistant", name: "Pip", channel_id: general })).status).toBe(202);
+    const row = await until(async () => (await guild(env, g).list(g)).find((a) => a.state === "live"));
+    const report = async (problem: string) => {
+      const token = await identity({ sub: row.agent_id, labels: { app: "discord", guild: g, name: "Pip" }, aud: `${BOT}/mcp` });
+      const res = await mcp(token, "tools/call", { name: "report_problem", arguments: { problem }, _meta: { "nest/call": `r-${Math.random()}` } });
+      return ((await res.json()) as { result: { isError?: boolean; content: { text: string }[] } }).result;
+    };
+    type Shown = { problems: { id: number; agent: string; text: string; count: number }[] };
+    const problems = async () => ((await (await get(`/api/guilds/${g}`, cookie)).json()) as Shown).problems;
+    expect(await problems()).toEqual([]);
+
+    expect((await report("The  calendar\nconnection answers 401.")).isError).toBeFalsy();
+    await report("The calendar connection answers 401.");
+    expect(await problems()).toMatchObject([{ agent: "Pip", text: "The calendar connection answers 401.", count: 2 }]);
+    expect((await report("x".repeat(501))).isError).toBe(true);
+    // Nothing reaches Discord: it's for the admins, on this page.
+    expect(callsTo("POST", /^\/api\/v10\/(webhooks|channels)\//).filter((c) => JSON.stringify(c.body).includes("calendar"))).toEqual([]);
+
+    const [first] = await problems();
+    expect((await send("DELETE", `/api/guilds/${g}/problems/${first!.id}`, cookie, undefined, "https://evil.test")).status).toBe(403);
+    expect((await send("DELETE", `/api/guilds/${g}/problems/${first!.id}`, cookie)).status).toBe(200);
+    expect(await problems()).toEqual([]);
+    expect((await send("DELETE", `/api/guilds/${g}/problems/${first!.id}`, cookie)).status).toBe(404);
+
+    for (let i = 0; i < 52; i++) await report(`problem ${i}`);
+    const kept = await problems();
+    expect(kept).toHaveLength(50);
+    expect(kept[0]!.text).toBe("problem 51");
+    expect(kept.at(-1)!.text).toBe("problem 2");
   });
 
   it("says why a spawn can't happen", async () => {

@@ -1,9 +1,9 @@
-// One server: its agents (state, edit, update, respawn, interrupt, end), its templates, its connections, and a
-// form to spawn another. Read again every few
+// One server: problems its agents reported (when there are any), its agents (state, edit, update, respawn,
+// interrupt, end), its templates, its connections, and a form to spawn another. Read again every few
 // seconds while something is changing (an agent spawning or leaving), and every 15 s otherwise.
 
 import { useCallback, useEffect, useState } from "react";
-import { type Agent, api, type GuildView, type Me } from "./api";
+import { type Agent, api, type GuildView, type Me, type Problem } from "./api";
 import { Link, Monogram, SectionHead } from "./App";
 import { Connections } from "./Connections";
 import { ago, Field } from "./parts";
@@ -76,6 +76,16 @@ export function Guild({ id, go }: { id: string; go: (to: string) => void; me: Me
         </div>
         {error && <p className="note error">{error}</p>}
       </section>
+      {view.problems.length > 0 && (
+        <section className="section">
+          <SectionHead n="!" title="Problems agents reported" meta={`${view.problems.length}`} />
+          <ul className="rows">
+            {view.problems.map((p) => (
+              <ProblemRow key={p.id} guild={id} problem={p} reload={load} />
+            ))}
+          </ul>
+        </section>
+      )}
       <section className="section">
         <SectionHead n="01" title="Agents" meta={`${view.agents.length}`} />
         {view.agents.length === 0 ? (
@@ -101,6 +111,44 @@ export function Guild({ id, go }: { id: string; go: (to: string) => void; me: Me
         <SpawnForm guild={id} view={view} reload={load} />
       </section>
     </>
+  );
+}
+
+/** A problem an agent reported (report_problem): who, what, how often; dismissed once dealt with. */
+function ProblemRow({ guild, problem: p, reload }: { guild: string; problem: Problem; reload: () => Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const dismiss = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.dismissProblem(guild, p.id);
+      await reload();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <li className="row agent">
+      <Monogram name={p.agent} />
+      <div className="row-body">
+        <div className="row-line">
+          <span className="row-title serif">{p.agent}</span>
+        </div>
+        <div className="template-desc">{p.text}</div>
+        <div className="row-meta label quiet">
+          {p.count > 1 ? `${p.count} times, first ${ago(p.first_ms)}, last ${ago(p.last_ms)}` : ago(p.last_ms)}
+        </div>
+        {error && <p className="note error">{error}</p>}
+      </div>
+      <div className="row-actions">
+        <button type="button" className="text-button" disabled={busy} onClick={() => void dismiss()}>
+          Dismiss
+        </button>
+      </div>
+    </li>
   );
 }
 

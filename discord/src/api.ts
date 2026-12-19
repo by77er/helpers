@@ -62,8 +62,9 @@ export async function handleApi(request: Request, env: Env, path: string): Promi
 
   const conn = /^\/api\/guilds\/(\d{1,25})\/connections(?:\/(c[a-z0-9]{1,16})(\/authorize)?)?$/.exec(path);
   const tpl = /^\/api\/guilds\/(\d{1,25})\/templates(?:\/([a-z][a-z0-9-]{1,19}))?$/.exec(path);
+  const prob = /^\/api\/guilds\/(\d{1,25})\/problems\/(\d{1,15})$/.exec(path);
   const agents = /^\/api\/guilds\/(\d{1,25})(\/agents(?:\/([^/]+)(?:\/(interrupt|respawn|update))?)?)?$/.exec(path);
-  const guildId = conn?.[1] ?? tpl?.[1] ?? agents?.[1];
+  const guildId = conn?.[1] ?? tpl?.[1] ?? prob?.[1] ?? agents?.[1];
   if (!guildId) return problem(404, "no such route");
   const g = manageable.find((x) => x.id === guildId);
   // Not one of theirs and not one they manage: the same answer, so ids reveal nothing.
@@ -74,6 +75,11 @@ export async function handleApi(request: Request, env: Env, path: string): Promi
 
   if (conn) return connections(request, stub, g.id, conn[2] ?? null, !!conn[3], by);
   if (tpl) return templates(request, stub, g.id, tpl[2] ?? null, by);
+  if (prob) {
+    if (request.method !== "DELETE") return problem(405, "not allowed");
+    const r = await stub.dismissProblem(g.id, Number(prob[2]));
+    return "error" in r ? problem(404, r.error) : json(r);
+  }
   const m = agents!;
   const name = m[3] ? decodeURIComponent(m[3]) : null;
 
@@ -182,7 +188,9 @@ async function connections(request: Request, stub: ReturnType<typeof guild>, gui
 
 async function overview(env: Env, g: UserGuild) {
   const stub = guild(env, g.id);
-  const [agents, channels, connections, own] = await Promise.all([stub.overview(g.id), textChannels(env, g.id), stub.connections(g.id), stub.templates(g.id)]);
+  const [agents, channels, connections, own, problems] = await Promise.all([
+    stub.overview(g.id), textChannels(env, g.id), stub.connections(g.id), stub.templates(g.id), stub.problems(g.id),
+  ]);
   return {
     guild: { id: g.id, name: g.name, icon_url: icon(g) },
     agents: agents.map((a) => ({
@@ -202,5 +210,6 @@ async function overview(env: Env, g: UserGuild) {
       })),
     ],
     channels,
+    problems,
   };
 }
