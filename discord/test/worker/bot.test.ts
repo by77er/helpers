@@ -714,6 +714,23 @@ describe("asks", () => {
     await until(() => callsTo("POST", /\/asks\/ask(:|%3A)3\/answer$/)[0]);
   });
 
+  it("keeps an ask the previous release queued, so it can be approved once posted", async () => {
+    const { g, general } = fresh();
+    const row = await spawn(g, general, "Scout");
+    const content = `🔐 **Scout** is waiting for approval:\n\`\`\`\nBash: ls\n\`\`\`\nSomeone with Manage Server, or <@7>, can answer.`;
+    const components = [{ type: 1, components: [{ type: 2, style: 3, label: "Approve", custom_id: `ask:y:${row.agent_id}:ask_9` }, { type: 2, style: 4, label: "Deny", custom_id: `ask:n:${row.agent_id}:ask_9` }] }];
+    await runInDurableObject(guild(env, g), async (o) => {
+      await (o as unknown as { enqueue(j: unknown, k: string): Promise<void> }).enqueue(
+        { kind: "post", agent_id: row.agent_id, name: "Scout", avatar_url: null, channel_id: general, content, depth: 9, notice: true, components, sent: 0, posted: [] }, "old-ask");
+    });
+    const post = await until(() => webhookPosts().find((c) => c.body.content === content));
+    await until(() => runInDurableObject(guild(env, g), (_o, st) => st.storage.sql.exec<{ message_id: string | null }>("SELECT message_id FROM ask_posts WHERE ask = 'ask_9'").toArray()[0]?.message_id));
+    // (The fake's ids read as 2015: count this one as posted since the bot began keeping posts.)
+    await runInDurableObject(guild(env, g), (_o, st) => st.storage.sql.exec("UPDATE meta SET value = '0' WHERE key = 'ask_posts_since'"));
+    const r = await interact({ type: 3, id: "x", token: "t9", application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: `ask:y:${row.agent_id}:ask_9` }, message: { id: postedId.get(post.body), content, components } });
+    expect(((await r.json()) as { type: number }).type).toBe(6);
+  });
+
   it("says what an ask's post can't show: hidden characters, and an end cut off", async () => {
     const { g, general } = fresh();
     const row = await spawn(g, general, "Scout");

@@ -1219,7 +1219,7 @@ export class GuildDO extends DurableObject<Env> {
     // Shown whole or not asked: an admin approves only what they read. One line, so nothing an agent wrote can look
     // like the bot's own text (or a verdict).
     const shown = oneLine(what);
-    if (shown.length > MAX_ACTION_TEXT) return { error: "that change is too long to show for approval: split it into smaller ones" };
+    if (shown.length > MAX_ACTION_TEXT) return { error: `that change is too long to show for approval (over ${MAX_ACTION_TEXT} characters): split it if it's several; if it's one (a role in many channels' overwrites), ask an admin to do it` };
     const waiting = (agent?: string) =>
       this.sql.exec<{ n: number }>(
         `SELECT COUNT(*) AS n FROM actions WHERE state IN ('pending', 'running') AND ms > ?${agent ? " AND agent_id = ?" : ""}`, Date.now() - ACTION_MS, ...(agent ? [agent] : []),
@@ -2212,6 +2212,12 @@ export class GuildDO extends DurableObject<Env> {
   }
 
   private async runPost(id: number, job: Extract<Job, { kind: "post" }>): Promise<void> {
+    // An ask the previous release queued and this one posts: kept as it's posted, so it can be approved.
+    const legacy = !job.ref && /^ask:y:(agt_[A-Za-z0-9]+):(.+)$/.exec(String((job.components as { components?: { custom_id?: string }[] }[] | undefined)?.[0]?.components?.[0]?.custom_id ?? ""));
+    if (legacy && job.sent === 0) {
+      this.sql.exec("INSERT OR IGNORE INTO ask_posts (agent_id, ask, post, ms) VALUES (?, ?, ?, ?)", legacy[1], legacy[2], job.content, Date.now());
+      job.ref = `ask:${legacy[1]}:${legacy[2]}`;
+    }
     const ids = await this.postAs(job, () => this.progress(id, job));
     const m = ids.at(-1);
     if (!job.ref || !m) return;
@@ -2259,7 +2265,7 @@ export class GuildDO extends DurableObject<Env> {
     const ask = async (what: string, touches?: Touches): Promise<ToolOutcome> => {
       const hidden = hiddenText(args);
       if (hidden) return { error: hidden };
-      const said = this.whoMade(what);
+      const said = await this.whoMade(what);
       return mode === "describe" ? { result: { describe: oneLine(said) } } : this.requestAction(row, tool, args, said, touches);
     };
     const str = (k: string) => (typeof args[k] === "string" ? (args[k] as string) : null);
@@ -3183,12 +3189,15 @@ export class GuildDO extends DurableObject<Env> {
    * Each channel and role an approval post names, with who made it and when (after the change): a mention shows only
    * its name, and an agent can make a channel or role of the same name without asking.
    */
-  private whoMade(text: string): string {
+  private async whoMade(text: string): Promise<string> {
     const seen = new Set<string>();
     const notes: string[] = [];
-    for (const [m, kind, id] of text.matchAll(/<(#|@&)(\d{1,25})>/g)) {
+    // Only the bot's own words: a mention inside quoted text (a code span, no backticks within) is what someone typed.
+    for (const [m, kind, id] of text.replace(/`[^`]*`/g, "").matchAll(/<(#|@&)(\d{1,25})>/g)) {
       if (seen.has(m) || id === this.guildId()) continue;
       seen.add(m);
+      // A private channel's maker and age stay out, as its other details do.
+      if (kind === "#" && !(await this.channelIsPublic(id!))) continue;
       const by = kind === "#"
         ? this.sql.exec<{ agent: string }>("SELECT agent FROM made_channels WHERE channel_id = ?", id!).toArray()[0]?.agent
         : this.sql.exec<{ agent: string }>("SELECT agent FROM made_roles WHERE role_id = ?", id!).toArray()[0]?.agent;

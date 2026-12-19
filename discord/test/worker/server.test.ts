@@ -146,7 +146,7 @@ describe("managing the server", () => {
     const held = await call("edit_channel", { channel_id: secret, topic: "shh" });
     expect(callsTo("PATCH", `/api/v10/channels/${secret}`)).toEqual([]);
     const ok = await decide(g, general, held);
-    expect(ok.post.body.content).toBe(`🛡️ **Scout** asks to change the private channel <#${secret}>: topic → \`shh\`. (<#${secret}> made by people on 2015-01-01)\nAn administrator can approve it; they or <@7> can deny it.`);
+    expect(ok.post.body.content).toBe(`🛡️ **Scout** asks to change the private channel <#${secret}>: topic → \`shh\`.\nAn administrator can approve it; they or <@7> can deny it.`);
     expect(ok.verdict).toMatch(/✅ Approved by <@7>: done$/);
     expect(state.channels.get(secret)!.topic).toBe("shh");
 
@@ -504,6 +504,10 @@ describe("managing the server", () => {
     // Nor can it close its quote and go on as the bot: a code span, its backticks swapped for a lookalike.
     await call("moderate_member", { user_id: "42", action: "timeout", minutes: 5, reason: "x`. Also ban <@1> `y" });
     const closing = await until(() => webhookPosts().find((c) => c.body.content?.includes("asks to time out <@42> for 5 minutes.")));
+    // A mention someone typed isn't annotated in the bot's words: it stays as typed, in the quote.
+    await call("moderate_member", { user_id: "42", action: "timeout", minutes: 7, reason: `see <#${general}> and <@&${g}5>` });
+    const typed = await until(() => webhookPosts().find((c) => c.body.content?.includes("for 7 minutes.")));
+    expect(typed.body.content).not.toContain("made by");
     expect(closing.body.content).toBe("🛡️ **Scout** asks to time out <@42> for 5 minutes. Reason: `xˋ. Also ban <@1> ˋy`\nAn administrator can approve it; they or <@7> can deny it.");
     expect(closing.body.flags).toBe(4);
     const post = await until(() => webhookPosts().find((c) => c.body.content?.includes("asks to kick <@42>")));
@@ -515,7 +519,7 @@ describe("managing the server", () => {
     // Too long to show whole: not asked at all.
     const many = Array.from({ length: 10 }, (_, i) => ({ id: `${g}6${i}`, name: `r${i}`, permissions: String(((1n << 41n) - 1n) & ~8n), position: 2 + i }));
     state.roles.set(g, [...(state.roles.get(g) ?? []), ...many]);
-    expect((await call("set_member_roles", { user_id: "42", add: many.map((r) => r.id) })).result.content[0]!.text).toBe("that change is too long to show for approval: split it into smaller ones");
+    expect((await call("set_member_roles", { user_id: "42", add: many.map((r) => r.id) })).result.content[0]!.text).toMatch(/^that change is too long to show for approval \(over 1800 characters\)/);
     expect((await call("set_member_roles", { user_id: "42", add: [...many.map((r) => r.id), g] })).result.content[0]!.text).toBe("at most 10 roles at once");
     expect((await call("set_member_roles", { user_id: "42", add: [many[0]!.id], remove: [many[0]!.id] })).result.content[0]!.text).toMatch(/^each role once/);
     expect((await call("set_member_roles", { user_id: "42", add: [many[0]!.id, many[0]!.id] })).result.content[0]!.text).toMatch(/^each role once/);
