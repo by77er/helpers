@@ -206,7 +206,7 @@ export const SERVER_TOOLS: ToolDef[] = [
   },
   {
     name: "edit_role",
-    description: "Rename a role, or change its colour, whether it's shown separately, or whether anyone may ping it. A role agents didn't make, or one that has permissions: posted for an administrator to approve.",
+    description: "Rename a role, or change its colour, whether it's shown separately, or whether anyone may ping it. A role agents didn't make, or one that grants anything (permissions, or a channel's overwrite): posted for an administrator to approve.",
     inputSchema: obj(
       {
         role_id: snowflake("The role."),

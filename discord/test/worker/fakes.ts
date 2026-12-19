@@ -53,6 +53,8 @@ export const state = {
   refuseManage: false,
   /** Server-management writes to fail (503) before they succeed again: Discord down for a while. */
   failManage: 0,
+  /** Every server's owner (alice, the tests' administrator, unless a test says otherwise). */
+  owner: "7",
   /** Channel deletes Discord does but whose answer is lost (503) before they answer again. */
   loseDeletes: 0,
   /** Each server's roles besides @everyone. */
@@ -131,6 +133,7 @@ export function reset(): void {
   state.refuseManage = false;
   state.failManage = 0;
   state.loseDeletes = 0;
+  state.owner = "7";
   state.everyone.clear();
   state.roles.clear();
   state.members.clear();
@@ -534,7 +537,7 @@ async function discord(method: string, url: URL, body: any, headers: Headers): P
       return empty();
     }
   }
-  if ((m = /^\/guilds\/(\d+)$/.exec(p))) return json({ id: m[1], name: "Test Server" });
+  if ((m = /^\/guilds\/(\d+)$/.exec(p))) return json({ id: m[1], name: "Test Server", owner_id: state.owner });
   if ((m = /^\/guilds\/(\d+)\/channels$/.exec(p))) return json([...state.channels.values()].filter((c) => c.guild_id === m![1]));
   if (/^\/applications\/\d+\/commands$/.test(p) && method === "PUT") return json(body);
   if (p === "/applications/@me" && method === "PATCH") return json({ id: APP_ID, ...body });

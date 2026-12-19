@@ -25,7 +25,7 @@ export interface Interaction {
   application_id: string;
   guild_id?: string;
   channel_id?: string;
-  member?: { user: { id: string; username: string }; permissions: string };
+  member?: { user: { id: string; username: string }; permissions: string; roles?: string[] };
   user?: { id: string; username: string };
   data?: { name?: string; options?: Option[]; custom_id?: string };
   message?: { content?: string };
@@ -73,7 +73,8 @@ export async function interaction(i: Interaction, env: Env): Promise<Response> {
     // A server change an agent asked for: made from the guild's outbox, which then edits the message.
     const act = /^act:([yn]):(a[0-9a-f]{1,32})$/.exec(i.data?.custom_id ?? "");
     if (act) {
-      const r = await g.answerAction(i.guild_id, act[2]!, act[1] === "y", { id: user.id, username: user.username, permissions: i.member.permissions }, { app: i.application_id, token: i.token }, i.message?.content ?? "");
+      const who = { id: user.id, username: user.username, permissions: i.member.permissions, roles: i.member.roles ?? [] };
+      const r = await g.answerAction(i.guild_id, act[2]!, act[1] === "y", who, { app: i.application_id, token: i.token }, i.message?.content ?? "");
       return "error" in r ? reply(r.error) : json({ type: R.DEFERRED_UPDATE });
     }
     const m = /^ask:([yn]):(agt_[A-Za-z0-9]+):(.+)$/.exec(i.data?.custom_id ?? "");

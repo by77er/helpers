@@ -229,7 +229,7 @@ describe("managing the server", () => {
     expect(r.post.body.content).toContain(`asks to set what @everyone may do in <#${room.id}>: makes <#${room.id}> private. Now: nothing of its own. After: deny view_channel (the whole overwrite).`);
     expect(result(r.note)).toMatchObject({ ok: true, deny: ["view_channel"], allow: [], removed: false });
     const t = await decide(g, general, await call("set_permissions", { channel_id: room.id, target_id: team, allow: ["view_channel", "send_messages"] }));
-    expect(t.post.body.content).toContain(`<@&${team}> may do in <#${room.id}>: Now: nothing of its own. After: allow view_channel, send_messages (the whole overwrite).`);
+    expect(t.post.body.content).toContain(`<@&${team}> may do in <#${room.id}>: Now: not shown (a private channel). After: allow view_channel, send_messages (the whole overwrite).`);
     expect(state.channels.get(room.id)!.permission_overwrites).toEqual([
       { id: g, type: 0, allow: "0", deny: String(1 << 10) },
       { id: team, type: 0, allow: String((1 << 10) | (1 << 11)), deny: "0" },
@@ -250,6 +250,13 @@ describe("managing the server", () => {
     expect((await call("set_permissions", { channel_id: room.id, target_id: team, allow: ["kick_members", "send_messages"] })).result.content[0]!.text).toBe("kick_members: server-wide, not per channel (set_role_permissions)");
     // An agent's role is the bot's to manage.
     expect((await call("set_permissions", { channel_id: room.id, target_id: row.role_id!, allow: ["view_channel"] })).result.content[0]!.text).toMatch(/an agent's role/);
+    // A bit this app has no name for stays as it was.
+    const other = channel(g, `${g}9`, "open");
+    other.permission_overwrites = [{ id: team, type: 0, allow: String(1n << 47n), deny: "0" }];
+    const kept = await decide(g, general, await call("set_permissions", { channel_id: other.id, target_id: team, allow: ["send_messages"] }));
+    expect(kept.post.body.content).toContain("Now: allow 1 other permission. After: allow send_messages (the whole overwrite).");
+    expect(kept.verdict).toMatch(/done$/);
+    expect(other.permission_overwrites!.find((o) => o.id === team)!.allow).toBe(String((1n << 47n) | (1n << 11n)));
   });
 
   it("manages roles and members, never an agent's role, @everyone or an integration's", async () => {
@@ -500,7 +507,7 @@ describe("managing the server", () => {
     // An overwrite is replaced whole: the post says what it is now, what it becomes, and that a private channel opens.
     const open = await call("set_permissions", { channel_id: secret, target_id: g, deny: ["send_messages"] });
     const shown = await until(() => webhookPosts().find((c) => c.body.content?.includes(`in <#${secret}>`)));
-    expect(shown.body.content).toContain(`⚠️ makes <#${secret}> visible to everyone. Now: deny view_channel. After: deny send_messages (the whole overwrite).`);
+    expect(shown.body.content).toContain(`⚠️ makes <#${secret}> visible to everyone. Now: not shown (a private channel). After: deny send_messages (the whole overwrite).`);
     expect(open.result.structuredContent).toMatchObject({ pending: true });
 
     // A role that grants nothing when asked, given administrator before the approval: not given.
@@ -561,6 +568,61 @@ describe("managing the server", () => {
     expect(ok.post.body.content).toContain('asks to change the event "Community meetup" (');
     expect(ok.post.body.content).toContain('name → "Gone", start → "');
     expect(state.events.get("9990002").name).toBe("Gone");
+  });
+
+  it("lets an administrator approve only what ranks below them in the role order (the owner anything)", async () => {
+    const { g, general } = fresh();
+    const row = await spawn(g, general, "Scout");
+    const call = as(g, row, "Scout", "/mcp/server");
+    state.owner = "1";
+    const LOW = { ...member("11", "lou", "8"), roles: [`${g}51`] };
+    const HIGH = { ...member("12", "hana", "8"), roles: [`${g}52`] };
+    state.roles.set(g, [
+      { id: `${g}51`, name: "Junior admin", permissions: "8", position: 5 },
+      { id: `${g}52`, name: "Senior admin", permissions: "8", position: 9 },
+      { id: `${g}53`, name: "Co-owner", permissions: "8", position: 7 },
+    ]);
+    state.members.set(`${g}/11`, { user: { id: "11", username: "lou" }, roles: [`${g}51`], joined_at: "2026-01-02T00:00:00.000Z" });
+    state.members.set(`${g}/12`, { user: { id: "12", username: "hana" }, roles: [`${g}52`], joined_at: "2026-01-02T00:00:00.000Z" });
+
+    const grab = await call("set_member_roles", { user_id: "11", add: [`${g}53`] });
+    expect((await decide(g, general, grab, LOW)).refused).toBe(`<@&${g}53> is at or above your highest role: only someone ranked above it in the role order (or the owner) can approve this`);
+    const ban = await call("moderate_member", { user_id: "12", action: "ban", reason: "x" });
+    expect((await decide(g, general, ban, LOW)).refused).toBe("<@12> ranks at or above you: only someone ranked above it in the role order (or the owner) can approve this");
+    expect((await call("moderate_member", { user_id: "1", action: "kick", reason: "x" })).result.structuredContent).toMatchObject({ pending: true });
+    // Still pending: someone higher may approve it.
+    expect((await decide(g, general, grab, HIGH)).verdict).toMatch(/done$/);
+    expect(state.members.get(`${g}/11`)!.roles).toContain(`${g}53`);
+    const owner = { ...member("1", "olive", "8"), roles: [] };
+    expect((await decide(g, general, ban, owner)).verdict).toMatch(/done$/);
+    // Nobody acts on the owner through the bot.
+    const kick = webhookPosts().find((c) => c.body.content?.includes("asks to kick <@1>"))!;
+    const id = (kick.body.components[0].components[0].custom_id as string).slice(6);
+    const res = await interact({ type: 3, id: "x", token: "tk", application_id: APP_ID, guild_id: g, channel_id: general, member: HIGH, data: { custom_id: `act:y:${id}` }, message: { content: kick.body.content } });
+    expect(((await res.json()) as { data: { content: string } }).data.content).toBe("that's the server's owner");
+  });
+
+  it("keeps private channels' details out of approval posts, and holds moving into one", async () => {
+    const { g, general, secret } = fresh();
+    const row = await spawn(g, general, "Scout");
+    const call = as(g, row, "Scout", "/mcp/server");
+    state.members.set(`${g}/42`, { user: { id: "42", username: "dana" }, roles: [], joined_at: "2026-01-02T00:00:00.000Z" });
+    const spies = `${g}60`;
+    state.roles.set(g, [{ id: spies, name: "Inner circle", permissions: "0", position: 2 }]);
+    state.channels.get(secret)!.permission_overwrites!.push({ id: spies, type: 0, allow: String(1 << 10), deny: "0" });
+    await call("set_member_roles", { user_id: "42", add: [spies] });
+    await until(() => webhookPosts().find((c) => c.body.content?.includes(`give <@42> <@&${spies}> (an overwrite in 1 private channel).`)));
+    state.messages.set(`${secret}/88`, { id: "88", channel_id: secret, content: "the plan", author: { id: "42", username: "dana" } });
+    await call("delete_message", { channel_id: secret, message_id: "88" });
+    await until(() => webhookPosts().find((c) => c.body.content?.includes(`/${secret}/88 (in a private channel).`)));
+    expect(webhookPosts().some((c) => c.body.content?.includes("the plan"))).toBe(false);
+
+    // Moving even its own channel into a private category waits; archiving a person's private thread too.
+    const made = (await call("create_channel", { name: "notes" })).result.structuredContent.channel_id as string;
+    const hidden = channel(g, `${g}61`, "Staff", { type: 4, hidden: true });
+    expect((await call("edit_channel", { channel_id: made, category_id: hidden.id })).result.structuredContent).toMatchObject({ pending: true });
+    channel(g, `${g}62`, "whispers", { type: 12, parent: general });
+    expect((await call("edit_channel", { channel_id: `${g}62`, archived: true })).result.structuredContent).toMatchObject({ pending: true });
   });
 
   it("lets agents make at most 25 roles, and forgets those deleted by hand", async () => {

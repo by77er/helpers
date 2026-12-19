@@ -255,7 +255,7 @@ export class Discord {
     return this.call("GET", `/guilds/${guild}/channels`);
   }
 
-  getGuild(guild: string): Promise<{ id: string; name: string }> {
+  getGuild(guild: string): Promise<{ id: string; name: string; owner_id?: string }> {
     return this.call("GET", `/guilds/${guild}`);
   }
 
