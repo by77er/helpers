@@ -341,6 +341,7 @@ export class GuildDO extends DurableObject<Env> {
     // nest's approval requests as posted (text and message), so Approve is taken only from that message as it was.
     this.sql.exec(`CREATE TABLE IF NOT EXISTS ask_posts (
       agent_id TEXT NOT NULL, ask TEXT NOT NULL, post TEXT NOT NULL, message_id TEXT, ms INTEGER NOT NULL, PRIMARY KEY (agent_id, ask))`);
+    if (this.meta("ask_posts_since") === null) this.setMeta("ask_posts_since", String(Date.now()));
     // Added with report_problem: what agents said is broken, once per agent and text, for the dashboard.
     this.sql.exec(`CREATE TABLE IF NOT EXISTS problems (
       id INTEGER PRIMARY KEY, agent TEXT NOT NULL, text TEXT NOT NULL, count INTEGER NOT NULL, first_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL,
@@ -475,7 +476,7 @@ export class GuildDO extends DurableObject<Env> {
     this.sql.exec("DELETE FROM mcp_calls WHERE ms < ?", now - DAY);
     this.sql.exec("DELETE FROM transcripts WHERE ms < ?", now - 8 * DAY);
     this.sql.exec("DELETE FROM uploads WHERE ms < ?", now - 8 * DAY);
-    this.sql.exec("DELETE FROM ask_posts WHERE ms < ?", now - 8 * DAY);
+    this.sql.exec("DELETE FROM ask_posts WHERE ms < ?", now - 30 * DAY);
     this.sql.exec("DELETE FROM channels WHERE fetched_ms < ?", now - DAY);
     // A proposal nobody answered expires (its buttons then say so); a decided one is kept as long, for the record.
     this.sql.exec("DELETE FROM proposals WHERE ms < ? AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.key = 'decide:' || proposals.id)", now - PROPOSAL_MS);
@@ -561,7 +562,7 @@ export class GuildDO extends DurableObject<Env> {
       if (!p) return;
       const why = String(e instanceof Error ? e.message : e).slice(0, 300);
       this.sql.exec("UPDATE proposals SET state = 'failed' WHERE id = ?", p.id);
-      await this.enqueue({ kind: "followup", interaction: job.interaction, content: `${job.content.slice(0, 1800)}\nApproved by <@${job.user.id}>, but it couldn't be added: ${why}`, components: [] });
+      await this.enqueue({ kind: "followup", interaction: job.interaction, content: withVerdict(job.content, `Approved by <@${job.user.id}>, but it couldn't be added: ${why}`), components: [] });
       await this.enqueue({ kind: "note", agent_id: p.agent_id, text: `${job.user.username} approved the template you proposed, but it couldn't be added: ${why}`, from: senderLabel(job.user.username), request_id: `decided:${p.id}` });
       return;
     }
@@ -958,7 +959,10 @@ export class GuildDO extends DurableObject<Env> {
     // Approved only from the message as the bot posted it: someone who can edit the channel's webhook posts could
     // reword the question or rewire Deny to approve. (One posted before the bot kept its text: its buttons only.)
     const asked = this.sql.exec<{ post: string; message_id: string | null }>("SELECT post, message_id FROM ask_posts WHERE agent_id = ? AND ask = ?", agentId, ask).toArray()[0];
-    if (approve && (buttons !== buttonFace(approvalButtons("ask", `${agentId}:${ask}`)) || (asked && (content !== asked.post || !sameMessage(asked.message_id, messageId))))) {
+    // No stored post for a message posted since the bot began keeping them (pruned after 30 days): refused too.
+    const since = Number(this.meta("ask_posts_since") ?? 0);
+    const unkept = !asked && (!/^\d{1,25}$/.test(messageId) || Number((BigInt(messageId) >> 22n) + 1420070400000n) >= since);
+    if (approve && (buttons !== buttonFace(approvalButtons("ask", `${agentId}:${ask}`)) || unkept || (asked && (content !== asked.post || !sameMessage(asked.message_id, messageId))))) {
       return { error: "that message doesn't read as the bot posted it: answer it from the original post" };
     }
     if (asked) content = asked.post;
@@ -1964,12 +1968,15 @@ export class GuildDO extends DurableObject<Env> {
       case "agent.ask": {
         if (!row.reply_channel) return;
         const question = e.question ?? "";
-        const chars = [...question.replace(INVISIBLE, "")];
-        const q = chars.slice(0, 1500).join("").replace(/```/g, "ʼʼʼ");
-        // What an approver can't see is said: characters Discord shows as nothing, and an end cut off.
+        const plain = question.replace(INVISIBLE, "").replace(/([\p{Mn}\p{Me}]{2})[\p{Mn}\p{Me}]+/gu, "$1");
+        // Cut by UTF-16 units, whole characters, so the post is one message (its text is what Approve is checked against).
+        const shownQ = cut(plain, 1500);
+        const q = shownQ.replace(/```/g, "ʼʼʼ");
+        const more = [...plain].length - [...shownQ].length;
+        // What an approver can't see is said: characters Discord shows as nothing, stacked accents, and an end cut off.
         const warn = [
-          hiddenText(question) && "⚠️ It has characters Discord doesn't show (left out above): deny it unless you know why.",
-          chars.length > 1500 && `⚠️ ${chars.length - 1500} more characters aren't shown: deny it unless you can check it elsewhere.`,
+          hiddenText(question) && "⚠️ It has text Discord can't show plainly (invisible characters or stacked accents, left out above): deny it unless you know why.",
+          more > 0 && `⚠️ ${more} more characters aren't shown: deny it unless you can check it elsewhere.`,
         ].filter(Boolean).join("\n");
         const content = `🔐 ${bold(row.name)} is waiting for approval:\n\`\`\`\n${q}\n\`\`\`\n${warn ? `${warn}\n` : ""}Someone with Manage Server${row.created_by ? `, or <@${row.created_by}>,` : ""} can answer.`;
         this.sql.exec("INSERT OR REPLACE INTO ask_posts (agent_id, ask, post, ms) VALUES (?, ?, ?, ?)", e.agent, e.ask, content, Date.now());
@@ -2208,7 +2215,7 @@ export class GuildDO extends DurableObject<Env> {
     const ids = await this.postAs(job, () => this.progress(id, job));
     const m = ids.at(-1);
     if (!job.ref || !m) return;
-    const [kind, a, b] = job.ref.split(":");
+    const [, kind, a, b] = /^(\w+):([^:]+)(?::(.*))?$/.exec(job.ref) ?? [];
     if (kind === "action") this.sql.exec("UPDATE actions SET message_id = ? WHERE id = ?", m, a);
     else if (kind === "proposal") this.sql.exec("UPDATE proposals SET message_id = ? WHERE id = ?", m, a);
     else if (kind === "ask") this.sql.exec("UPDATE ask_posts SET message_id = ? WHERE agent_id = ? AND ask = ?", m, a, b);
@@ -2252,7 +2259,8 @@ export class GuildDO extends DurableObject<Env> {
     const ask = async (what: string, touches?: Touches): Promise<ToolOutcome> => {
       const hidden = hiddenText(args);
       if (hidden) return { error: hidden };
-      return mode === "describe" ? { result: { describe: oneLine(what) } } : this.requestAction(row, tool, args, what, touches);
+      const said = this.whoMade(what);
+      return mode === "describe" ? { result: { describe: oneLine(said) } } : this.requestAction(row, tool, args, said, touches);
     };
     const str = (k: string) => (typeof args[k] === "string" ? (args[k] as string) : null);
     const snowflake = (k: string) => {
@@ -3171,6 +3179,24 @@ export class GuildDO extends DurableObject<Env> {
     return lacks.length ? `you may spawn only agents with no more than you have, and that template gives ${lacks.join(", ")}` : null;
   }
 
+  /**
+   * Each channel and role an approval post names, with who made it and when (after the change): a mention shows only
+   * its name, and an agent can make a channel or role of the same name without asking.
+   */
+  private whoMade(text: string): string {
+    const seen = new Set<string>();
+    const notes: string[] = [];
+    for (const [m, kind, id] of text.matchAll(/<(#|@&)(\d{1,25})>/g)) {
+      if (seen.has(m) || id === this.guildId()) continue;
+      seen.add(m);
+      const by = kind === "#"
+        ? this.sql.exec<{ agent: string }>("SELECT agent FROM made_channels WHERE channel_id = ?", id!).toArray()[0]?.agent
+        : this.sql.exec<{ agent: string }>("SELECT agent FROM made_roles WHERE role_id = ?", id!).toArray()[0]?.agent;
+      notes.push(`${m} made by ${by ? `agent ${bold(by)}` : "people"} on ${snowflakeDate(id!)}`);
+    }
+    return notes.length ? `${text} (${notes.join("; ")})` : text;
+  }
+
   /** Why `id` can't hold agents' channels: it must be a category of this server. */
   private async categoryProblem(id: string): Promise<string | null> {
     const cat = await this.channel(id);
@@ -3248,8 +3274,11 @@ const SERVER_ONLY = [
   "manage_guild_expressions", "moderate_members", "create_guild_expressions", "view_creator_monetization_analytics",
 ].reduce((b, k) => b | (1n << BigInt(PERMISSION_BITS[k]!)), 0n);
 
+/** The day a Discord id was made (ids carry their time). */
+const snowflakeDate = (id: string) => new Date(Number((BigInt(id) >> 22n) + 1420070400000n)).toISOString().slice(0, 10);
+
 /** Whether a click came from the approval post itself (its id kept once posted), not a copy posted through the webhook. */
-const sameMessage = (kept: string | null, clicked: string) => !kept || !clicked || kept === clicked;
+const sameMessage = (kept: string | null, clicked: string) => !kept || kept === clicked;
 
 /** A message flag: no link previews or embeds shown. */
 const SUPPRESS_EMBEDS = 1 << 2;
@@ -3275,8 +3304,10 @@ export const withVerdict = (content: string, verdict: string) => {
   const v = cut(verdict, 600);
   if (content.length + v.length < 1990) return `${content}\n${v}`;
   // Cut whole characters, and closed: an open code span would swallow the verdict.
-  let c = `${cut(content, 1985 - v.length)}…`;
-  if ((c.match(/`/g) ?? []).length % 2) c += "`";
+  let c = `${cut(content, 1980 - v.length)}…`;
+  // A code block left open (a proposal's instructions) is closed on its own line; else an inline span.
+  if ((c.match(/```/g) ?? []).length % 2) c += "\n```";
+  else if ((c.replace(/```/g, "").match(/`/g) ?? []).length % 2) c += "`";
   return `${c}\n${v}`;
 };
 

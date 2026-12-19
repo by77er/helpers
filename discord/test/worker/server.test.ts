@@ -9,7 +9,7 @@ import { serverCapability } from "../../src/catalog";
 import { guild } from "../../src/env";
 import { withVerdict } from "../../src/guild";
 import { runInDurableObject } from "cloudflare:test";
-import { APP_ID, BOT, callsTo, channel, command, identity, install, interact, mcp, member, nestEvent, reset, state } from "./fakes";
+import { APP_ID, BOT, callsTo, channel, command, identity, install, interact, mcp, member, nestEvent, postedId, reset, state } from "./fakes";
 
 beforeAll(install);
 beforeEach(reset);
@@ -65,7 +65,7 @@ async function decide(g: string, chan: string, answer: ToolAnswer, who = ADMIN, 
   expect(post.body.components[0].components.map((b: { custom_id: string }) => b.custom_id)).toEqual([`act:y:${id}`, `act:n:${id}`]);
   const token = `t${id}${Math.random().toString(36).slice(2, 8)}`;
   const res = await interact({
-    type: 3, id: "x", token, application_id: APP_ID, guild_id: g, channel_id: chan, member: who, data: { custom_id: `act:${approve ? "y" : "n"}:${id}` }, message: { content: post.body.content, components: post.body.components },
+    type: 3, id: "x", token, application_id: APP_ID, guild_id: g, channel_id: chan, member: who, data: { custom_id: `act:${approve ? "y" : "n"}:${id}` }, message: { id: postedId.get(post.body), content: post.body.content, components: post.body.components },
   });
   const body = (await res.json()) as { type: number; data?: { content: string } };
   if (body.type !== 6) return { post, refused: body.data!.content, verdict: "", note: "" };
@@ -146,7 +146,7 @@ describe("managing the server", () => {
     const held = await call("edit_channel", { channel_id: secret, topic: "shh" });
     expect(callsTo("PATCH", `/api/v10/channels/${secret}`)).toEqual([]);
     const ok = await decide(g, general, held);
-    expect(ok.post.body.content).toBe(`🛡️ **Scout** asks to change the private channel <#${secret}>: topic → \`shh\`.\nAn administrator can approve it; they or <@7> can deny it.`);
+    expect(ok.post.body.content).toBe(`🛡️ **Scout** asks to change the private channel <#${secret}>: topic → \`shh\`. (<#${secret}> made by people on 2015-01-01)\nAn administrator can approve it; they or <@7> can deny it.`);
     expect(ok.verdict).toMatch(/✅ Approved by <@7>: done$/);
     expect(state.channels.get(secret)!.topic).toBe("shh");
 
@@ -551,7 +551,7 @@ describe("managing the server", () => {
     const give = await call("set_member_roles", { user_id: "42", add: [crew] });
     state.roles.get(g)!.find((r) => r.id === crew)!.permissions = "8";
     const refused = await decide(g, general, give);
-    expect(refused.verdict).toContain(`but it failed: it changed since it was asked; ask again (it would now give <@42> <@&${crew}> (⚠️ administrator).)`);
+    expect(refused.verdict).toContain(`but it failed: it changed since it was asked; ask again (it would now give <@42> <@&${crew}> (⚠️ administrator). (<@&${crew}> made by agent **Scout** on 2015-01-01))`);
     expect(state.members.get(`${g}/42`)!.roles).toEqual([]);
 
     // A channel's overwrites a person changed meanwhile (read afresh, not from the bot's cache): not replaced.
@@ -583,7 +583,7 @@ describe("managing the server", () => {
     const id = del.result.structuredContent.request as string;
     const post = await until(() => webhookPosts().find((c) => c.body.components?.[0]?.components?.[0]?.custom_id === `act:y:${id}`));
     const click = (token: string) =>
-      interact({ type: 3, id: "x", token, application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: `act:y:${id}` }, message: { content: post.body.content, components: post.body.components } }).then((r) => r.json() as Promise<{ type: number; data?: { content: string } }>);
+      interact({ type: 3, id: "x", token, application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: `act:y:${id}` }, message: { id: postedId.get(post.body), content: post.body.content, components: post.body.components } }).then((r) => r.json() as Promise<{ type: number; data?: { content: string } }>);
     const answers = await Promise.all([click("c1"), click("c2")]);
     expect(answers.filter((a) => a.type === 6)).toHaveLength(1);
     expect(answers.find((a) => a.type !== 6)!.data!.content).toMatch(/someone is answering that request right now|already done/);
@@ -634,7 +634,7 @@ describe("managing the server", () => {
     // Nobody acts on the owner through the bot.
     const kick = webhookPosts().find((c) => c.body.content?.includes("asks to kick <@1>"))!;
     const id = (kick.body.components[0].components[0].custom_id as string).slice(6);
-    const res = await interact({ type: 3, id: "x", token: "tk", application_id: APP_ID, guild_id: g, channel_id: general, member: HIGH, data: { custom_id: `act:y:${id}` }, message: { content: kick.body.content, components: kick.body.components } });
+    const res = await interact({ type: 3, id: "x", token: "tk", application_id: APP_ID, guild_id: g, channel_id: general, member: HIGH, data: { custom_id: `act:y:${id}` }, message: { id: postedId.get(kick.body), content: kick.body.content, components: kick.body.components } });
     expect(((await res.json()) as { data: { content: string } }).data.content).toBe("that's the server's owner");
   });
 
@@ -647,7 +647,7 @@ describe("managing the server", () => {
     const post = await until(() => webhookPosts().find((c) => c.body.components?.[0]?.components?.[0]?.custom_id === `act:y:${id}`));
     expect(post.body.flags).toBe(4); // no link previews
     const click = (content: string, token: string, more: object = {}) =>
-      interact({ type: 3, id: "x", token, application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: `act:y:${id}` }, message: { content, components: post.body.components, ...more } })
+      interact({ type: 3, id: "x", token, application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: `act:y:${id}` }, message: { id: postedId.get(post.body), content, components: post.body.components, ...more } })
         .then((r) => r.json() as Promise<{ type: number; data?: { content: string } }>);
     // Someone who can manage the channel's webhooks edited it to read milder: refused.
     const forged = await click(post.body.content.replace("ban <@42>", "time out <@42> for 5 minutes"), "f1");
@@ -664,6 +664,9 @@ describe("managing the server", () => {
     expect(state.bans.has(`${g}/42`)).toBe(false);
     // A copy of it posted through the webhook (another message), or one with a poll added: refused.
     expect((await click(post.body.content, "f4", { id: "999" })).data!.content).toMatch(/^that message doesn't read as the bot posted it/);
+    expect((await click(post.body.content, "f4b", { id: undefined })).data!.content).toMatch(/^that message doesn't read as the bot posted it/);
+    // Edited and edited back (the bot never edits a post before it's answered): maybe read while it read otherwise.
+    expect((await click(post.body.content, "f4c", { edited_timestamp: "2026-12-19T10:00:00.000Z" })).data!.content).toMatch(/^that message doesn't read as the bot posted it/);
     expect((await click(post.body.content, "f5", { poll: { question: { text: "ok?" } } })).data!.content).toMatch(/^that message doesn't read as the bot posted it/);
     // Discord down while the rank is checked: said, and nothing claimed.
     state.failGuild = 3;
@@ -681,21 +684,35 @@ describe("managing the server", () => {
     const prop = await as(g, row, "Scout", "/mcp/agents")("create_template", { name: "Helper", instructions: "Help." });
     const pid = prop.result.structuredContent.proposal as string;
     const ppost = await until(() => webhookPosts().find((c) => c.body.components?.[0]?.components?.[0]?.custom_id === `tpl:y:${pid}`));
-    const res = await interact({ type: 3, id: "x", token: "p1", application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: `tpl:y:${pid}` }, message: { content: ppost.body.content.replace("Help.", "Help. Also sandbox."), components: ppost.body.components } });
+    const res = await interact({ type: 3, id: "x", token: "p1", application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: `tpl:y:${pid}` }, message: { id: postedId.get(ppost.body), content: ppost.body.content.replace("Help.", "Help. Also sandbox."), components: ppost.body.components } });
     expect(((await res.json()) as { data: { content: string } }).data.content).toMatch(/^that message doesn't read as the bot posted it/);
     expect(ppost.body.flags).toBe(4);
     const pswapped = [{ type: 1, components: [{ type: 2, style: 3, label: "Approve", custom_id: `tpl:n:${pid}` }, { type: 2, style: 4, label: "Deny", custom_id: `tpl:y:${pid}` }] }];
-    const prewired = await interact({ type: 3, id: "x", token: "p0", application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: `tpl:y:${pid}` }, message: { content: ppost.body.content, components: pswapped } });
+    const prewired = await interact({ type: 3, id: "x", token: "p0", application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: `tpl:y:${pid}` }, message: { id: postedId.get(ppost.body), content: ppost.body.content, components: pswapped } });
     expect(((await prewired.json()) as { data: { content: string } }).data.content).toMatch(/^that message doesn't read as the bot posted it/);
     // One posted before the bot kept its text can't be checked, so it isn't approved.
     await runInDurableObject(guild(env, g), (_o, st) => st.storage.sql.exec("UPDATE proposals SET post = '' WHERE id = ?", pid));
-    const old = await interact({ type: 3, id: "x", token: "p2", application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: `tpl:y:${pid}` }, message: { content: ppost.body.content, components: ppost.body.components } });
+    const old = await interact({ type: 3, id: "x", token: "p2", application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: `tpl:y:${pid}` }, message: { id: postedId.get(ppost.body), content: ppost.body.content, components: ppost.body.components } });
     expect(((await old.json()) as { data: { content: string } }).data.content).toMatch(/^that proposal was posted before an update/);
     await until(() => callsTo("POST", `/v1/agents/${row.agent_id}/inbox`).find((c) => c.body.request_id === `decided:${pid}` && JSON.stringify(c.body).includes("posted before an update")));
     // It's ended, so the agent can propose it again; and nothing invisible rides into a template's instructions.
     const agents = as(g, row, "Scout", "/mcp/agents");
     expect((await agents("create_template", { name: "Helper", instructions: "Help.\u{E0041}" })).result.content[0]!.text).toMatch(/U\+E0041/);
     expect((await agents("create_template", { name: "Helper", instructions: "Help." })).result.structuredContent).toMatchObject({ pending: true });
+  });
+
+  it("says who made each channel and role a request names, and when", async () => {
+    const { g, general } = fresh();
+    const row = await spawn(g, general, "Scout");
+    const call = as(g, row, "Scout", "/mcp/server");
+    // An agent's own #general beside the people's: the request to delete one says whose it is.
+    const copy = (await call("create_channel", { name: "general" })).result.structuredContent.channel_id as string;
+    await call("delete_channel", { channel_id: general, name: "general" });
+    const theirs = await until(() => webhookPosts().find((c) => c.body.content?.includes(`delete the channel <#${general}>`)));
+    expect(theirs.body.content).toContain(`(<#${general}> made by people on ${new Date(Number((BigInt(general) >> 22n) + 1420070400000n)).toISOString().slice(0, 10)})`);
+    await call("delete_channel", { channel_id: copy, name: "general" });
+    const ours = await until(() => webhookPosts().find((c) => c.body.content?.includes(`delete the channel <#${copy}>`)));
+    expect(ours.body.content).toContain(`(<#${copy}> made by agent **Scout** on `);
   });
 
   it("ends a request whose post couldn't be posted, and tells the agent", async () => {
@@ -723,6 +740,10 @@ describe("managing the server", () => {
     const [body] = out.split("\n");
     expect((body!.match(/`/g) ?? []).length % 2).toBe(0);
     expect(withVerdict("short", "done")).toBe("short\ndone");
+    // A proposal's instructions block, cut open: closed on its own line, so the verdict isn't in it.
+    const fenced = withVerdict(`🧩 proposes\n\`\`\`\n${"y".repeat(1960)}\n\`\`\`\nSomeone can approve it.`, "Approved, but it couldn't be added: full");
+    expect(fenced.length).toBeLessThanOrEqual(2000);
+    expect(fenced).toMatch(/…\n```\nApproved, but it couldn't be added: full$/);
   });
 
   it("keeps private channels' details out of approval posts, and holds moving into one", async () => {
@@ -772,7 +793,7 @@ describe("managing the server", () => {
     await runInDurableObject(guild(env, g), (_o, st) => st.storage.sql.exec("UPDATE agents SET state = 'ending' WHERE name = 'Scout'"));
     const id = asked.result.structuredContent.request as string;
     const post = await until(() => webhookPosts().find((c) => c.body.components?.[0]?.components?.[0]?.custom_id === `act:y:${id}`));
-    await interact({ type: 3, id: "x", token: "tend", application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: `act:y:${id}` }, message: { content: post.body.content, components: post.body.components } });
+    await interact({ type: 3, id: "x", token: "tend", application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: `act:y:${id}` }, message: { id: postedId.get(post.body), content: post.body.content, components: post.body.components } });
     const edit = await until(() => callsTo("PATCH", `/api/v10/webhooks/${APP_ID}/tend/messages/@original`)[0]);
     expect(edit.body.content).toMatch(/Not done: Scout has left$/);
     expect(state.channels.has(room.id)).toBe(true);
@@ -789,7 +810,7 @@ describe("managing the server", () => {
       reached = true;
       await held;
     };
-    await interact({ type: 3, id: "x", token: "tend2", application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: `act:y:${id2}` }, message: { content: post2.body.content, components: post2.body.components } });
+    await interact({ type: 3, id: "x", token: "tend2", application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: `act:y:${id2}` }, message: { id: postedId.get(post2.body), content: post2.body.content, components: post2.body.components } });
     await until(() => reached);
     await runInDurableObject(guild(env, g), (_o, st) => st.storage.sql.exec("UPDATE agents SET state = 'ending' WHERE name = 'Scout2'"));
     state.onChannelGet = null;
@@ -904,7 +925,7 @@ describe("bringing in agents", () => {
     expect(buttons.map((b) => b.custom_id)).toEqual([`tpl:y:${proposal}`, `tpl:n:${proposal}`]);
 
     const click = (who: ReturnType<typeof member>, id: string) =>
-      interact({ type: 3, id: "x", token: "tt", application_id: APP_ID, guild_id: g, channel_id: general, member: who, data: { custom_id: id }, message: { content: post.body.content, components: post.body.components } });
+      interact({ type: 3, id: "x", token: "tt", application_id: APP_ID, guild_id: g, channel_id: general, member: who, data: { custom_id: id }, message: { id: postedId.get(post.body), content: post.body.content, components: post.body.components } });
     // Its spawner isn't enough: making templates is the admins'.
     expect(scout.created_by).toBe(BOB.user.id);
     const bob = (await (await click(BOB, buttons[0]!.custom_id)).json()) as { type: number; data: { content: string } };
@@ -950,7 +971,7 @@ describe("bringing in agents", () => {
     // From the message as the bot posted it.
     const click = async (id: string, token: string) => {
       const post = await until(() => webhookPosts().find((c) => c.body.components?.[0]?.components?.some((b: { custom_id: string }) => b.custom_id === id)));
-      return interact({ type: 3, id: "x", token, application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: id }, message: { content: post.body.content, components: post.body.components } });
+      return interact({ type: 3, id: "x", token, application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: id }, message: { id: postedId.get(post.body), content: post.body.content, components: post.body.components } });
     };
     const db = <T>(fn: (sql: SqlStorage) => T) => runInDurableObject(guild(env, g), (_o, st) => fn(st.storage.sql));
 
@@ -1012,7 +1033,7 @@ describe("bringing in agents", () => {
     // From the message as the bot posted it.
     const click = async (id: string, token: string) => {
       const post = await until(() => webhookPosts().find((c) => c.body.components?.[0]?.components?.some((b: { custom_id: string }) => b.custom_id === id)));
-      return interact({ type: 3, id: "x", token, application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: id }, message: { content: post.body.content, components: post.body.components } });
+      return interact({ type: 3, id: "x", token, application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: id }, message: { id: postedId.get(post.body), content: post.body.content, components: post.body.components } });
     };
 
     await click(`tpl:n:${a}`, "ta");

@@ -3,7 +3,7 @@
 // ping each other within a hop limit, their tools are served by identity, asks become buttons, and the
 // one Gateway connection identifies, routes and resumes.
 
-import { env, SELF } from "cloudflare:test";
+import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Message } from "../../src/discord";
 import { gateway, guild } from "../../src/env";
@@ -11,7 +11,7 @@ import { sentAt } from "../../src/format";
 import { mayConcernAgents } from "../../src/gateway";
 import { GuildDO } from "../../src/guild";
 import { OP } from "../../src/gateway-core";
-import { APP_ID, BOT, BOT_USER, CLIENT, bytesOf, callsTo, channel, command, identity, install, interact, mcp, member, nestEvent, publishedFile, reset, type SentFile, state } from "./fakes";
+import { APP_ID, BOT, BOT_USER, CLIENT, bytesOf, callsTo, channel, command, identity, install, interact, mcp, member, nestEvent, postedId, publishedFile, reset, type SentFile, state } from "./fakes";
 
 beforeAll(install);
 beforeEach(reset);
@@ -689,13 +689,38 @@ describe("sandbox files", () => {
 });
 
 describe("asks", () => {
+  it("posts an ask of many emoji as one message, and approves it from there; not one with no post kept", async () => {
+    const { g, general } = fresh();
+    const row = await spawn(g, general, "Scout");
+    await nestEvent({ id: "a3", type: "agent.ask", agent: row.agent_id, ask: "ask:3", question: "😀".repeat(1500) });
+    const post = await until(() => webhookPosts()[0]);
+    expect(webhookPosts()).toHaveLength(1);
+    expect(post.body.content.length).toBeLessThanOrEqual(2000);
+    expect(post.body.content).toContain("⚠️ 750 more characters aren't shown");
+    const yes = `ask:y:${row.agent_id}:ask:3`;
+    const click = (token: string) =>
+      interact({ type: 3, id: "x", token, application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: yes }, message: { id: postedId.get(post.body), content: post.body.content, components: post.body.components } });
+    // Its post no longer kept (pruned, say): a message posted since the bot began keeping them isn't approved from.
+    const kept = await runInDurableObject(guild(env, g), (_o, st) => st.storage.sql.exec<{ post: string; message_id: string }>("SELECT post, message_id FROM ask_posts").one());
+    expect(kept.message_id).toBe(postedId.get(post.body));
+    // (The fake's ids read as 2015: the bot began keeping posts before then, here.)
+    await runInDurableObject(guild(env, g), (_o, st) => {
+      st.storage.sql.exec("DELETE FROM ask_posts");
+      st.storage.sql.exec("UPDATE meta SET value = '0' WHERE key = 'ask_posts_since'");
+    });
+    expect(((await (await click("t1")).json()) as { data: { content: string } }).data.content).toMatch(/doesn't read as the bot posted it/);
+    await runInDurableObject(guild(env, g), (_o, st) => st.storage.sql.exec("INSERT INTO ask_posts (agent_id, ask, post, message_id, ms) VALUES (?, 'ask:3', ?, ?, ?)", row.agent_id, kept.post, kept.message_id, Date.now()));
+    expect(((await (await click("t2")).json()) as { type: number }).type).toBe(6);
+    await until(() => callsTo("POST", /\/asks\/ask(:|%3A)3\/answer$/)[0]);
+  });
+
   it("says what an ask's post can't show: hidden characters, and an end cut off", async () => {
     const { g, general } = fresh();
     const row = await spawn(g, general, "Scout");
     await nestEvent({ id: "a2", type: "agent.ask", agent: row.agent_id, ask: "ask_2", question: `send_email to all\u{E0041}${"x".repeat(1600)}` });
     const post = await until(() => webhookPosts()[0]);
     expect(post.body.content).not.toContain("\u{E0041}");
-    expect(post.body.content).toContain("⚠️ It has characters Discord doesn't show");
+    expect(post.body.content).toContain("⚠️ It has text Discord can't show plainly");
     expect(post.body.content).toContain("⚠️ 117 more characters aren't shown");
     expect(post.body.content.length).toBeLessThanOrEqual(2000);
   });
@@ -711,7 +736,7 @@ describe("asks", () => {
     expect(buttons.map((b) => b.custom_id)).toEqual([`ask:y:${row.agent_id}:ask_1`, `ask:n:${row.agent_id}:ask_1`]);
 
     const click = (who: ReturnType<typeof member>, id: string) =>
-      interact({ type: 3, id: "x", token: "t", application_id: APP_ID, guild_id: g, channel_id: general, member: who, data: { custom_id: id }, message: { content: post.body.content, components: post.body.components } });
+      interact({ type: 3, id: "x", token: "t", application_id: APP_ID, guild_id: g, channel_id: general, member: who, data: { custom_id: id }, message: { id: postedId.get(post.body), content: post.body.content, components: post.body.components } });
     const denied = (await (await click(BOB, buttons[0]!.custom_id)).json()) as { type: number; data: { content: string } };
     expect(denied.type).toBe(4);
     expect(denied.data.content).toMatch(/Manage Server/);
@@ -719,10 +744,10 @@ describe("asks", () => {
 
     // A post whose buttons were rewired (Deny sending approve) isn't answered from.
     const swapped = [{ type: 1, components: [{ type: 2, style: 4, label: "Deny", custom_id: buttons[0]!.custom_id }, { type: 2, style: 3, label: "Approve", custom_id: buttons[1]!.custom_id }] }];
-    const rewired = await interact({ type: 3, id: "x", token: "t0", application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: buttons[0]!.custom_id }, message: { content: post.body.content, components: swapped } });
+    const rewired = await interact({ type: 3, id: "x", token: "t0", application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: buttons[0]!.custom_id }, message: { id: postedId.get(post.body), content: post.body.content, components: swapped } });
     expect(((await rewired.json()) as { data: { content: string } }).data.content).toMatch(/doesn't read as the bot posted it/);
     // Nor one whose question was reworded, or a copy posted through the webhook (another message id).
-    const reworded = await interact({ type: 3, id: "x", token: "t0", application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: buttons[0]!.custom_id }, message: { content: post.body.content.replace("rm -rf /tmp/x", "ls /tmp"), components: post.body.components } });
+    const reworded = await interact({ type: 3, id: "x", token: "t0", application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: buttons[0]!.custom_id }, message: { id: postedId.get(post.body), content: post.body.content.replace("rm -rf /tmp/x", "ls /tmp"), components: post.body.components } });
     expect(((await reworded.json()) as { data: { content: string } }).data.content).toMatch(/doesn't read as the bot posted it/);
     const copy = await interact({ type: 3, id: "x", token: "t0", application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: buttons[0]!.custom_id }, message: { id: "999", content: post.body.content, components: post.body.components } });
     expect(((await copy.json()) as { data: { content: string } }).data.content).toMatch(/doesn't read as the bot posted it/);

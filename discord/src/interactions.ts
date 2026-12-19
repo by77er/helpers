@@ -28,7 +28,7 @@ export interface Interaction {
   member?: { user: { id: string; username: string }; permissions: string; roles?: string[] };
   user?: { id: string; username: string };
   data?: { name?: string; options?: Option[]; custom_id?: string };
-  message?: { id?: string; content?: string; embeds?: unknown[]; attachments?: unknown[]; components?: unknown[]; poll?: unknown };
+  message?: { id?: string; edited_timestamp?: string | null; content?: string; embeds?: unknown[]; attachments?: unknown[]; components?: unknown[]; poll?: unknown };
 }
 
 const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
@@ -67,7 +67,9 @@ export async function interaction(i: Interaction, env: Env): Promise<Response> {
     // The clicked message as people saw it: its text, or something that can't match a stored post if anything else
     // (an embed, a file) was added to it, so an edited approval post can't be approved.
     const extra = (i.message?.embeds?.length ?? 0) + (i.message?.attachments?.length ?? 0) + (i.message?.poll ? 1 : 0);
-    const shown = extra ? `${i.message?.content ?? ""}\n[and ${extra} embed(s), file(s) or poll]` : i.message?.content ?? "";
+    // An edited one too: the bot never edits a post before it's answered, so it was edited back, maybe after it was read.
+    const edited = i.message?.edited_timestamp ? "\n[edited]" : "";
+    const shown = `${i.message?.content ?? ""}${extra ? `\n[and ${extra} embed(s), file(s) or poll]` : ""}${edited}`;
     const buttons = buttonFace(i.message?.components);
     // An agent's proposed template: the template is made from the guild's outbox, which then edits the message.
     const t = /^tpl:([yn]):(p[0-9a-f]{1,32})$/.exec(i.data?.custom_id ?? "");

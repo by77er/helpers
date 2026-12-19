@@ -442,8 +442,10 @@ async function discord(method: string, url: URL, body: any, headers: Headers): P
       threadId = next("6");
       state.channels.set(threadId, { id: threadId, type: 11, guild_id: forum.guild_id, name: body.thread_name, parent_id: forum.id, thread_metadata: { archived: false } });
     }
+    const posted = next("5");
+    postedId.set(body as object, posted);
     return json({
-      id: next("5"), channel_id: threadId, content: body.content, webhook_id: m[1], author: { id: m[1], username: body.username },
+      id: posted, channel_id: threadId, content: body.content, webhook_id: m[1], author: { id: m[1], username: body.username },
       attachments: files.map((f, i) => ({ id: String(i), filename: f.name, size: f.bytes.length })),
     });
   }
@@ -586,6 +588,9 @@ async function bodyOf(req: Request, url: URL): Promise<any> {
     return text;
   }
 }
+
+/** The id each webhook post was given, by its recorded body (so a test clicks the message as Discord would send it). */
+export const postedId = new WeakMap<object, string>();
 
 export function install(): void {
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
