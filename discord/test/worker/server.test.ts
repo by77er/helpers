@@ -1,5 +1,5 @@
 // The tools beyond posting, end to end: managing the server (/mcp/server: channels, threads, permissions, roles,
-// members, invites and events, as an administrator, with an admin's approval for what deletes or grants) and bringing
+// members, invites and events, as an administrator; the bot holds what deletes or grants for an admin's approval) and bringing
 // in agents (/mcp/agents: spawning, always allowed; templates an agent proposes, made only once someone with Manage
 // Server approves).
 
@@ -52,6 +52,29 @@ function as(g: string, row: { agent_id: string | null }, name: string, path: "/m
 const webhookPosts = () => callsTo("POST", /^\/api\/v10\/webhooks\/\d+\/[^/]+$/);
 const notes = (agent: string) => callsTo("POST", `/v1/agents/${agent}/inbox`).map((c) => c.body.text as string);
 
+/**
+ * Answers the server change `answer` was held for, as `who` (Approve, or Deny): what Discord showed, and either the
+ * refusal or the message's last word and what the agent was told.
+ */
+async function decide(g: string, chan: string, answer: ToolAnswer, who = ADMIN, approve = true) {
+  expect(answer.result.structuredContent).toMatchObject({ pending: true });
+  const id = answer.result.structuredContent.request as string;
+  const post = await until(() => webhookPosts().find((c) => c.body.components?.[0]?.components?.[0]?.custom_id === `act:y:${id}`));
+  expect(post.body.components[0].components.map((b: { custom_id: string }) => b.custom_id)).toEqual([`act:y:${id}`, `act:n:${id}`]);
+  const token = `t${id}${Math.random().toString(36).slice(2, 8)}`;
+  const res = await interact({
+    type: 3, id: "x", token, application_id: APP_ID, guild_id: g, channel_id: chan, member: who, data: { custom_id: `act:${approve ? "y" : "n"}:${id}` }, message: { content: post.body.content },
+  });
+  const body = (await res.json()) as { type: number; data?: { content: string } };
+  if (body.type !== 6) return { post, refused: body.data!.content, verdict: "", note: "" };
+  const edit = await until(() => callsTo("PATCH", `/api/v10/webhooks/${APP_ID}/${token}/messages/@original`)[0]);
+  const note = await until(() => callsTo("POST", /^\/v1\/agents\/[^/]+\/inbox$/).find((c) => c.body.request_id === `acted:${id}`));
+  return { post, refused: "", verdict: edit.body.content as string, note: note.body.text as string };
+}
+
+/** What a change did, from the agent's message about it. */
+const result = (note: string) => JSON.parse(note.split(" Result: ")[1]!);
+
 describe("the tool servers", () => {
   it("lists each set at its own URL, takes only a token for that URL, and calls only its own tools", async () => {
     const list = async (path: string) =>
@@ -77,7 +100,7 @@ describe("the tool servers", () => {
 
 describe("managing the server", () => {
   it("makes channels of every kind anywhere, changes and deletes any channel, and names what it deletes", async () => {
-    const { g, general } = fresh();
+    const { g, general, secret } = fresh();
     const row = await spawn(g, general, "Scout");
     const call = as(g, row, "Scout", "/mcp/server");
     const open = channel(g, `${g}4`, "Projects", { type: 4 });
@@ -106,14 +129,25 @@ describe("managing the server", () => {
     expect((await call("edit_channel", { channel_id: id, archived: true })).result.content[0]!.text).toBe("only a thread is archived");
     expect((await call("edit_channel", { channel_id: id })).result.content[0]!.text).toMatch(/^nothing to change/);
 
-    // A person's channel too, private or not.
+    // A person's public channel at once; a private one agents didn't make waits for an admin.
     expect((await call("edit_channel", { channel_id: general, topic: "everything" })).result.isError).toBeUndefined();
     expect(state.channels.get(general)!.topic).toBe("everything");
+    const held = await call("edit_channel", { channel_id: secret, topic: "shh" });
+    expect(callsTo("PATCH", `/api/v10/channels/${secret}`)).toEqual([]);
+    const ok = await decide(g, general, held);
+    expect(ok.post.body.content).toContain(`🛡️ **Scout** asks to change the private channel <#${secret}>: topic → "shh".`);
+    expect(ok.verdict).toMatch(/✅ Approved by <@7>: done$/);
+    expect(state.channels.get(secret)!.topic).toBe("shh");
 
-    // Named, so the approval shows which channel; the wrong name is refused.
+    // Named, so the agent means this one; a private channel's real name isn't told.
     expect((await call("delete_channel", { channel_id: id, name: "general" })).result.content[0]!.text).toBe("that channel is called launch, not general");
-    const gone = await call("delete_channel", { channel_id: id, name: "#Launch" });
-    expect(gone.result.structuredContent).toEqual({ ok: true, deleted: id });
+    expect((await call("delete_channel", { channel_id: secret, name: "general" })).result.content[0]!.text).toBe(`that isn't the name of channel ${secret}`);
+    const asked = await call("delete_channel", { channel_id: id, name: "#Launch" });
+    expect(state.channels.has(id)).toBe(true);
+    const gone = await decide(g, general, asked);
+    expect(gone.post.body.content).toContain(`asks to delete the channel <#${id}>, with its messages.`);
+    expect(result(gone.note)).toEqual({ ok: true, deleted: id });
+    expect(gone.note).toMatch(/^alice approved your delete_channel; it's done\./);
     expect(state.channels.has(id)).toBe(false);
     expect((await call("edit_channel", { channel_id: id, name: "again" })).result.content[0]!.text).toBe("that isn't a channel of this server");
     // Another server's channel isn't this one's.
@@ -161,30 +195,38 @@ describe("managing the server", () => {
     expect((await call("set_permissions", { channel_id: thread, target_id: g, deny: ["view_channel"] })).result.content[0]!.text).toMatch(/a thread has its channel's permissions/);
   });
 
-  it("sets who may see and do what in a channel, by permission name", async () => {
+  it("sets who may see and do what in a channel, by permission name, once an admin approves", async () => {
     const { g, general } = fresh();
     const row = await spawn(g, general, "Scout");
     const call = as(g, row, "Scout", "/mcp/server");
     const room = channel(g, `${g}8`, "planning");
     const team = (await call("create_role", { name: "Planners" })).result.structuredContent.role_id as string;
 
-    const r = await call("set_permissions", { channel_id: room.id, target_id: g, deny: ["View_Channel"] });
-    expect(r.result.structuredContent).toMatchObject({ ok: true, deny: ["view_channel"], allow: [], removed: false });
-    await call("set_permissions", { channel_id: room.id, target_id: team, allow: ["view_channel", "send_messages"] });
+    const asked = await call("set_permissions", { channel_id: room.id, target_id: g, deny: ["View_Channel"] });
+    expect(state.channels.get(room.id)!.permission_overwrites).toEqual([]);
+    const r = await decide(g, general, asked);
+    expect(r.post.body.content).toContain(`asks to set what @everyone may do in <#${room.id}>: deny view_channel.`);
+    expect(result(r.note)).toMatchObject({ ok: true, deny: ["view_channel"], allow: [], removed: false });
+    const t = await decide(g, general, await call("set_permissions", { channel_id: room.id, target_id: team, allow: ["view_channel", "send_messages"] }));
+    expect(t.post.body.content).toContain(`<@&${team}> may do in <#${room.id}>: allow view_channel, send_messages.`);
     expect(state.channels.get(room.id)!.permission_overwrites).toEqual([
       { id: g, type: 0, allow: "0", deny: String(1 << 10) },
       { id: team, type: 0, allow: String((1 << 10) | (1 << 11)), deny: "0" },
     ]);
     // Private now: the agent's own tools treat it as such (its cache of the channel was dropped).
     expect((await as(g, row, "Scout", "/mcp")("read_messages", { channel_id: room.id })).result.content[0]!.text).toMatch(/isn't public/);
-    await call("set_permissions", { channel_id: room.id, target_id: "123", target: "member", allow: ["view_channel"] });
+    await decide(g, general, await call("set_permissions", { channel_id: room.id, target_id: "123", target: "member", allow: ["view_channel"] }));
     expect(state.channels.get(room.id)!.permission_overwrites!.at(-1)).toMatchObject({ id: "123", type: 1 });
     // Both empty: the overwrite goes.
-    expect((await call("set_permissions", { channel_id: room.id, target_id: "123", target: "member" })).result.structuredContent).toMatchObject({ removed: true });
+    const rm = await decide(g, general, await call("set_permissions", { channel_id: room.id, target_id: "123", target: "member" }));
+    expect(rm.post.body.content).toContain("remove its overwrite");
+    expect(result(rm.note)).toMatchObject({ removed: true });
     expect(state.channels.get(room.id)!.permission_overwrites!.map((o) => o.id)).toEqual([g, team]);
 
     expect((await call("set_permissions", { channel_id: room.id, target_id: g, allow: ["fly"] })).result.content[0]!.text).toBe("there's no permission called fly");
     expect((await call("set_permissions", { channel_id: room.id, target_id: g, allow: ["speak"], deny: ["speak"] })).result.content[0]!.text).toMatch(/not both/);
+    // Server-wide permissions aren't a channel's: Discord would refuse them.
+    expect((await call("set_permissions", { channel_id: room.id, target_id: team, allow: ["kick_members", "send_messages"] })).result.content[0]!.text).toBe("kick_members: server-wide, not per channel (set_role_permissions)");
     // An agent's role is the bot's to manage.
     expect((await call("set_permissions", { channel_id: room.id, target_id: row.role_id!, allow: ["view_channel"] })).result.content[0]!.text).toMatch(/an agent's role/);
   });
@@ -193,7 +235,12 @@ describe("managing the server", () => {
     const { g, general } = fresh();
     const row = await spawn(g, general, "Scout");
     const call = as(g, row, "Scout", "/mcp/server");
-    state.roles.set(g, [...(state.roles.get(g) ?? []), { id: `${g}31`, name: "Server Booster", permissions: "0", managed: true, position: 9 }]);
+    const mods = `${g}32`;
+    state.roles.set(g, [
+      ...(state.roles.get(g) ?? []),
+      { id: `${g}31`, name: "Server Booster", permissions: "0", managed: true, position: 9 },
+      { id: mods, name: "Mods", permissions: String((1n << 1n) | (1n << 47n)), position: 8 },
+    ]);
     state.members.set(`${g}/42`, { user: { id: "42", username: "dana", global_name: "Dana" }, nick: "D", roles: [], joined_at: "2026-01-02T00:00:00.000Z" });
 
     const made = await call("create_role", { name: "Events", color: "#ff8800", mentionable: true });
@@ -201,8 +248,20 @@ describe("managing the server", () => {
     expect(made.result.structuredContent).toEqual({ role_id: events, name: "Events", mention: `<@&${events}>` });
     // No permissions of its own: those take set_role_permissions (and an admin's approval).
     expect(callsTo("POST", `/api/v10/guilds/${g}/roles`).at(-1)!.body).toEqual({ name: "Events", permissions: "0", color: 0xff8800, mentionable: true });
+    // A role agents made, at once; a person's waits for an admin, who sees what it grants.
     expect((await call("edit_role", { role_id: events, name: "Event crew", hoist: true })).result.isError).toBeUndefined();
-    expect((await call("set_role_permissions", { role_id: events, permissions: ["manage_events", "create_events"] })).result.structuredContent.permissions).toEqual(["manage_events", "create_events"]);
+    const ping = await call("edit_role", { role_id: mods, mentionable: true });
+    expect(state.roles.get(g)!.find((r) => r.id === mods)!.mentionable).toBeUndefined();
+    const pinged = await decide(g, general, ping);
+    expect(pinged.post.body.content).toContain(`asks to change the role <@&${mods}> (permissions: kick_members): mentionable → true.`);
+    expect(state.roles.get(g)!.find((r) => r.id === mods)!.mentionable).toBe(true);
+
+    const perms = await decide(g, general, await call("set_role_permissions", { role_id: events, permissions: ["manage_events", "create_events"] }));
+    expect(perms.post.body.content).toContain(`asks to set <@&${events}>'s server-wide permissions to: manage_events, create_events (now: none).`);
+    expect(result(perms.note).permissions).toEqual(["manage_events", "create_events"]);
+    // A bit this app has no name for stays as it was.
+    await decide(g, general, await call("set_role_permissions", { role_id: mods, permissions: ["ban_members"] }));
+    expect(state.roles.get(g)!.find((r) => r.id === mods)!.permissions).toBe(String((1n << 2n) | (1n << 47n)));
 
     const roles = (await call("list_roles")).result.structuredContent.roles as { id: string; name: string; permissions: string[]; agent?: string; managed?: boolean }[];
     expect(roles.find((r) => r.id === events)).toMatchObject({ name: "Event crew", color: "#ff8800", hoist: true, mentionable: true, permissions: ["manage_events", "create_events"] });
@@ -210,102 +269,170 @@ describe("managing the server", () => {
     expect(roles.find((r) => r.id === `${g}31`)).toMatchObject({ managed: true });
     expect(roles.at(-1)).toMatchObject({ id: g, name: "@everyone" });
 
-    expect((await call("edit_role", { role_id: row.role_id!, name: "mine" })).result.content[0]!.text).toMatch(/Scout is an agent's role|an agent's role/);
+    expect((await call("edit_role", { role_id: row.role_id!, name: "mine" })).result.content[0]!.text).toMatch(/an agent's role/);
     expect((await call("delete_role", { role_id: g, name: "@everyone" })).result.content[0]!.text).toBe("that's @everyone: every member has it");
     expect((await call("set_member_roles", { user_id: "42", add: [g] })).result.content[0]!.text).toBe("that's @everyone: every member has it");
     expect((await call("set_member_roles", { user_id: "42", add: [`${g}31`] })).result.content[0]!.text).toMatch(/managed by an integration/);
     expect((await call("set_member_roles", { user_id: "42", add: [row.role_id] })).result.content[0]!.text).toMatch(/an agent's role/);
 
-    expect((await call("set_member_roles", { user_id: "42", add: [events] })).result.structuredContent).toMatchObject({ ok: true, added: [events] });
+    const give = await call("set_member_roles", { user_id: "42", add: [events] });
+    expect(state.members.get(`${g}/42`)!.roles).toEqual([]);
+    const given = await decide(g, general, give);
+    expect(given.post.body.content).toContain(`asks to give <@42> <@&${events}> (permissions: manage_events, create_events).`);
+    expect(result(given.note)).toMatchObject({ ok: true, added: [events] });
     const dana = (await call("get_member", { user_id: "42" })).result.structuredContent;
     expect(dana).toMatchObject({ username: "dana", name: "Dana", nick: "D", mention: "<@42>", roles: [{ id: events, name: "Event crew" }] });
-    expect((await call("set_member_roles", { user_id: "42", remove: [events] })).result.isError).toBeUndefined();
+    await decide(g, general, await call("set_member_roles", { user_id: "42", remove: [events] }));
     expect(state.members.get(`${g}/42`)!.roles).toEqual([]);
     expect((await call("get_member", { user_id: "43" })).result.content[0]!.text).toBe("they aren't a member of this server");
 
     expect((await call("delete_role", { role_id: events, name: "Events" })).result.content[0]!.text).toBe("that role is called Event crew, not Events");
-    expect((await call("delete_role", { role_id: events, name: "@event crew" })).result.structuredContent).toEqual({ ok: true, deleted: events });
+    const del = await decide(g, general, await call("delete_role", { role_id: events, name: "@event crew" }));
+    expect(result(del.note)).toEqual({ ok: true, deleted: events });
+    expect(state.roles.get(g)!.some((r) => r.id === events)).toBe(false);
+  });
+
+  it("changing what @everyone may do changes which channels are public to agents", async () => {
+    const { g, general } = fresh();
+    const row = await spawn(g, general, "Scout");
+    const room = channel(g, `${g}8`, "planning");
+    const read = () => as(g, row, "Scout", "/mcp")("read_messages", { channel_id: room.id });
+    expect((await read()).result.isError).toBeUndefined();
+    await decide(g, general, await as(g, row, "Scout", "/mcp/server")("set_role_permissions", { role_id: g, permissions: ["send_messages"] }));
+    expect((await read()).result.content[0]!.text).toMatch(/isn't public/);
   });
 
   it("moderates members, deletes messages, makes invites and schedules events", async () => {
-    const { g, general } = fresh();
+    const { g, general, secret } = fresh();
     const row = await spawn(g, general, "Scout");
     const call = as(g, row, "Scout", "/mcp/server");
     state.members.set(`${g}/42`, { user: { id: "42", username: "dana" }, roles: [], joined_at: "2026-01-02T00:00:00.000Z" });
     state.members.set(`${g}/43`, { user: { id: "43", username: "eve" }, roles: [], joined_at: "2026-01-02T00:00:00.000Z" });
 
-    const t = await call("moderate_member", { user_id: "42", action: "timeout", minutes: 10, reason: "spam" });
-    expect(Date.parse(t.result.structuredContent.timed_out_until) - Date.now()).toBeGreaterThan(9 * 60_000);
+    // Checked before anyone is asked.
+    expect((await call("moderate_member", { user_id: "42", action: "timeout", reason: "x" })).result.content[0]!.text).toMatch(/needs minutes/);
+    expect((await call("moderate_member", { user_id: APP_ID, action: "kick", reason: "x" })).result.content[0]!.text).toBe("that's the bot itself");
+    const asked = await call("moderate_member", { user_id: "42", action: "timeout", minutes: 10, reason: "spam" });
+    expect(callsTo("PATCH", `/api/v10/guilds/${g}/members/42`)).toEqual([]);
+    const t = await decide(g, general, asked);
+    expect(t.post.body.content).toContain("asks to time out <@42> for 10 minutes. Reason: spam");
+    const until10 = result(t.note).timed_out_until as string;
+    expect(Date.parse(until10) - Date.now()).toBeGreaterThan(9 * 60_000);
     const patch = callsTo("PATCH", `/api/v10/guilds/${g}/members/42`)[0]!;
     expect(patch.headers.get("x-audit-log-reason")).toBe(encodeURIComponent("agent Scout: spam"));
-    expect((await call("get_member", { user_id: "42" })).result.structuredContent.timed_out_until).toBe(t.result.structuredContent.timed_out_until);
-    await call("moderate_member", { user_id: "42", action: "end_timeout", reason: "sorted" });
+    expect((await call("get_member", { user_id: "42" })).result.structuredContent.timed_out_until).toBe(until10);
+    await decide(g, general, await call("moderate_member", { user_id: "42", action: "end_timeout", reason: "sorted" }));
     expect(state.members.get(`${g}/42`)!.communication_disabled_until).toBeNull();
-    expect((await call("moderate_member", { user_id: "42", action: "timeout", reason: "x" })).result.content[0]!.text).toMatch(/needs minutes/);
-    await call("moderate_member", { user_id: "42", action: "kick", reason: "left the rules" });
+    await decide(g, general, await call("moderate_member", { user_id: "42", action: "kick", reason: "left the rules" }));
     expect(state.members.has(`${g}/42`)).toBe(false);
-    await call("moderate_member", { user_id: "43", action: "ban", delete_message_hours: 24, reason: "raid" });
+    const ban = await decide(g, general, await call("moderate_member", { user_id: "43", action: "ban", delete_message_hours: 24, reason: "raid" }));
+    expect(ban.post.body.content).toContain("asks to ban <@43>, deleting their messages from the last 24 hours. Reason: raid");
     expect(callsTo("PUT", `/api/v10/guilds/${g}/bans/43`)[0]!.body).toEqual({ delete_message_seconds: 86400 });
     expect(state.bans.has(`${g}/43`)).toBe(true);
-    await call("moderate_member", { user_id: "43", action: "unban", reason: "appeal" });
-    expect((await call("moderate_member", { user_id: "43", action: "unban", reason: "again" })).result.content[0]!.text).toBe("they aren't banned");
-    expect((await call("moderate_member", { user_id: APP_ID, action: "kick", reason: "x" })).result.content[0]!.text).toBe("that's the bot itself");
+    await decide(g, general, await call("moderate_member", { user_id: "43", action: "unban", reason: "appeal" }));
+    // Checked again when it runs: what was true when it was asked may not be now.
+    const again = await decide(g, general, await call("moderate_member", { user_id: "43", action: "unban", reason: "again" }));
+    expect(again.verdict).toMatch(/Approved by <@7>, but it failed: they aren't banned$/);
+    expect(again.note).toBe("alice approved your moderate_member, but it failed: they aren't banned");
 
     state.messages.set(`${general}/77`, { id: "77", channel_id: general, content: "spam", author: { id: "42", username: "dana" } });
-    expect((await call("delete_message", { channel_id: general, message_id: "77", reason: "spam" })).result.structuredContent).toEqual({ ok: true });
+    const d = await decide(g, general, await call("delete_message", { channel_id: general, message_id: "77", reason: "spam" }));
+    expect(d.post.body.content).toContain(`asks to delete https://discord.com/channels/${g}/${general}/77 (spam).`);
+    expect(result(d.note)).toEqual({ ok: true });
     expect(state.messages.has(`${general}/77`)).toBe(false);
-    expect((await call("delete_message", { channel_id: general, message_id: "77" })).result.structuredContent).toMatchObject({ ok: true, note: "it was already gone" });
 
+    // A day or less to a public channel, at once; longer, or to a private channel, an admin approves.
     const inv = (await call("create_invite", { channel_id: general, max_age_hours: 2, max_uses: 5 })).result.structuredContent;
     expect(inv.url).toMatch(/^https:\/\/discord\.gg\/inv\d+$/);
     expect(callsTo("POST", `/api/v10/channels/${general}/invites`)[0]!.body).toEqual({ max_age: 7200, max_uses: 5, unique: true });
+    for (const args of [{ channel_id: general, max_age_hours: 0 }, { channel_id: general, max_age_hours: 48 }, { channel_id: secret }]) {
+      expect((await call("create_invite", args)).result.structuredContent).toMatchObject({ pending: true });
+    }
+    expect(callsTo("POST", /\/invites$/)).toHaveLength(1);
+    const forever = webhookPosts().find((c) => c.body.content?.includes("never expires"))!;
+    expect(forever.body.content).toContain(`asks to make an invite to <#${general}> that never expires, for any number of people.`);
 
     const lounge = channel(g, `${g}9`, "lounge", { type: 2 });
+    const hush = channel(g, `${g}10`, "hush", { type: 2, hidden: true });
     const start = new Date(Date.now() + 86_400_000).toISOString();
     const ev = (await call("create_event", { name: "Game night", start, channel_id: lounge.id, description: "Bring snacks" })).result.structuredContent;
     expect(ev).toMatchObject({ name: "Game night", start, url: `https://discord.com/events/${g}/${ev.event_id}` });
     expect(state.events.get(ev.event_id)).toMatchObject({ entity_type: 2, channel_id: lounge.id, privacy_level: 2, scheduled_start_time: start });
     expect((await call("create_event", { name: "Meetup", start, location: "The park" })).result.content[0]!.text).toBe("an event somewhere else needs an end");
     expect((await call("create_event", { name: "Meetup", start, channel_id: general })).result.content[0]!.text).toBe("an event's channel is a voice or stage channel");
+    expect((await call("create_event", { name: "Meetup", start, channel_id: hush.id })).result.content[0]!.text).toMatch(/^that channel is private/);
     expect((await call("create_event", { name: "Meetup", start: "tomorrow at six", location: "x" })).result.content[0]!.text).toMatch(/ISO 8601/);
     expect((await call("create_event", { name: "Meetup", start: "2020-01-01T00:00:00Z", location: "x", end: "2020-01-01T01:00:00Z" })).result.content[0]!.text).toBe("start is in the past");
     const end = new Date(Date.now() + 90_000_000).toISOString();
     const meetup = (await call("create_event", { name: "Meetup", start, end, location: "The park" })).result.structuredContent;
     expect(state.events.get(meetup.event_id)).toMatchObject({ entity_type: 3, entity_metadata: { location: "The park" }, scheduled_end_time: end });
     expect((await call("edit_event", { event_id: meetup.event_id, name: "Picnic" })).result.isError).toBeUndefined();
+    // An event in a private channel is its members' business.
+    state.events.set("9990001", { id: "9990001", guild_id: g, name: "Staff sync", scheduled_start_time: start, entity_type: 2, channel_id: hush.id, status: 1, privacy_level: 2 });
     const listed = (await call("list_events")).result.structuredContent.events as { name: string; status: string }[];
     expect(listed.map((e) => [e.name, e.status])).toEqual([["Game night", "scheduled"], ["Picnic", "scheduled"]]);
-    expect((await call("cancel_event", { event_id: meetup.event_id })).result.structuredContent).toEqual({ ok: true });
+    expect((await call("edit_event", { event_id: "9990001", name: "x" })).result.content[0]!.text).toBe("there's no such event");
+    expect((await call("cancel_event", { event_id: "9990001" })).result.content[0]!.text).toBe("there's no such event");
+    const c = await decide(g, general, await call("cancel_event", { event_id: meetup.event_id }));
+    expect(c.post.body.content).toContain("asks to cancel the event **Picnic** (");
+    expect(result(c.note)).toEqual({ ok: true });
     expect(state.events.has(meetup.event_id)).toBe(false);
   });
 
-  it("asks someone with Manage Server, not the agent's spawner, before a change that deletes or grants", async () => {
+  it("holds a change for someone with Manage Server: its spawner may deny it, nobody else, and it lasts a day", async () => {
     const { g, general } = fresh();
     const row = await spawn(g, general, "Scout", "assistant", BOB);
-    const cap = serverCapability(BOT);
-    expect(cap.rules!.map((r: { pattern: string }) => r.pattern).sort()).toEqual(
-      ["cancel_event", "delete_channel", "delete_message", "delete_role", "moderate_member", "set_member_roles", "set_permissions", "set_role_permissions"].map((t) => `discord-server_${t}`),
-    );
-    const askFor = async (ask: string, e: Record<string, unknown>) => {
-      await nestEvent({ id: `e-${ask}`, type: "agent.ask", agent: row.agent_id, ask, ...e });
-      const post = await until(() => webhookPosts().find((c) => c.body.components?.[0]?.components?.[0]?.custom_id === `ask:y:${row.agent_id}:${ask}`));
-      const click = (who: ReturnType<typeof member>) =>
-        interact({ type: 3, id: "x", token: `t${ask}`, application_id: APP_ID, guild_id: g, channel_id: general, member: who, data: { custom_id: `ask:y:${row.agent_id}:${ask}` }, message: { content: post.body.content } });
-      return { post, click };
-    };
-    // A server tool's: its spawner can't answer; an admin can.
-    const kick = await askFor("ask_k", { question: "Allow kicking dana?", approval: { name: "discord-server_moderate_member", tool: "discord-server_moderate_member" } });
-    expect(kick.post.body.content).toMatch(/Someone with Manage Server can answer\.$/);
-    const byBob = (await (await kick.click(BOB)).json()) as { data: { content: string } };
-    expect(byBob.data.content).toBe("only someone with Manage Server can answer this");
-    expect(((await (await kick.click(ADMIN)).json()) as { type: number }).type).toBe(6);
-    // From a nest that names no tool, the question says which.
-    const del = await askFor("ask_d", { question: "Allow discord-server_delete_channel? (request c1)\n{}" });
-    expect(((await (await del.click(BOB)).json()) as { data: { content: string } }).data.content).toBe("only someone with Manage Server can answer this");
-    // Anything else (a connection's call) its spawner still answers.
-    const conn = await askFor("ask_c", { question: "Allow discord-c1_send?", approval: { name: "discord-c1_send", tool: "discord-c1_send" } });
-    expect(conn.post.body.content).toContain(`or <@${BOB.user.id}>, can answer`);
-    expect(((await (await conn.click(BOB)).json()) as { type: number }).type).toBe(6);
+    const call = as(g, row, "Scout", "/mcp/server");
+    const CAROL = member("9", "carol");
+    // The bot's own gate, not nest's: nest's own allow comes first in an agent's rules.
+    expect(serverCapability(BOT)).not.toHaveProperty("rules");
+    const db = <T>(fn: (sql: SqlStorage) => T) => runInDurableObject(guild(env, g), (_o, st) => fn(st.storage.sql));
+    const room = channel(g, `${g}8`, "planning");
+
+    const asked = await call("delete_channel", { channel_id: room.id, name: "planning" });
+    expect(asked.result.structuredContent).toMatchObject({ pending: true });
+    expect(asked.result.structuredContent.note).toBe(`Posted in <#${general}> for someone with Manage Server to approve; you'll get a message with the result.`);
+    const byBob = await decide(g, general, asked, BOB);
+    expect(byBob.refused).toBe("only someone with Manage Server can approve this");
+    expect(byBob.post.body.content).toContain(`Someone with Manage Server can approve it; they or <@${BOB.user.id}> can deny it.`);
+    // From the app: it pings nobody.
+    expect(byBob.post.body.allowed_mentions).toEqual({ parse: [] });
+    expect((await decide(g, general, asked, CAROL, false)).refused).toBe("only someone with Manage Server, or whoever spawned Scout, can deny this");
+    const no = await decide(g, general, asked, BOB, false);
+    expect(no.verdict).toMatch(/🚫 Denied by <@8>$/);
+    expect(no.note).toBe("bob denied your delete_channel: it wasn't done.");
+    expect(state.channels.has(room.id)).toBe(true);
+    expect(callsTo("DELETE", `/api/v10/channels/${room.id}`)).toEqual([]);
+    expect((await decide(g, general, asked, ADMIN)).refused).toBe("that request was already denied");
+
+    // A click a restart cut off (running, with no job) can be answered again.
+    const second = await call("delete_channel", { channel_id: room.id, name: "planning" });
+    await db((sql) => sql.exec("UPDATE actions SET state = 'running' WHERE id = ?", second.result.structuredContent.request));
+    expect((await decide(g, general, second)).verdict).toMatch(/done$/);
+    expect(state.channels.has(room.id)).toBe(false);
+
+    // A day later it has expired.
+    const third = await call("delete_channel", { channel_id: general, name: "general" });
+    await db((sql) => sql.exec("UPDATE actions SET ms = ? WHERE id = ?", Date.now() - 86_400_001, third.result.structuredContent.request));
+    expect((await decide(g, general, third)).refused).toMatch(/^that request has expired/);
+    expect(state.channels.has(general)).toBe(true);
+
+    // At most 10 waiting at once.
+    for (let i = 0; i < 10; i++) expect((await call("delete_channel", { channel_id: general, name: "general" })).result.structuredContent).toMatchObject({ pending: true });
+    expect((await call("delete_channel", { channel_id: general, name: "general" })).result.content[0]!.text).toBe("10 server changes are already waiting for approval here");
+  });
+
+  it("retries an approved change while Discord is down, and tells the agent once", async () => {
+    const { g, general } = fresh();
+    const row = await spawn(g, general, "Scout");
+    const room = channel(g, `${g}8`, "planning");
+    const asked = await as(g, row, "Scout", "/mcp/server")("delete_channel", { channel_id: room.id, name: "planning" });
+    state.failManage = 1;
+    const done = await decide(g, general, asked);
+    expect(callsTo("DELETE", `/api/v10/channels/${room.id}`)).toHaveLength(2);
+    expect(done.verdict).toMatch(/done$/);
+    expect(state.channels.has(room.id)).toBe(false);
+    expect(callsTo("POST", `/v1/agents/${row.agent_id}/inbox`).filter((c) => c.body.request_id === `acted:${asked.result.structuredContent.request}`)).toHaveLength(1);
   });
 
   it("says the bot needs Administrator when Discord refuses", async () => {

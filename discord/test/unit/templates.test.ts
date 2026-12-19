@@ -94,10 +94,10 @@ describe("server templates", () => {
     expect(customTemplate({ ...base, server: true, spawning: true }).capabilities).toEqual(["nest", "timers", "discord/discord", SERVER_CAPABILITY, AGENTS_CAPABILITY]);
     expect(versionChange(base, { ...base, server: true })).toBe("respawn");
     expect(versionChange(base, { ...base, server: false })).toBe("same");
-    // This release's digest of `base`: it changed on purpose (the message header's time, report_problem and a
-    // trimmed prompt reach an agent only at spawn); any other change to it marks every agent as behind.
-    expect(spawnFingerprint("https://bot.test", { template: "desk", spec: base }, [])).toBe("c092ee7d0c127");
-    expect(spawnFingerprint("https://bot.test", { template: "desk", spec: { ...base, server: true } }, [])).not.toBe("c092ee7d0c127");
+    // This release's digest of `base`: it changed on purpose (the message header's time, report_problem, a trimmed
+    // prompt and the server tools' wording reach an agent only at spawn); any other change marks every agent as behind.
+    expect(spawnFingerprint("https://bot.test", { template: "desk", spec: base }, [])).toBe("1b6698a6fb5717");
+    expect(spawnFingerprint("https://bot.test", { template: "desk", spec: { ...base, server: true } }, [])).not.toBe("1b6698a6fb5717");
     // The prebuilt ones get both, and a template proposed by an agent has shorter instructions.
     expect(template({ title: "", description: "", prompt: "", hands: false }).capabilities).toEqual(["nest", "timers", "discord/discord", SERVER_CAPABILITY, AGENTS_CAPABILITY]);
     expect(prebuiltSpec("assistant")).toMatchObject({ server: true, spawning: true });

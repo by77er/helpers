@@ -12,7 +12,7 @@ import type { UserGuild } from "./sessions";
 
 /**
  * Administrator: agents with the server tools manage channels, roles, members and events, so the bot asks for
- * everything. What agents may do without a person's approval is the server tools' own business (ADMIN_APPROVED).
+ * everything. Which changes wait for a person's approval is the bot's own business (GuildDO.requestAction).
  */
 export const BOT_PERMISSIONS = "8";
 

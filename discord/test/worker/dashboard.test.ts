@@ -164,7 +164,7 @@ describe("configuring agents", () => {
     await until(async () => (await guild(env, g).list(g)).length === 0);
   });
 
-  it("shows the problems agents report, once per agent and text, the latest 50, until someone dismisses one", async () => {
+  it("shows the problems agents report, once per agent and text, an agent's latest 10 and the latest 50 in all, until someone dismisses one", async () => {
     const { g, general, user, code } = await world();
     const cookie = await signIn(code, user);
     expect((await send("POST", `/api/guilds/${g}/agents`, cookie, { template: "assistant", name: "Pip", channel_id: general })).status).toBe(202);
@@ -191,11 +191,21 @@ describe("configuring agents", () => {
     expect(await problems()).toEqual([]);
     expect((await send("DELETE", `/api/guilds/${g}/problems/${first!.id}`, cookie)).status).toBe(404);
 
-    for (let i = 0; i < 52; i++) await report(`problem ${i}`);
-    const kept = await problems();
-    expect(kept).toHaveLength(50);
-    expect(kept[0]!.text).toBe("problem 51");
+    for (let i = 0; i < 12; i++) await report(`problem ${i}`);
+    let kept = await problems();
+    expect(kept).toHaveLength(10);
+    expect(kept[0]!.text).toBe("problem 11");
     expect(kept.at(-1)!.text).toBe("problem 2");
+    // One agent (or whoever keeps pinging it) can't push the others' reports out; the oldest go past 50 in all.
+    await runInDurableObject(guild(env, g), (_o, st) => {
+      for (let i = 0; i < 45; i++) st.storage.sql.exec("INSERT INTO problems (agent, text, count, first_ms, last_ms) VALUES (?, 'old', 1, ?, ?)", `Other${i}`, i + 1, i + 1);
+    });
+    await report("problem 12");
+    kept = await problems();
+    expect(kept).toHaveLength(50);
+    expect(kept.filter((p) => p.agent === "Pip")).toHaveLength(10);
+    expect(kept[0]!.text).toBe("problem 12");
+    expect(kept.at(-1)!.agent).toBe("Other5");
   });
 
   it("says why a spawn can't happen", async () => {

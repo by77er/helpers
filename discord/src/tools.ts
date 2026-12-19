@@ -94,7 +94,7 @@ export const TOOLS: ToolDef[] = [
 const CHANNEL_NAME = { type: "string", minLength: 1, maxLength: 100 };
 const ARCHIVE_MINUTES = { type: "integer", enum: [60, 1440, 4320, 10080], description: "Minutes without messages before it's archived (default 1440: a day)." };
 
-/** Managing the server: what `discord/server` lists. The bot is an administrator; ADMIN_APPROVED's tools ask first. */
+/** Managing the server: what `discord/server` lists. The bot is an administrator; the bot itself holds some changes for an admin's approval (`GuildDO.requestAction`). */
 export const SERVER_TOOLS: ToolDef[] = [
   // ---- channels and threads ----
   {
@@ -135,7 +135,7 @@ export const SERVER_TOOLS: ToolDef[] = [
   {
     name: "edit_channel",
     description:
-      "Change a channel, category or thread: rename it, set its topic, slowmode or age restriction, move it to another category (or none, with category_id null); for a thread, archive, unarchive, lock or unlock it.",
+      "Change a channel, category or thread: rename it, set its topic, slowmode or age restriction, move it to another category (or none, with category_id null); for a thread, archive, unarchive, lock or unlock it. A private channel that agents didn't make: posted for someone with Manage Server to approve.",
     inputSchema: obj(
       {
         channel_id: snowflake("The channel, category or thread."),
@@ -154,7 +154,7 @@ export const SERVER_TOOLS: ToolDef[] = [
   },
   {
     name: "delete_channel",
-    description: "Delete a channel, category or thread, with its messages. Waits for someone with Manage Server to approve it.",
+    description: "Delete a channel, category or thread, with its messages. Posted for someone with Manage Server to approve: answers at once, and you get a message with the result.",
     inputSchema: obj({ channel_id: snowflake("The channel, category or thread."), name: { ...CHANNEL_NAME, description: "Its current name, so whoever approves sees which one." } }, ["channel_id", "name"]),
     idempotent: true,
     destructive: true,
@@ -162,7 +162,7 @@ export const SERVER_TOOLS: ToolDef[] = [
   {
     name: "set_permissions",
     description:
-      "Set what a role or member may do in a channel or category (its permission overwrite): allow and deny take permission names like view_channel, send_messages, read_message_history, manage_messages, connect, speak. Both empty removes the overwrite. To make a channel private, deny view_channel to @everyone (the server's id is its role id) and allow it to who should see it. Waits for someone with Manage Server to approve it.",
+      "Set what a role or member may do in a channel or category (its permission overwrite): allow and deny take permission names like view_channel, send_messages, read_message_history, manage_messages, connect, speak. Both empty removes the overwrite. To make a channel private, deny view_channel to @everyone (the server's id is its role id) and allow it to who should see it. A category's overwrites apply to channels moved into it later, not to the ones already there. Server-wide permissions (kick_members, ban_members, administrator, manage_guild, moderate_members, …) aren't per channel. Posted for someone with Manage Server to approve: answers at once, and you get a message with the result.",
     inputSchema: obj(
       {
         channel_id: snowflake("The channel or category."),
@@ -178,7 +178,7 @@ export const SERVER_TOOLS: ToolDef[] = [
   // ---- messages ----
   {
     name: "delete_message",
-    description: "Delete anyone's message. Waits for someone with Manage Server to approve it.",
+    description: "Delete anyone's message. Posted for someone with Manage Server to approve: answers at once, and you get a message with the result.",
     inputSchema: obj({ channel_id: snowflake("The channel or thread id."), message_id: snowflake("The message id."), reason: { type: "string", maxLength: 300, description: "Why, for the audit log and whoever approves." } }, ["channel_id", "message_id"]),
     idempotent: true,
     destructive: true,
@@ -206,7 +206,7 @@ export const SERVER_TOOLS: ToolDef[] = [
   },
   {
     name: "edit_role",
-    description: "Rename a role, or change its colour, whether it's shown separately, or whether anyone may ping it.",
+    description: "Rename a role, or change its colour, whether it's shown separately, or whether anyone may ping it. A role agents didn't make: posted for someone with Manage Server to approve.",
     inputSchema: obj(
       {
         role_id: snowflake("The role."),
@@ -221,13 +221,13 @@ export const SERVER_TOOLS: ToolDef[] = [
   },
   {
     name: "set_role_permissions",
-    description: "Set a role's server-wide permissions (by name, as list_roles shows them; replaces what it has). Waits for someone with Manage Server to approve it.",
+    description: "Set a role's server-wide permissions (by name, as list_roles shows them; replaces what it has). Posted for someone with Manage Server to approve: answers at once, and you get a message with the result.",
     inputSchema: obj({ role_id: snowflake("The role."), permissions: { type: "array", items: { type: "string" }, maxItems: 50 } }, ["role_id", "permissions"]),
     idempotent: true,
   },
   {
     name: "delete_role",
-    description: "Delete a role. Waits for someone with Manage Server to approve it.",
+    description: "Delete a role. Posted for someone with Manage Server to approve: answers at once, and you get a message with the result.",
     inputSchema: obj({ role_id: snowflake("The role."), name: { type: "string", minLength: 1, maxLength: 100, description: "Its current name, so whoever approves sees which one." } }, ["role_id", "name"]),
     idempotent: true,
     destructive: true,
@@ -241,7 +241,7 @@ export const SERVER_TOOLS: ToolDef[] = [
   },
   {
     name: "set_member_roles",
-    description: "Give a member roles, or take roles away. Waits for someone with Manage Server to approve it.",
+    description: "Give a member roles, or take roles away. Posted for someone with Manage Server to approve: answers at once, and you get a message with the result.",
     inputSchema: obj(
       {
         user_id: snowflake("The member's user id."),
@@ -255,7 +255,7 @@ export const SERVER_TOOLS: ToolDef[] = [
   {
     name: "moderate_member",
     description:
-      "Time a member out (they can't talk for a while), end a timeout, kick them, ban them (optionally deleting their recent messages), or unban them. Waits for someone with Manage Server to approve it.",
+      "Time a member out (they can't talk for a while), end a timeout, kick them, ban them (optionally deleting their recent messages), or unban them. Posted for someone with Manage Server to approve: answers at once, and you get a message with the result.",
     inputSchema: obj(
       {
         user_id: snowflake("The member's user id."),
@@ -271,7 +271,7 @@ export const SERVER_TOOLS: ToolDef[] = [
   // ---- invites and events ----
   {
     name: "create_invite",
-    description: "An invite link to a channel of the server.",
+    description: "An invite link to a channel of the server. One to a private channel, or lasting more than 24 hours: posted for someone with Manage Server to approve.",
     inputSchema: obj(
       {
         channel_id: snowflake("The channel people land in."),
@@ -283,14 +283,14 @@ export const SERVER_TOOLS: ToolDef[] = [
   },
   {
     name: "list_events",
-    description: "The server's scheduled events: id, name, when, where, and whether they're scheduled, live, over or cancelled.",
+    description: "The server's scheduled events (except those in private channels): id, name, when, where, and whether they're scheduled, live, over or cancelled.",
     inputSchema: obj({}),
     readOnly: true,
     idempotent: true,
   },
   {
     name: "create_event",
-    description: "Schedule a server event: in a voice or stage channel (channel_id), or somewhere else (location, which needs an end).",
+    description: "Schedule a server event: in a voice or stage channel everyone can see (channel_id), or somewhere else (location, which needs an end).",
     inputSchema: obj(
       {
         name: { type: "string", minLength: 1, maxLength: 100 },
@@ -320,24 +320,12 @@ export const SERVER_TOOLS: ToolDef[] = [
   },
   {
     name: "cancel_event",
-    description: "Cancel and remove a scheduled event. Waits for someone with Manage Server to approve it.",
+    description: "Cancel and remove a scheduled event. Posted for someone with Manage Server to approve: answers at once, and you get a message with the result.",
     inputSchema: obj({ event_id: snowflake("The event.") }, ["event_id"]),
     idempotent: true,
     destructive: true,
   },
 ];
-
-/** The server tools that wait for an approval from someone with Manage Server (nest `ask` rules on `discord/server`). */
-export const ADMIN_APPROVED: Record<string, string> = {
-  delete_channel: "deleting a channel or thread loses its messages",
-  set_permissions: "a channel's permissions decide who sees and does what in it",
-  delete_message: "deleting a message can't be undone",
-  set_role_permissions: "a role's permissions apply across the server",
-  delete_role: "deleting a role takes it from everyone who has it",
-  set_member_roles: "roles can grant access and permissions",
-  moderate_member: "timeouts, kicks and bans act on a person",
-  cancel_event: "cancelling an event removes it for everyone interested",
-};
 
 /** Bringing in agents: what `discord/agents` lists. Spawning is always allowed; a new template waits for an admin. */
 export const AGENT_TOOLS: ToolDef[] = [

@@ -51,8 +51,12 @@ export const state = {
   refusePins: false,
   /** While set, Discord refuses every server-management write (403, Missing Permissions): the bot isn't an administrator. */
   refuseManage: false,
+  /** Server-management writes to fail (503) before they succeed again: Discord down for a while. */
+  failManage: 0,
   /** Each server's roles besides @everyone. */
   roles: new Map<string, { id: string; name: string; permissions: string; color?: number; hoist?: boolean; mentionable?: boolean; managed?: boolean; position: number }[]>(),
+  /** @everyone's permissions by server, where a test changed them (else view_channel). */
+  everyone: new Map<string, string>(),
   /** Members by `<guild>/<user>`. */
   members: new Map<string, { user: { id: string; username: string; global_name?: string }; nick?: string | null; roles: string[]; joined_at: string; communication_disabled_until?: string | null }>(),
   /** Bans as `<guild>/<user>`. */
@@ -123,6 +127,8 @@ export function reset(): void {
   state.failExecute.length = 0;
   state.refusePins = false;
   state.refuseManage = false;
+  state.failManage = 0;
+  state.everyone.clear();
   state.bans.clear();
   state.gateway.length = 0;
   state.filesRoute = true;
@@ -348,7 +354,8 @@ async function discord(method: string, url: URL, body: any, headers: Headers): P
     const c = state.channels.get(m[1]!);
     return c ? json(c) : json({ code: 10003, message: "Unknown Channel" }, 404);
   }
-  const manage = () => (state.refuseManage ? json({ code: 50013, message: "Missing Permissions" }, 403) : null);
+  const manage = () =>
+    state.refuseManage ? json({ code: 50013, message: "Missing Permissions" }, 403) : state.failManage > 0 && state.failManage-- ? json({ message: "Service Unavailable" }, 503) : null;
   if ((m = /^\/channels\/(\d+)$/.exec(p)) && (method === "PATCH" || method === "DELETE")) {
     const c = state.channels.get(m[1]!);
     if (!c) return json({ code: 10003, message: "Unknown Channel" }, 404);
@@ -435,7 +442,7 @@ async function discord(method: string, url: URL, body: any, headers: Headers): P
       state.roles.set(m[1]!, [...roles, r]);
       return json(r);
     }
-    return json([{ id: m[1], name: "@everyone", permissions: VIEW, position: 0 }, ...roles]);
+    return json([{ id: m[1], name: "@everyone", permissions: state.everyone.get(m[1]!) ?? VIEW, position: 0 }, ...roles]);
   }
   if ((m = /^\/guilds\/(\d+)\/roles\/(\d+)$/.exec(p))) {
     const roles = state.roles.get(m[1]!) ?? [];
@@ -447,6 +454,10 @@ async function discord(method: string, url: URL, body: any, headers: Headers): P
     if (method === "PATCH") {
       const refused = manage();
       if (refused) return refused;
+      if (m[2] === m[1]) {
+        if (body.permissions !== undefined) state.everyone.set(m[1]!, body.permissions);
+        return json({ id: m[1], name: "@everyone", permissions: state.everyone.get(m[1]!) ?? VIEW, position: 0 });
+      }
       if (!r) return json({ code: 10011, message: "Unknown Role" }, 404);
       Object.assign(r, body);
       return json(r);

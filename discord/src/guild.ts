@@ -12,7 +12,7 @@ import {
 } from "./catalog";
 import {
   type Attachment, CHANNEL, type Channel, type Discord, DiscordError, discordFrom, ERR, everyoneCanView, MAX_CONTENT, MAX_FILES_OUT, MAX_UPLOAD_BYTES, type Message, type OutgoingFile, PERM,
-  permissionBits, permissionNames, type Role, TEXT_TYPES, THREAD_TYPES,
+  PERMISSION_BITS, permissionBits, permissionNames, type Role, TEXT_TYPES, THREAD_TYPES,
 } from "./discord";
 import { directory, gateway, type Env } from "./env";
 import { agentLabel, allowedMentions, avatarProblem, inboxText, isSilent, nameProblem, readableMentions, roleMentions, senderLabel, splitMessage } from "./format";
@@ -23,7 +23,6 @@ import {
 } from "./media";
 import { FILE_ID, MAX_FILE_BYTES, type Nest, NestError, nestFrom } from "./nest";
 import type { NestEvent } from "./nest-webhook";
-import { ADMIN_APPROVED } from "./tools";
 
 /** Live agents a guild may have at once (nest's grant bounds the whole app too). */
 export const MAX_AGENTS = 10;
@@ -47,8 +46,12 @@ const CACHE_MS = HOUR;
 export const MAX_MADE_CHANNELS = 50;
 /** Templates agents may have waiting for approval in a server at once. */
 export const MAX_PROPOSALS = 5;
-/** Problems agents reported, kept for the dashboard: the most recent ones. */
+/** Problems agents reported, kept for the dashboard: the most recent ones, and at most this many per agent. */
 export const MAX_PROBLEMS = 50;
+export const MAX_PROBLEMS_PER_AGENT = 10;
+/** Server changes waiting for an admin at once, and how long one waits. */
+export const MAX_ACTIONS = 10;
+export const ACTION_MS = 24 * 3600_000;
 /** A template an agent proposes: its instructions are at most this, so the approval post shows them whole. */
 export const PROPOSAL_INSTRUCTIONS = 1400;
 /** How long a proposal's buttons work. */
@@ -89,6 +92,10 @@ export type AgentRow = {
 };
 
 /** A template an agent proposed (`create_template`), until someone with Manage Server decides. */
+type ActionRow = {
+  id: string; agent_id: string; agent_name: string; tool: string; args: string; channel_id: string;
+  state: "pending" | "running" | "done" | "denied" | "failed"; ms: number;
+};
 type ProposalRow = { id: string; agent_name: string; agent_id: string; spec: string; channel_id: string; state: "pending" | "deciding" | "approved" | "denied" | "failed"; template_id: string | null; ms: number };
 
 /** A server's own template; its versions are in `template_versions`. `deleted`: no new spawns, kept for its agents. */
@@ -204,7 +211,8 @@ export type Job =
   | { kind: "note"; agent_id: string; text: string; from: string; request_id: string }
   | { kind: "followup"; interaction: Interaction; content: string; components?: unknown[] }
   /** An admin's Approve or Deny of an agent's proposed template: the template is made (or not), the button's message edited, the agent told. */
-  | { kind: "decide_template"; proposal: string; approve: boolean; user: { id: string; username: string }; interaction: Interaction; content: string };
+  | { kind: "decide_template"; proposal: string; approve: boolean; user: { id: string; username: string }; interaction: Interaction; content: string }
+  | { kind: "run_action"; action: string; approve: boolean; user: { id: string; username: string }; interaction: Interaction; content: string };
 
 /** A failure that won't get better by retrying. */
 class Permanent extends Error {}
@@ -314,8 +322,14 @@ export class GuildDO extends DurableObject<Env> {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS problems (
       id INTEGER PRIMARY KEY, agent TEXT NOT NULL, text TEXT NOT NULL, count INTEGER NOT NULL, first_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL,
       UNIQUE (agent, text))`);
-    // Asks only someone with Manage Server answers (a server tool in ADMIN_APPROVED), not the agent's spawner.
-    this.sql.exec("CREATE TABLE IF NOT EXISTS admin_asks (ask TEXT PRIMARY KEY, ms INTEGER NOT NULL)");
+    // Server changes an agent asked for that wait for someone with Manage Server (the bot's own approval, not
+    // nest's: see `requestAction`), and the roles agents made (which they edit without asking).
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS actions (
+        id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, agent_name TEXT NOT NULL, tool TEXT NOT NULL, args TEXT NOT NULL, channel_id TEXT NOT NULL,
+        state TEXT NOT NULL, ms INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS made_roles (role_id TEXT PRIMARY KEY, agent TEXT NOT NULL, ms INTEGER NOT NULL);
+    `);
   }
 
   // ---- state ----
@@ -435,6 +449,7 @@ export class GuildDO extends DurableObject<Env> {
     this.sql.exec("DELETE FROM channels WHERE fetched_ms < ?", now - DAY);
     // A proposal nobody answered expires (its buttons then say so); a decided one is kept as long, for the record.
     this.sql.exec("DELETE FROM proposals WHERE ms < ? AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.key = 'decide:' || proposals.id)", now - PROPOSAL_MS);
+    this.sql.exec("DELETE FROM actions WHERE ms < ? AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.key = 'act:' || actions.id)", now - 7 * ACTION_MS);
   }
 
   private async run(id: number, job: Job, attempts: number): Promise<void> {
@@ -475,6 +490,8 @@ export class GuildDO extends DurableObject<Env> {
         return this.gcTemplates();
       case "decide_template":
         return this.runDecide(job);
+      case "run_action":
+        return this.runAction(job);
       case "interrupt":
         try {
           await this.nest().interrupt(job.agent_id);
@@ -487,6 +504,15 @@ export class GuildDO extends DurableObject<Env> {
 
   /** A job given up: what's left is undone and whoever asked is told. */
   private async failed(job: Job, e: unknown): Promise<void> {
+    if (job.kind === "run_action") {
+      const a = this.sql.exec<ActionRow>("SELECT * FROM actions WHERE id = ? AND state = 'running'", job.action).toArray()[0];
+      if (!a) return;
+      const why = String(e instanceof Error ? e.message : e).slice(0, 300);
+      this.sql.exec("UPDATE actions SET state = 'failed' WHERE id = ?", a.id);
+      await this.enqueue({ kind: "followup", interaction: job.interaction, content: `${job.content.slice(0, 1800)}\nApproved by <@${job.user.id}>, but it failed: ${why}`, components: [] });
+      await this.enqueue({ kind: "note", agent_id: a.agent_id, text: `${job.user.username} approved your ${a.tool}, but it failed: ${why}`, from: senderLabel(job.user.username), request_id: `acted:${a.id}` });
+      return;
+    }
     if (job.kind === "decide_template") {
       const p = this.sql.exec<ProposalRow>("SELECT * FROM proposals WHERE id = ? AND state = 'deciding'", job.proposal).toArray()[0];
       if (!p) return;
@@ -885,9 +911,7 @@ export class GuildDO extends DurableObject<Env> {
     const row = this.agentById(agentId);
     if (!row) return { error: "that agent isn't here any more" };
     const perms = BigInt(user.permissions || "0");
-    const admin = !!(perms & (PERM.MANAGE_GUILD | PERM.ADMINISTRATOR));
-    if (!admin && this.sql.exec("SELECT 1 FROM admin_asks WHERE ask = ?", ask).toArray().length) return { error: "only someone with Manage Server can answer this" };
-    if (!admin && user.id !== row.created_by) return { error: `only someone with Manage Server, or whoever spawned ${row.name}, can answer this` };
+    if (!(perms & (PERM.MANAGE_GUILD | PERM.ADMINISTRATOR)) && user.id !== row.created_by) return { error: `only someone with Manage Server, or whoever spawned ${row.name}, can answer this` };
     await this.enqueue({ kind: "answer", agent_id: agentId, ask, approve, user_id: user.id, interaction, content }, `answer:${agentId}:${ask}`);
     return { ok: row.name };
   }
@@ -981,6 +1005,98 @@ export class GuildDO extends DurableObject<Env> {
       "```",
       "Someone with Manage Server can approve it (it joins the server's templates).",
     ].join("\n");
+  }
+
+  // ---- server changes waiting for an admin ----
+
+  /**
+   * A button on a server change an agent asked for (`act:<y|n>:<id>`). Only someone with Manage Server approves; the
+   * agent's spawner may also deny. The change runs from the outbox (`run_action`), which then edits the message.
+   */
+  async answerAction(
+    guildId: string, id: string, approve: boolean, user: { id: string; username: string; permissions: string }, interaction: Interaction, content: string,
+  ): Promise<{ ok: true } | { error: string }> {
+    this.bind(guildId);
+    const a = this.sql.exec<ActionRow>("SELECT * FROM actions WHERE id = ?", id).toArray()[0];
+    if (!a || (a.state === "pending" && a.ms < Date.now() - ACTION_MS)) return { error: "that request has expired (they last a day): the agent can ask again" };
+    if (a.state === "running" && !this.sql.exec("SELECT 1 FROM jobs WHERE key = ?", `act:${id}`).toArray().length) {
+      this.sql.exec("UPDATE actions SET state = 'pending' WHERE id = ?", id);
+      a.state = "pending";
+    }
+    if (a.state !== "pending") return { error: a.state === "running" ? "someone is answering that request right now" : `that request was already ${a.state}` };
+    const admin = !!(BigInt(user.permissions || "0") & (PERM.MANAGE_GUILD | PERM.ADMINISTRATOR));
+    const spawner = !approve && this.agentById(a.agent_id)?.created_by === user.id;
+    if (!admin && !spawner) return { error: approve ? "only someone with Manage Server can approve this" : `only someone with Manage Server, or whoever spawned ${a.agent_name}, can deny this` };
+    // In this synchronous step: a second click finds it taken.
+    this.sql.exec("UPDATE actions SET state = 'running' WHERE id = ?", id);
+    await this.enqueue({ kind: "run_action", action: id, approve, user: { id: user.id, username: user.username }, interaction, content }, `act:${id}`);
+    return { ok: true };
+  }
+
+  private async runAction(job: Extract<Job, { kind: "run_action" }>): Promise<void> {
+    const a = this.sql.exec<ActionRow>("SELECT * FROM actions WHERE id = ?", job.action).toArray()[0];
+    if (!a || a.state !== "running") return;
+    const by = job.user.username;
+    let verdict: string;
+    let note: string;
+    const row = this.agentById(a.agent_id);
+    if (!job.approve) {
+      this.sql.exec("UPDATE actions SET state = 'denied' WHERE id = ?", a.id);
+      verdict = `🚫 Denied by <@${job.user.id}>`;
+      note = `${by} denied your ${a.tool}: it wasn't done.`;
+    } else if (!row) {
+      this.sql.exec("UPDATE actions SET state = 'failed' WHERE id = ?", a.id);
+      verdict = `Not done: ${a.agent_name} has left`;
+      note = "";
+    } else {
+      let out: ToolOutcome;
+      try {
+        // Checked again as it runs: what was true when it was asked may not be now.
+        out = await this.tool(row, a.tool, JSON.parse(a.args) as Record<string, unknown>, true);
+      } catch (e) {
+        // Discord or nest down for a while: the job tries again (and `failed` ends it if they never come back).
+        if (e instanceof DiscordError && !e.permanent) throw e;
+        if (e instanceof DiscordError || e instanceof NestError || e instanceof Permanent) out = { error: e.message.slice(0, 300) };
+        else throw e;
+      }
+      if ("error" in out) {
+        this.sql.exec("UPDATE actions SET state = 'failed' WHERE id = ?", a.id);
+        verdict = `Approved by <@${job.user.id}>, but it failed: ${out.error}`;
+        note = `${by} approved your ${a.tool}, but it failed: ${out.error}`;
+      } else {
+        this.sql.exec("UPDATE actions SET state = 'done' WHERE id = ?", a.id);
+        verdict = `✅ Approved by <@${job.user.id}>: done`;
+        const result = "result" in out ? JSON.stringify(out.result).slice(0, 1500) : "";
+        note = `${by} approved your ${a.tool}; it's done.${result ? ` Result: ${result}` : ""}`;
+      }
+    }
+    await this.enqueue({ kind: "followup", interaction: job.interaction, content: `${job.content.slice(0, 1800)}\n${verdict}`, components: [] });
+    if (note) await this.enqueue({ kind: "note", agent_id: a.agent_id, text: note, from: senderLabel(by), request_id: `acted:${a.id}` });
+  }
+
+  /**
+   * Hold a server change for someone with Manage Server: posted where the agent was last talked to, with what it
+   * would do (`what`, in mentions Discord shows each viewer as far as they may see) and Approve and Deny buttons.
+   * The call answers at once; the result reaches the agent as a message. The app's own gate, not a nest `ask` rule:
+   * nest checks rules in template order and the platform's `nest` capability allows every MCP tool first.
+   */
+  private async requestAction(row: AgentRow, tool: string, args: Record<string, unknown>, what: string): Promise<ToolOutcome> {
+    const channel = row.reply_channel;
+    if (!channel) return { error: "you haven't been talked to anywhere yet, so there's nowhere to ask for approval" };
+    const ch = await this.reachable(row, channel);
+    if (typeof ch === "string") return { error: `can't ask where you were last talked to: ${ch}` };
+    // From here to the insert, nothing awaits.
+    const waiting = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM actions WHERE state IN ('pending', 'running') AND ms > ?", Date.now() - ACTION_MS).one().n;
+    if (waiting >= MAX_ACTIONS) return { error: `${MAX_ACTIONS} server changes are already waiting for approval here` };
+    const id = `a${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+    this.sql.exec(
+      "INSERT INTO actions (id, agent_id, agent_name, tool, args, channel_id, state, ms) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
+      id, row.agent_id, row.name, tool, JSON.stringify(args), channel, Date.now(),
+    );
+    const components = [{ type: 1, components: [{ type: 2, style: 3, label: "Approve", custom_id: `act:y:${id}` }, { type: 2, style: 4, label: "Deny", custom_id: `act:n:${id}` }] }];
+    const content = [`🛡️ **${row.name}** asks to ${what}`.slice(0, 1700), `Someone with Manage Server can approve it; they or <@${row.created_by}> can deny it.`].join("\n");
+    await this.enqueuePost(row, channel, content, MAX_HOPS + 1, `action:${id}`, { notice: true, components });
+    return { result: { pending: true, request: id, note: `Posted in <#${channel}> for someone with Manage Server to approve; you'll get a message with the result.` } };
   }
 
   // ---- the server's own templates ----
@@ -1712,13 +1828,7 @@ export class GuildDO extends DurableObject<Env> {
       case "agent.ask": {
         if (!row.reply_channel) return;
         const q = (e.question ?? "").replace(/```/g, "ʼʼʼ").slice(0, 1600);
-        const adminOnly = adminAsk(e);
-        if (adminOnly) {
-          this.sql.exec("DELETE FROM admin_asks WHERE ms < ?", Date.now() - 30 * 86_400_000);
-          this.sql.exec("INSERT OR IGNORE INTO admin_asks (ask, ms) VALUES (?, ?)", e.ask, Date.now());
-        }
-        const who = adminOnly ? "Someone with Manage Server" : `Someone with Manage Server, or <@${row.created_by}>,`;
-        const content = `🔐 **${row.name}** is waiting for approval:\n\`\`\`\n${q}\n\`\`\`\n${who} can answer.`;
+        const content = `🔐 **${row.name}** is waiting for approval:\n\`\`\`\n${q}\n\`\`\`\nSomeone with Manage Server, or <@${row.created_by}>, can answer.`;
         const components = [
           {
             type: 1,
@@ -1987,7 +2097,8 @@ export class GuildDO extends DurableObject<Env> {
     return out;
   }
 
-  private async tool(row: AgentRow, tool: string, args: Record<string, unknown>): Promise<ToolOutcome> {
+  /** A tool call; `approved`: a server change someone with Manage Server approved (`runAction`), so it runs. */
+  private async tool(row: AgentRow, tool: string, args: Record<string, unknown>, approved = false): Promise<ToolOutcome> {
     const str = (k: string) => (typeof args[k] === "string" ? (args[k] as string) : null);
     const snowflake = (k: string) => {
       const v = str(k);
@@ -2045,7 +2156,7 @@ export class GuildDO extends DurableObject<Env> {
           await this.discord().pin(channel, message, pinned, `${pinned ? "pinned" : "unpinned"} by agent ${row.name}`);
         } catch (e) {
           if (e instanceof DiscordError && e.status === 403) {
-            return { error: "the nest bot may not pin here: a server admin can give its role Pin Messages (or invite it again from the dashboard, which asks for it)" };
+            return { error: missingPermission("pin") };
           }
           if (e instanceof DiscordError && e.status === 404) return { error: "there's no such message in that channel" };
           throw e;
@@ -2121,6 +2232,8 @@ export class GuildDO extends DurableObject<Env> {
            ON CONFLICT (agent, text) DO UPDATE SET count = count + 1, last_ms = excluded.last_ms`,
           row.name, text, now, now,
         );
+        // One agent (or whoever pings it) can't push the others' reports out.
+        this.sql.exec("DELETE FROM problems WHERE agent = ? AND id NOT IN (SELECT id FROM problems WHERE agent = ? ORDER BY last_ms DESC, id DESC LIMIT ?)", row.name, row.name, MAX_PROBLEMS_PER_AGENT);
         this.sql.exec("DELETE FROM problems WHERE id NOT IN (SELECT id FROM problems ORDER BY last_ms DESC, id DESC LIMIT ?)", MAX_PROBLEMS);
         return { result: { reported: true, note: "The server's admins see it on the bot's dashboard; nothing was posted in Discord." } };
       }
@@ -2257,6 +2370,8 @@ export class GuildDO extends DurableObject<Env> {
         if (!id) return { error: "edit_channel needs channel_id" };
         const ch = await this.manageable(id);
         if (typeof ch === "string") return { error: ch };
+        // A private channel is its members' business: an admin approves a change to it (and its name isn't told).
+        const open = (await this.isPublic(ch)) || !!this.sql.exec("SELECT 1 FROM made_channels WHERE channel_id = ?", id).toArray().length;
         const thread = THREAD_TYPES.has(ch.type);
         const category = ch.type === CHANNEL.CATEGORY;
         const voice = ch.type === CHANNEL.VOICE || ch.type === CHANNEL.STAGE;
@@ -2306,6 +2421,10 @@ export class GuildDO extends DurableObject<Env> {
           body.auto_archive_duration = args.auto_archive_minutes;
         }
         if (!Object.keys(body).length) return { error: "nothing to change: give a name, topic, category_id, slowmode_s, nsfw, or a thread's archived, locked or auto_archive_minutes" };
+        if (!open && !approved) {
+          const changes = Object.entries(body).map(([k, v]) => `${k} → ${v === null ? "none" : JSON.stringify(v)}`).join(", ");
+          return this.requestAction(row, tool, args, `change the private channel <#${id}>: ${changes}.`);
+        }
         try {
           await this.discord().editChannel(id, body, `changed by agent ${row.name}`);
         } catch (e) {
@@ -2320,9 +2439,12 @@ export class GuildDO extends DurableObject<Env> {
         const name = str("name")?.trim() ?? "";
         if (!id || !name) return { error: "delete_channel needs channel_id and its name" };
         const ch = await this.manageable(id);
-        if (typeof ch === "string") return { error: ch };
-        // Named, so whoever approves the deletion reads which channel it is, not only an id.
-        if ((ch.name ?? "").toLowerCase() !== name.replace(/^#/, "").toLowerCase()) return { error: `that channel is called ${ch.name ?? "nothing"}, not ${name}` };
+        if (typeof ch === "string") return approved ? { result: { ok: true, note: "it was already gone" } } : { error: ch };
+        // Named, so the agent means this one; a private channel's real name isn't told.
+        if ((ch.name ?? "").toLowerCase() !== name.replace(/^#/, "").toLowerCase()) {
+          return { error: (await this.isPublic(ch)) ? `that channel is called ${ch.name ?? "nothing"}, not ${name}` : `that isn't the name of channel ${id}` };
+        }
+        if (!approved) return this.requestAction(row, tool, args, `delete ${THREAD_TYPES.has(ch.type) ? "the thread" : ch.type === CHANNEL.CATEGORY ? "the category" : "the channel"} <#${id}>, with its messages.`);
         try {
           await this.discord().deleteChannel(id, `deleted by agent ${row.name}`);
         } catch (e) {
@@ -2350,9 +2472,16 @@ export class GuildDO extends DurableObject<Env> {
         const deny = permissionBits(args.deny ?? []);
         if ("unknown" in allow || "unknown" in deny) return { error: `there's no permission called ${"unknown" in allow ? allow.unknown : (deny as { unknown: string }).unknown}` };
         if (BigInt(allow.bits) & BigInt(deny.bits)) return { error: "a permission is either allowed or denied, not both" };
+        const serverWide = permissionNames(((BigInt(allow.bits) | BigInt(deny.bits)) & SERVER_ONLY).toString()).join(", ");
+        if (serverWide) return { error: `${serverWide}: server-wide, not per channel (set_role_permissions)` };
         if (kind === 0) {
           const bad = this.roleProblem(await this.discord().guildRoles(this.guildId()), target, { everyone: true });
           if (bad) return { error: bad };
+        }
+        if (!approved) {
+          const who = kind === 1 ? `<@${target}>` : target === this.guildId() ? "@everyone" : `<@&${target}>`;
+          const parts = [allow.bits !== "0" && `allow ${permissionNames(allow.bits).join(", ")}`, deny.bits !== "0" && `deny ${permissionNames(deny.bits).join(", ")}`].filter(Boolean);
+          return this.requestAction(row, tool, args, `set what ${who} may do in <#${id}>: ${parts.length ? parts.join("; ") : "remove its overwrite (back to the role's own permissions)"}.`);
         }
         try {
           await this.discord().setOverwrite(id, target, kind, allow.bits, deny.bits, `set by agent ${row.name}`);
@@ -2371,6 +2500,7 @@ export class GuildDO extends DurableObject<Env> {
         const ch = await this.manageable(channel);
         if (typeof ch === "string") return { error: ch };
         const why = str("reason")?.trim().slice(0, 300);
+        if (!approved) return this.requestAction(row, tool, args, `delete https://discord.com/channels/${this.guildId()}/${channel}/${message}${why ? ` (${why})` : ""}.`);
         try {
           await this.discord().deleteMessage(channel, message, `deleted by agent ${row.name}${why ? `: ${why}` : ""}`);
         } catch (e) {
@@ -2417,11 +2547,18 @@ export class GuildDO extends DurableObject<Env> {
         try {
           if (!editing) {
             const r = await this.discord().newRole(this.guildId(), { name: body.name as string, permissions: "0", ...body }, `made by agent ${row.name}`);
+            this.sql.exec("INSERT OR REPLACE INTO made_roles (role_id, agent, ms) VALUES (?, ?, ?)", r.id, row.name, Date.now());
             return { result: { role_id: r.id, name: r.name, mention: `<@&${r.id}>` } };
           }
-          const bad = this.roleProblem(await this.discord().guildRoles(this.guildId()), id!);
+          const roles = await this.discord().guildRoles(this.guildId());
+          const bad = this.roleProblem(roles, id!);
           if (bad) return { error: bad };
           if (!Object.keys(body).length) return { error: "nothing to change: give a name, color, hoist or mentionable" };
+          // A role agents didn't make is people's: renaming it, or letting anyone ping it, waits for an admin.
+          if (!approved && !this.sql.exec("SELECT 1 FROM made_roles WHERE role_id = ?", id).toArray().length) {
+            const changes = Object.entries(body).map(([k, v]) => `${k} → ${k === "color" ? `#${(v as number).toString(16).padStart(6, "0")}` : JSON.stringify(v)}`).join(", ");
+            return this.requestAction(row, tool, args, `change the role <@&${id}> (${roleSummary(roles.find((r) => r.id === id)!)}): ${changes}.`);
+          }
           await this.discord().editRole(this.guildId(), id!, body, `changed by agent ${row.name}`);
         } catch (e) {
           if (e instanceof DiscordError && e.status === 403) return { error: missingPermission(editing ? "change that role" : "make roles") };
@@ -2432,16 +2569,25 @@ export class GuildDO extends DurableObject<Env> {
       case "set_role_permissions": {
         const id = snowflake("role_id");
         if (!id || !Array.isArray(args.permissions)) return { error: "set_role_permissions needs role_id and permissions (a list, empty for none)" };
-        const bits = permissionBits(args.permissions);
-        if ("unknown" in bits) return { error: `there's no permission called ${bits.unknown}` };
-        const bad = this.roleProblem(await this.discord().guildRoles(this.guildId()), id, { everyone: true });
+        const named = permissionBits(args.permissions);
+        if ("unknown" in named) return { error: `there's no permission called ${named.unknown}` };
+        const roles = await this.discord().guildRoles(this.guildId());
+        const bad = this.roleProblem(roles, id, { everyone: true });
         if (bad) return { error: bad };
+        const role = roles.find((r) => r.id === id)!;
+        // Bits this app has no name for stay as they are: they can't be listed, so they can't be meant.
+        const bits = { bits: ((BigInt(role.permissions || "0") & ~NAMED_BITS) | BigInt(named.bits)).toString() };
+        if (!approved) {
+          const who = id === this.guildId() ? "@everyone" : `<@&${id}>`;
+          return this.requestAction(row, tool, args, `set ${who}'s server-wide permissions to: ${permissionNames(bits.bits).join(", ") || "none"} (now: ${permissionNames(role.permissions).join(", ") || "none"}).`);
+        }
         try {
           await this.discord().editRole(this.guildId(), id, { permissions: bits.bits }, `permissions set by agent ${row.name}`);
         } catch (e) {
           if (e instanceof DiscordError && e.status === 403) return { error: missingPermission("change that role") };
           throw e;
         }
+        if (id === this.guildId()) this.forgetPermissions(this.guildId());
         return { result: { ok: true, role_id: id, permissions: permissionNames(bits.bits) } };
       }
       case "delete_role": {
@@ -2449,16 +2595,19 @@ export class GuildDO extends DurableObject<Env> {
         const name = str("name")?.trim() ?? "";
         if (!id || !name) return { error: "delete_role needs role_id and its name" };
         const roles = await this.discord().guildRoles(this.guildId());
+        if (approved && !roles.some((x) => x.id === id)) return { result: { ok: true, note: "it was already gone" } };
         const bad = this.roleProblem(roles, id);
         if (bad) return { error: bad };
         const r = roles.find((x) => x.id === id)!;
         if (r.name.toLowerCase() !== name.replace(/^@/, "").toLowerCase()) return { error: `that role is called ${r.name}, not ${name}` };
+        if (!approved) return this.requestAction(row, tool, args, `delete the role <@&${id}> (${roleSummary(r)}).`);
         try {
           await this.discord().deleteRole(this.guildId(), id, `deleted by agent ${row.name}`);
         } catch (e) {
           if (e instanceof DiscordError && e.status === 403) return { error: missingPermission("delete that role") };
           throw e;
         }
+        this.sql.exec("DELETE FROM made_roles WHERE role_id = ?", id);
         return { result: { ok: true, deleted: id } };
       }
       case "get_member": {
@@ -2494,6 +2643,11 @@ export class GuildDO extends DurableObject<Env> {
           const bad = this.roleProblem(roles, r);
           if (bad) return { error: bad };
         }
+        if (!approved) {
+          const list = (ids: unknown[]) => ids.map((r) => `<@&${r}> (${roleSummary(roles.find((x) => x.id === r)!)})`).join(", ");
+          const parts = [add.length && `give <@${user}> ${list(add)}`, remove.length && `take ${list(remove)} from <@${user}>`].filter(Boolean);
+          return this.requestAction(row, tool, args, `${parts.join("; and ")}.`);
+        }
         const reason = `by agent ${row.name}`;
         try {
           for (const r of add as string[]) await this.discord().memberRole(this.guildId(), user, r, true, reason);
@@ -2511,14 +2665,24 @@ export class GuildDO extends DurableObject<Env> {
         const why = str("reason")?.trim().slice(0, 300) ?? "";
         if (!user || !action || !why) return { error: "moderate_member needs user_id, action and reason" };
         if (user === this.env.DISCORD_APPLICATION_ID) return { error: "that's the bot itself" };
+        if (!["timeout", "end_timeout", "kick", "ban", "unban"].includes(action)) return { error: "action is timeout, end_timeout, kick, ban or unban" };
+        const minutes = args.minutes;
+        if (action === "timeout" && (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes < 1 || minutes > 40320)) return { error: "a timeout needs minutes, 1-40320 (28 days)" };
+        const hours = args.delete_message_hours ?? 0;
+        if (action === "ban" && (typeof hours !== "number" || !Number.isInteger(hours) || hours < 0 || hours > 168)) return { error: "delete_message_hours is 0-168" };
+        if (!approved) {
+          const what = {
+            timeout: `time out <@${user}> for ${minutes} minutes`, end_timeout: `end <@${user}>'s timeout`, kick: `kick <@${user}>`,
+            ban: `ban <@${user}>${hours ? `, deleting their messages from the last ${hours} hours` : ""}`, unban: `unban <@${user}>`,
+          }[action]!;
+          return this.requestAction(row, tool, args, `${what}. Reason: ${why}`);
+        }
         const reason = `agent ${row.name}: ${why}`;
         const g = this.guildId();
         try {
           switch (action) {
             case "timeout": {
-              const minutes = args.minutes;
-              if (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes < 1 || minutes > 40320) return { error: "a timeout needs minutes, 1-40320 (28 days)" };
-              const until = new Date(Date.now() + minutes * 60_000).toISOString();
+              const until = new Date(Date.now() + (minutes as number) * 60_000).toISOString();
               await this.discord().editMember(g, user, { communication_disabled_until: until }, reason);
               return { result: { ok: true, timed_out_until: until } };
             }
@@ -2529,9 +2693,7 @@ export class GuildDO extends DurableObject<Env> {
               await this.discord().kick(g, user, reason);
               return { result: { ok: true } };
             case "ban": {
-              const hours = args.delete_message_hours ?? 0;
-              if (typeof hours !== "number" || !Number.isInteger(hours) || hours < 0 || hours > 168) return { error: "delete_message_hours is 0-168" };
-              await this.discord().ban(g, user, hours * 3600, reason);
+              await this.discord().ban(g, user, (hours as number) * 3600, reason);
               return { result: { ok: true } };
             }
             case "unban":
@@ -2556,12 +2718,17 @@ export class GuildDO extends DurableObject<Env> {
         const uses = args.max_uses ?? 0;
         if (typeof hours !== "number" || !Number.isInteger(hours) || hours < 0 || hours > 168) return { error: "max_age_hours is 0-168" };
         if (typeof uses !== "number" || !Number.isInteger(uses) || uses < 0 || uses > 100) return { error: "max_uses is 0-100" };
+        if (!approved && (hours === 0 || hours > 24 || !(await this.isPublic(ch)))) {
+          return this.requestAction(row, tool, args, `make an invite to <#${channel}> that ${hours === 0 ? "never expires" : `lasts ${hours} hours`}${uses ? `, for ${uses} uses` : ", for any number of people"}.`);
+        }
         const inv = await this.discord().createInvite(channel, { max_age: hours * 3600, max_uses: uses, unique: true }, `made by agent ${row.name}`);
         return { result: { url: `https://discord.gg/${inv.code}`, expires_at: inv.expires_at ?? null, max_uses: uses || null } };
       }
       case "list_events": {
         const status = ["", "scheduled", "live", "over", "cancelled"];
-        const events = await this.discord().scheduledEvents(this.guildId());
+        const all = await this.discord().scheduledEvents(this.guildId());
+        const events: typeof all = [];
+        for (const e of all) if (!e.channel_id || (await this.channelIsPublic(e.channel_id))) events.push(e);
         return {
           result: {
             events: events.map((e) => ({
@@ -2607,6 +2774,7 @@ export class GuildDO extends DurableObject<Env> {
             const ch = await this.manageable(channel);
             if (typeof ch === "string") return { error: ch };
             if (ch.type !== CHANNEL.VOICE && ch.type !== CHANNEL.STAGE) return { error: "an event's channel is a voice or stage channel" };
+            if (!(await this.isPublic(ch))) return { error: "that channel is private: events go in a channel everyone can see" };
             Object.assign(body, { channel_id: channel, entity_type: ch.type === CHANNEL.STAGE ? 1 : 2 });
           } else {
             if (location.length > 100) return { error: "a location is at most 100 characters" };
@@ -2614,7 +2782,11 @@ export class GuildDO extends DurableObject<Env> {
             Object.assign(body, { entity_type: 3, entity_metadata: { location } });
           }
           body.privacy_level = 2;
-        } else if (!Object.keys(body).length) return { error: "nothing to change: give a name, description, start or end" };
+        } else {
+          if (!Object.keys(body).length) return { error: "nothing to change: give a name, description, start or end" };
+          const ev = (await this.discord().scheduledEvents(this.guildId())).find((x) => x.id === id);
+          if (!ev || (ev.channel_id && !(await this.channelIsPublic(ev.channel_id)))) return { error: "there's no such event" };
+        }
         try {
           const e = editing
             ? await this.discord().editEvent(this.guildId(), id!, body, `changed by agent ${row.name}`)
@@ -2629,6 +2801,9 @@ export class GuildDO extends DurableObject<Env> {
       case "cancel_event": {
         const id = snowflake("event_id");
         if (!id) return { error: "cancel_event needs event_id" };
+        const ev = (await this.discord().scheduledEvents(this.guildId())).find((x) => x.id === id);
+        if (!ev || (ev.channel_id && !(await this.channelIsPublic(ev.channel_id)))) return approved ? { result: { ok: true, note: "there was no such event" } } : { error: "there's no such event" };
+        if (!approved) return this.requestAction(row, tool, args, `cancel the event **${ev.name.replace(/[*_`~|]/g, "")}** (${ev.scheduled_start_time.slice(0, 16).replace("T", " ")} UTC).`);
         try {
           await this.discord().deleteEvent(this.guildId(), id, `cancelled by agent ${row.name}`);
         } catch (e) {
@@ -2766,6 +2941,19 @@ export class GuildDO extends DurableObject<Env> {
     return !cat || cat.guild_id !== this.guildId() || cat.type !== CHANNEL.CATEGORY ? "that isn't a category of this server" : null;
   }
 
+  /** Whether everyone in the server can see a channel (a thread: its channel). */
+  private async isPublic(ch: ChannelRow): Promise<boolean> {
+    if (ch.type === CHANNEL.PRIVATE_THREAD) return false;
+    const base = THREAD_TYPES.has(ch.type) && ch.parent_id ? await this.channel(ch.parent_id) : ch;
+    if (!base) return false;
+    return everyoneCanView(this.guildId(), await this.everyonePerms(), { id: base.channel_id, type: base.type, permission_overwrites: JSON.parse(base.overwrites) });
+  }
+
+  private async channelIsPublic(id: string): Promise<boolean> {
+    const ch = await this.channel(id);
+    return !!ch && ch.guild_id === this.guildId() && (await this.isPublic(ch));
+  }
+
   /** A channel, category or thread of this server, for the server tools (the bot is an administrator). */
   private async manageable(id: string): Promise<ChannelRow | string> {
     const ch = await this.channel(id);
@@ -2794,15 +2982,19 @@ export class GuildDO extends DurableObject<Env> {
 const missingPermission = (what: string) =>
   `the nest bot may not ${what} here: it needs Administrator (a server admin can give its role that, or invite it again from the dashboard), and its role above any role it changes`;
 
-/**
- * Whether an ask is a server tool's that only someone with Manage Server answers: by the tool nest names
- * (`approval.tool`), or, from a nest that names none, the question's `Allow <tool>?`.
- */
-function adminAsk(e: Extract<NestEvent, { type: "agent.ask" }>): boolean {
-  const named = (e.approval as { tool?: unknown } | undefined)?.tool;
-  const tool = typeof named === "string" ? named : /^Allow (\S+)\?/.exec(e.question ?? "")?.[1] ?? "";
-  const m = /discord-server_+([a-z_]+)$/.exec(tool);
-  return !!m && Object.hasOwn(ADMIN_APPROVED, m[1]!);
+/** Permissions that are server-wide only: never part of a channel's overwrite. */
+const SERVER_ONLY = [
+  "kick_members", "ban_members", "administrator", "manage_guild", "view_audit_log", "view_guild_insights", "change_nickname", "manage_nicknames",
+  "manage_guild_expressions", "moderate_members", "create_guild_expressions", "view_creator_monetization_analytics",
+].reduce((b, k) => b | (1n << BigInt(PERMISSION_BITS[k]!)), 0n);
+
+/** Every bit this app has a name for. */
+const NAMED_BITS = Object.values(PERMISSION_BITS).reduce((b, i) => b | (1n << BigInt(i)), 0n);
+
+/** A role in an approval post: what it grants, so whoever approves sees past its name. */
+function roleSummary(r: Role): string {
+  const names = permissionNames(r.permissions);
+  return names.includes("administrator") ? "⚠️ administrator" : names.length ? `permissions: ${names.join(", ")}` : "no permissions";
 }
 
 /** A time an agent gave, as Discord takes it (ISO 8601 with a zone), or null. */

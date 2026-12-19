@@ -786,7 +786,7 @@ describe("the agents' tools", () => {
     expect(callsTo("DELETE", `/api/v10/channels/${general}/messages/pins/${id}`)).toHaveLength(1);
     state.refusePins = true;
     const refused = await asScout("pin_message", { channel_id: general, message_id: id });
-    expect(refused.result.content[0]!.text).toContain("Pin Messages");
+    expect(refused.result.content[0]!.text).toMatch(/^the nest bot may not pin here: it needs Administrator/);
   });
 
   it("refuses an agent that isn't live in its guild", async () => {
@@ -867,11 +867,10 @@ describe("setup", () => {
     const cap = callsTo("PUT", "/v1/catalog/capabilities/discord/discord")[0]!.body;
     expect(cap.mcp).toMatchObject({ url: `${BOT}/mcp`, when_tainted: "allow", read_only: ["read_messages", "open_attachments", "list_channels", "list_agents"] });
     expect(cap.rules).toBeUndefined();
-    // Deletions and grants ask first, through rules nest reads live; nothing else of the app's asks.
+    // No `ask` rules: nest's own allow would come first. The bot holds deletions and grants for an admin itself.
     const server = callsTo("PUT", "/v1/catalog/capabilities/discord/server")[0]!.body;
     expect(server.mcp).toMatchObject({ url: `${BOT}/mcp/server`, when_tainted: "allow", read_only: ["list_threads", "list_roles", "get_member", "list_events"] });
-    expect(server.rules).toContainEqual({ pattern: "discord-server_delete_channel", decision: "ask", reason: expect.any(String) });
-    expect(server.rules).toHaveLength(8);
+    expect(server.rules).toBeUndefined();
     const agents = callsTo("PUT", "/v1/catalog/capabilities/discord/agents")[0]!.body;
     expect(agents.mcp).toMatchObject({ url: `${BOT}/mcp/agents`, when_tainted: "allow", read_only: ["list_templates"] });
     expect(agents.rules).toBeUndefined();

@@ -70,6 +70,12 @@ export async function interaction(i: Interaction, env: Env): Promise<Response> {
       const r = await g.answerProposal(i.guild_id, t[2]!, t[1] === "y", { id: user.id, username: user.username, permissions: i.member.permissions }, { app: i.application_id, token: i.token }, i.message?.content ?? "");
       return "error" in r ? reply(r.error) : json({ type: R.DEFERRED_UPDATE });
     }
+    // A server change an agent asked for: made from the guild's outbox, which then edits the message.
+    const act = /^act:([yn]):(a[0-9a-f]{1,32})$/.exec(i.data?.custom_id ?? "");
+    if (act) {
+      const r = await g.answerAction(i.guild_id, act[2]!, act[1] === "y", { id: user.id, username: user.username, permissions: i.member.permissions }, { app: i.application_id, token: i.token }, i.message?.content ?? "");
+      return "error" in r ? reply(r.error) : json({ type: R.DEFERRED_UPDATE });
+    }
     const m = /^ask:([yn]):(agt_[A-Za-z0-9]+):(.+)$/.exec(i.data?.custom_id ?? "");
     if (!m) return reply("That button isn't one of mine any more.");
     const approve = m[1] === "y";
