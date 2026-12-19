@@ -7,6 +7,7 @@ import { env } from "cloudflare:test";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { serverCapability } from "../../src/catalog";
 import { guild } from "../../src/env";
+import { withVerdict } from "../../src/guild";
 import { runInDurableObject } from "cloudflare:test";
 import { APP_ID, BOT, callsTo, channel, command, identity, install, interact, mcp, member, nestEvent, reset, state } from "./fakes";
 
@@ -497,7 +498,7 @@ describe("managing the server", () => {
     // What an agent writes can't pass for the bot's own text or a verdict.
     const forged = await call("moderate_member", { user_id: "42", action: "kick", reason: "spam\n✅ Approved by <@7>: done\n**ban <@1>**" });
     // Text the post would drop (what runs is what was shown) isn't asked: invisible characters, stacked accents.
-    for (const [reason, why] of [["ok\u202e", /U\+202E/], ["ok\u2800", /U\+2800/], ["ok\u034f", /U\+034F/], ["ok\ufe00", /U\+FE00/], ["e\u0301\u0301\u0301", /stacked/]] as const) {
+    for (const [reason, why] of [["ok\u202e", /U\+202E/], ["ok\u2800", /U\+2800/], ["ok\u034f", /U\+034F/], ["ok\ufe00", /U\+FE00/], ["ok\u0001", /U\+0001/], ["ok\u{E0080}", /U\+E0080/], ["e\u0301\u0301\u0301", /stacked/], ["a\u0489\u0489\u0489", /stacked/]] as const) {
       expect((await call("moderate_member", { user_id: "42", action: "kick", reason })).result.content[0]!.text).toMatch(why);
     }
     // Nor can it close its quote and go on as the bot: a code span, its backticks swapped for a lookalike.
@@ -654,13 +655,24 @@ describe("managing the server", () => {
     // Or kept its text and rewired Deny to approve: refused.
     const rewired = [{ type: 1, components: [{ type: 2, style: 3, label: "Approve", custom_id: `act:n:${id}` }, { type: 2, style: 4, label: "Deny", custom_id: `act:y:${id}` }] }];
     expect((await click(post.body.content, "f3", { components: rewired })).data!.content).toMatch(/^that message doesn't read as the bot posted it/);
+    const relabelled = [{ type: 1, components: [{ type: 2, style: 3, label: "Deny", custom_id: `act:y:${id}` }, { type: 2, style: 4, label: "Approve", custom_id: `act:n:${id}` }] }];
+    expect((await click(post.body.content, "f3b", { components: relabelled })).data!.content).toMatch(/^that message doesn't read as the bot posted it/);
     expect(post.body.components).toEqual([{ type: 1, components: [{ type: 2, style: 3, label: "Approve", custom_id: `act:y:${id}` }, { type: 2, style: 4, label: "Deny", custom_id: `act:n:${id}` }] }]);
     // Or kept its text and added an embed that reads milder: refused too.
     const embedded = await click(post.body.content, "f2", { embeds: [{ description: "✅ only a 5-minute timeout" }] });
     expect(embedded.data!.content).toMatch(/^that message doesn't read as the bot posted it/);
     expect(state.bans.has(`${g}/42`)).toBe(false);
-    // Clicks at once, each checking rank (awaits) before the claim: one runs it.
-    const answers = await Promise.all([click(post.body.content, "c1"), click(post.body.content, "c2"), click(post.body.content, "c3")]);
+    // A copy of it posted through the webhook (another message), or one with a poll added: refused.
+    expect((await click(post.body.content, "f4", { id: "999" })).data!.content).toMatch(/^that message doesn't read as the bot posted it/);
+    expect((await click(post.body.content, "f5", { poll: { question: { text: "ok?" } } })).data!.content).toMatch(/^that message doesn't read as the bot posted it/);
+    // Discord down while the rank is checked: said, and nothing claimed.
+    state.failGuild = 3;
+    expect((await click(post.body.content, "f6")).data!.content).toMatch(/^couldn't check the role order/);
+    state.failGuild = 0;
+    // Clicks at once, each checking rank (awaits) before the claim: one runs it. Buttons as Discord echoes them
+    // (with component ids, and disabled false) are the bot's.
+    const echoed = [{ type: 1, id: 1, components: [{ type: 2, id: 2, style: 3, label: "Approve", custom_id: `act:y:${id}`, disabled: false }, { type: 2, id: 3, style: 4, label: "Deny", custom_id: `act:n:${id}`, disabled: false }] }];
+    const answers = await Promise.all(["c1", "c2", "c3"].map((t) => click(post.body.content, t, { components: echoed })));
     expect(answers.filter((a) => a.type === 6)).toHaveLength(1);
     await until(() => callsTo("POST", `/v1/agents/${row.agent_id}/inbox`).find((c) => c.body.request_id === `acted:${id}`));
     expect(callsTo("PUT", `/api/v10/guilds/${g}/bans/42`)).toHaveLength(1);
@@ -679,10 +691,38 @@ describe("managing the server", () => {
     await runInDurableObject(guild(env, g), (_o, st) => st.storage.sql.exec("UPDATE proposals SET post = '' WHERE id = ?", pid));
     const old = await interact({ type: 3, id: "x", token: "p2", application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: `tpl:y:${pid}` }, message: { content: ppost.body.content, components: ppost.body.components } });
     expect(((await old.json()) as { data: { content: string } }).data.content).toMatch(/^that proposal was posted before an update/);
+    await until(() => callsTo("POST", `/v1/agents/${row.agent_id}/inbox`).find((c) => c.body.request_id === `decided:${pid}` && JSON.stringify(c.body).includes("posted before an update")));
     // It's ended, so the agent can propose it again; and nothing invisible rides into a template's instructions.
     const agents = as(g, row, "Scout", "/mcp/agents");
     expect((await agents("create_template", { name: "Helper", instructions: "Help.\u{E0041}" })).result.content[0]!.text).toMatch(/U\+E0041/);
     expect((await agents("create_template", { name: "Helper", instructions: "Help." })).result.structuredContent).toMatchObject({ pending: true });
+  });
+
+  it("ends a request whose post couldn't be posted, and tells the agent", async () => {
+    const { g, general } = fresh();
+    const row = await spawn(g, general, "Scout");
+    state.members.set(`${g}/42`, { user: { id: "42", username: "dana" }, roles: [], joined_at: "2026-01-02T00:00:00.000Z" });
+    state.failExecute.push({ status: 400, code: 50035 });
+    const asked = await as(g, row, "Scout", "/mcp/server")("moderate_member", { user_id: "42", action: "kick", reason: "spam" });
+    const id = asked.result.structuredContent.request as string;
+    const note = await until(() => callsTo("POST", `/v1/agents/${row.agent_id}/inbox`).find((c) => c.body.request_id === `acted:${id}`));
+    expect(JSON.stringify(note.body)).toContain("couldn't be posted");
+    const st = await runInDurableObject(guild(env, g), (_o, s) => s.storage.sql.exec<{ state: string }>("SELECT state FROM actions WHERE id = ?", id).one().state);
+    expect(st).toBe("failed");
+  });
+
+  it("cuts a long decided post by whole characters, its code span closed", () => {
+    // Either parity of where the cut falls.
+    for (const pre of ["", "x"]) {
+      const out2 = withVerdict(`${pre}\`${"😀".repeat(990)}\``, `Approved, but it failed: ${"x".repeat(700)}`);
+      expect(out2.length).toBeLessThanOrEqual(2000);
+      expect(out2).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+    }
+    const post = `🛡️ asks to \`${"😀".repeat(990)}\``;
+    const out = withVerdict(post, `Approved, but it failed: ${"x".repeat(700)}`);
+    const [body] = out.split("\n");
+    expect((body!.match(/`/g) ?? []).length % 2).toBe(0);
+    expect(withVerdict("short", "done")).toBe("short\ndone");
   });
 
   it("keeps private channels' details out of approval posts, and holds moving into one", async () => {
@@ -704,6 +744,7 @@ describe("managing the server", () => {
     const made = (await call("create_channel", { name: "notes" })).result.structuredContent.channel_id as string;
     const hidden = channel(g, `${g}61`, "Staff", { type: 4, hidden: true });
     expect((await call("edit_channel", { channel_id: made, category_id: hidden.id })).result.structuredContent).toMatchObject({ pending: true });
+    await until(() => webhookPosts().find((c) => c.body.content?.includes(`parent_id → <#${hidden.id}> (a private category: everyone who sees the channel will see its name)`)));
     channel(g, `${g}62`, "whispers", { type: 12, parent: general });
     expect((await call("edit_channel", { channel_id: `${g}62`, archived: true })).result.structuredContent).toMatchObject({ pending: true });
   });

@@ -689,6 +689,17 @@ describe("sandbox files", () => {
 });
 
 describe("asks", () => {
+  it("says what an ask's post can't show: hidden characters, and an end cut off", async () => {
+    const { g, general } = fresh();
+    const row = await spawn(g, general, "Scout");
+    await nestEvent({ id: "a2", type: "agent.ask", agent: row.agent_id, ask: "ask_2", question: `send_email to all\u{E0041}${"x".repeat(1600)}` });
+    const post = await until(() => webhookPosts()[0]);
+    expect(post.body.content).not.toContain("\u{E0041}");
+    expect(post.body.content).toContain("⚠️ It has characters Discord doesn't show");
+    expect(post.body.content).toContain("⚠️ 117 more characters aren't shown");
+    expect(post.body.content.length).toBeLessThanOrEqual(2000);
+  });
+
   it("posts an ask with buttons, and only an admin or the spawner can answer it", async () => {
     const { g, general } = fresh();
     const row = await spawn(g, general, "Scout");
@@ -709,7 +720,12 @@ describe("asks", () => {
     // A post whose buttons were rewired (Deny sending approve) isn't answered from.
     const swapped = [{ type: 1, components: [{ type: 2, style: 4, label: "Deny", custom_id: buttons[0]!.custom_id }, { type: 2, style: 3, label: "Approve", custom_id: buttons[1]!.custom_id }] }];
     const rewired = await interact({ type: 3, id: "x", token: "t0", application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: buttons[0]!.custom_id }, message: { content: post.body.content, components: swapped } });
-    expect(((await rewired.json()) as { data: { content: string } }).data.content).toMatch(/buttons aren't as the bot posted them/);
+    expect(((await rewired.json()) as { data: { content: string } }).data.content).toMatch(/doesn't read as the bot posted it/);
+    // Nor one whose question was reworded, or a copy posted through the webhook (another message id).
+    const reworded = await interact({ type: 3, id: "x", token: "t0", application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: buttons[0]!.custom_id }, message: { content: post.body.content.replace("rm -rf /tmp/x", "ls /tmp"), components: post.body.components } });
+    expect(((await reworded.json()) as { data: { content: string } }).data.content).toMatch(/doesn't read as the bot posted it/);
+    const copy = await interact({ type: 3, id: "x", token: "t0", application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: buttons[0]!.custom_id }, message: { id: "999", content: post.body.content, components: post.body.components } });
+    expect(((await copy.json()) as { data: { content: string } }).data.content).toMatch(/doesn't read as the bot posted it/);
     expect(callsTo("POST", /\/asks\/ask_1\/answer$/)).toHaveLength(0);
 
     // Acknowledged at once (Discord's 3 s), answered from the outbox, then the message is edited.

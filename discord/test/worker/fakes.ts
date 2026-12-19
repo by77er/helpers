@@ -88,6 +88,8 @@ export const state = {
   holdCreates: null as Promise<void> | null,
   /** While set, awaited before `GET /channels/<id>` answers (to act while the bot is between its awaits). */
   onChannelGet: null as (() => Promise<void>) | null,
+  /** `GET /guilds/<id>` to fail (500) this many times. */
+  failGuild: 0,
   /** Discord's CDN: attachment bytes by path (`https://cdn.discordapp.com<path>`). */
   cdn: new Map<string, Uint8Array>(),
   /** Messages `GET /channels/<c>/messages/<id>` answers, by `<c>/<id>`. */
@@ -141,6 +143,7 @@ export function reset(): void {
   state.members.clear();
   state.events.clear();
   state.onChannelGet = null;
+  state.failGuild = 0;
   state.bans.clear();
   state.gateway.length = 0;
   state.filesRoute = true;
@@ -540,6 +543,10 @@ async function discord(method: string, url: URL, body: any, headers: Headers): P
       state.events.delete(e.id);
       return empty();
     }
+  }
+  if ((m = /^\/guilds\/(\d+)$/.exec(p)) && state.failGuild > 0) {
+    state.failGuild--;
+    return json({ code: 0, message: "down" }, 500);
   }
   if ((m = /^\/guilds\/(\d+)$/.exec(p))) return json({ id: m[1], name: "Test Server", owner_id: state.owner });
   if ((m = /^\/guilds\/(\d+)\/channels$/.exec(p))) return json([...state.channels.values()].filter((c) => c.guild_id === m![1]));

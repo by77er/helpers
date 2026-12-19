@@ -155,7 +155,7 @@ export const SERVER_TOOLS: ToolDef[] = [
   {
     name: "delete_channel",
     description: "Delete a channel, category or thread, with its messages. Posted for an administrator to approve: answers at once, and you get a message with the result.",
-    inputSchema: obj({ channel_id: snowflake("The channel, category or thread."), name: { ...CHANNEL_NAME, description: "Its current name, so whoever approves sees which one." } }, ["channel_id", "name"]),
+    inputSchema: obj({ channel_id: snowflake("The channel, category or thread."), name: { ...CHANNEL_NAME, description: "Its current name, to check you mean this one (a private channel's isn't checked)." } }, ["channel_id", "name"]),
     idempotent: true,
     destructive: true,
   },
@@ -228,7 +228,7 @@ export const SERVER_TOOLS: ToolDef[] = [
   {
     name: "delete_role",
     description: "Delete a role. Posted for an administrator to approve: answers at once, and you get a message with the result.",
-    inputSchema: obj({ role_id: snowflake("The role."), name: { type: "string", minLength: 1, maxLength: 100, description: "Its current name, so whoever approves sees which one." } }, ["role_id", "name"]),
+    inputSchema: obj({ role_id: snowflake("The role."), name: { type: "string", minLength: 1, maxLength: 100, description: "Its current name, to check you mean this one." } }, ["role_id", "name"]),
     idempotent: true,
     destructive: true,
   },
