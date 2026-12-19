@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { capability, COMMON_PROMPT, commonPrompt, customTemplate, prebuiltSpec, readTemplateSpec, spawnFingerprint, spawnOverrides, template, templateId, versionChange, type TemplateSpec } from "../../src/catalog";
+import { AGENTS_CAPABILITY, capability, COMMON_PROMPT, commonPrompt, customTemplate, prebuiltSpec, readTemplateSpec, SERVER_CAPABILITY, spawnFingerprint, spawnOverrides, template, templateId, versionChange, type TemplateSpec } from "../../src/catalog";
 
 const base: TemplateSpec = { title: "Desk", description: "", instructions: "Help.", model: "default", web: true, tasks: true, timers: true, sandbox: false, connections: [] };
 
@@ -84,5 +84,22 @@ describe("server templates", () => {
     expect(scribe).toMatch(/^[0-9a-f]+$/);
     expect(spawnFingerprint(B, { template: "scribe", spec: null }, ["ca"])).not.toBe(scribe);
     expect(spawnFingerprint(B, { template: "nope", spec: null }, [])).toBeNull();
+  });
+
+  it("give a version the server and agents tools only when it says so, and keep older versions as they were", () => {
+    // Off unless asked, and not written at all when off: a version saved before the switches reads the same.
+    expect(readTemplateSpec(base, [])).toEqual({ spec: base });
+    expect(readTemplateSpec({ ...base, server: true, spawning: true }, [])).toEqual({ spec: { ...base, server: true, spawning: true } });
+    expect(customTemplate(base).capabilities).toEqual(["nest", "timers", "discord/discord"]);
+    expect(customTemplate({ ...base, server: true, spawning: true }).capabilities).toEqual(["nest", "timers", "discord/discord", SERVER_CAPABILITY, AGENTS_CAPABILITY]);
+    expect(versionChange(base, { ...base, server: true })).toBe("respawn");
+    expect(versionChange(base, { ...base, server: false })).toBe("same");
+    // The previous release's digest of the same version (`base`), so its agents aren't marked as behind.
+    expect(spawnFingerprint("https://bot.test", { template: "desk", spec: base }, [])).toBe("1c2281e86643d7");
+    expect(spawnFingerprint("https://bot.test", { template: "desk", spec: { ...base, server: true } }, [])).not.toBe("1c2281e86643d7");
+    // The prebuilt ones get both, and a template proposed by an agent has shorter instructions.
+    expect(template({ title: "", description: "", prompt: "", hands: false }).capabilities).toEqual(["nest", "timers", "discord/discord", SERVER_CAPABILITY, AGENTS_CAPABILITY]);
+    expect(prebuiltSpec("assistant")).toMatchObject({ server: true, spawning: true });
+    expect(readTemplateSpec({ ...base, instructions: "x".repeat(1501) }, [], { instructions: 1500 })).toEqual({ error: "a template's instructions are 1-1,500 characters" });
   });
 });

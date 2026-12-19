@@ -856,16 +856,26 @@ describe("the gateway", () => {
 });
 
 describe("setup", () => {
-  it("writes the capability before the templates, registers the commands and starts the gateway", async () => {
+  it("writes the capabilities before the templates, registers the commands and starts the gateway", async () => {
     const res = await SELF.fetch(`${BOT}/admin/setup`, { method: "POST", headers: { authorization: "Bearer admin-token" } });
     expect(res.status).toBe(200);
     const puts = callsTo("PUT", /^\/v1\/catalog\//).map((c) => c.url.pathname);
-    expect(puts[0]).toBe("/v1/catalog/capabilities/discord/discord");
-    expect(puts.slice(1).sort()).toEqual(["assistant", "engineer", "researcher", "scribe"].map((t) => `/v1/catalog/templates/discord/${t}`));
+    // The app's three capabilities, then the templates that list them.
+    expect(puts.slice(0, 3)).toEqual(["discord", "server", "agents"].map((c) => `/v1/catalog/capabilities/discord/${c}`));
+    expect(puts.slice(3).sort()).toEqual(["assistant", "engineer", "researcher", "scribe"].map((t) => `/v1/catalog/templates/discord/${t}`));
     const cap = callsTo("PUT", "/v1/catalog/capabilities/discord/discord")[0]!.body;
     expect(cap.mcp).toMatchObject({ url: `${BOT}/mcp`, when_tainted: "allow", read_only: ["read_messages", "open_attachments", "list_channels", "list_agents"] });
+    expect(cap.rules).toBeUndefined();
+    // Deleting a channel asks first, through a rule nest reads live; nothing else of the app's asks.
+    const server = callsTo("PUT", "/v1/catalog/capabilities/discord/server")[0]!.body;
+    expect(server.mcp).toMatchObject({ url: `${BOT}/mcp/server`, when_tainted: "allow", read_only: ["list_threads"] });
+    expect(server.rules).toEqual([{ pattern: "discord-server_delete_channel", decision: "ask", reason: expect.any(String) }]);
+    const agents = callsTo("PUT", "/v1/catalog/capabilities/discord/agents")[0]!.body;
+    expect(agents.mcp).toMatchObject({ url: `${BOT}/mcp/agents`, when_tainted: "allow", read_only: ["list_templates"] });
+    expect(agents.rules).toBeUndefined();
+    expect(agents.prompt).toContain("create_template");
     const engineer = callsTo("PUT", "/v1/catalog/templates/discord/engineer")[0]!.body;
-    expect(engineer).toMatchObject({ hands: "required", credential: "claude_oauth_token", capabilities: ["nest", "timers", "hands", "discord/discord"] });
+    expect(engineer).toMatchObject({ hands: "required", credential: "claude_oauth_token", capabilities: ["nest", "timers", "hands", "discord/discord", "discord/server", "discord/agents"] });
     expect(callsTo("PUT", `/api/v10/applications/${APP_ID}/commands`)[0]!.body[0].name).toBe("agent");
     // Discord's interactions point at this Worker.
     expect(callsTo("PATCH", "/api/v10/applications/@me")[0]!.body).toEqual({ interactions_endpoint_url: `${BOT}/interactions` });

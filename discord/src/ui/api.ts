@@ -20,6 +20,8 @@ export interface Agent {
   avatar: string;
   instructions: string | null;
   created_by: string;
+  /** The agent that spawned it (null: a person did, `created_by`). */
+  spawned_by: string | null;
   created_ms: number;
   channel_id: string | null;
   /** Where it gets every message people post, not only pings (null: none). */
@@ -68,6 +70,10 @@ export interface TemplateSpec {
   tasks: boolean;
   timers: boolean;
   sandbox: boolean;
+  /** Makes and manages channels and threads (absent in versions saved before it: off). */
+  server?: boolean;
+  /** Spawns agents and proposes templates (absent in versions saved before it: off). */
+  spawning?: boolean;
   connections: { entry: string; ask: boolean }[];
 }
 

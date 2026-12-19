@@ -12,6 +12,7 @@ export const CLIENT = "cli_bot";
 export const APP_ID = "100";
 export const BOT_USER = "999";
 const VIEW = String(1 << 10);
+const APP_CAPABILITIES = ["discord/discord", "discord/server", "discord/agents"];
 
 export interface Call {
   method: string;
@@ -26,10 +27,14 @@ export interface FakeChannel {
   guild_id: string;
   name: string;
   parent_id?: string;
+  topic?: string | null;
   permission_overwrites?: { id: string; type: number; allow: string; deny: string }[];
+  thread_metadata?: { archived?: boolean; locked?: boolean; auto_archive_duration?: number };
 }
 
 let seq = 0;
+/** The channel each webhook the bot made posts to. */
+const webhookChannels = new Map<string, string>();
 const next = (p: string) => `${p}${++seq}`;
 
 export const state = {
@@ -44,6 +49,8 @@ export const state = {
   history: new Map<string, unknown[]>(),
   /** While set, Discord refuses pins (403, Missing Permissions): the bot lacks Pin Messages. */
   refusePins: false,
+  /** While set, Discord refuses making, changing and deleting channels and threads (403): the bot lacks Manage Channels. */
+  refuseManage: false,
   /** Webhook execute answers to fail with before succeeding (status, code, retry_after). */
   failExecute: [] as { status: number; code?: number; retry_after?: number }[],
   gateway: [] as GatewaySocket[],
@@ -59,6 +66,8 @@ export const state = {
   refuseCreates: null as string | null,
   /** nest refuses every capability write (400), as for one outside the grant. */
   refuseCapabilities: false,
+  /** Template writes to fail (503, retryable) before they succeed again. */
+  failTemplatePuts: 0,
   /** While set, nest holds every agent create until it resolves (a slow nest). */
   holdCreates: null as Promise<void> | null,
   /** Discord's CDN: attachment bytes by path (`https://cdn.discordapp.com<path>`). */
@@ -102,8 +111,10 @@ export function reset(): void {
   state.failCreates = 0;
   state.refuseCreates = null;
   state.refuseCapabilities = false;
+  state.failTemplatePuts = 0;
   state.failExecute.length = 0;
   state.refusePins = false;
+  state.refuseManage = false;
   state.gateway.length = 0;
   state.filesRoute = true;
   state.failUploads = 0;
@@ -267,8 +278,13 @@ async function nest(method: string, url: URL, body: any, headers: Headers): Prom
     if (method === "PUT") {
       if (kind === "capabilities" && state.refuseCapabilities) return json({ error: { code: "invalid_message", message: `capability ${name}: refused`, retryable: false } }, 400);
       if (kind === "templates") {
+        if (state.failTemplatePuts > 0) {
+          state.failTemplatePuts--;
+          return json({ error: { code: "internal", message: "busy", retryable: true } }, 503);
+        }
         for (const c of body.capabilities as string[]) {
-          if (c.includes("/") && c !== "discord/discord" && !state.catalog.capabilities.has(c)) return json({ error: { code: "invalid_message", message: `unknown capability ${c}`, retryable: false } }, 400);
+          // The app's own (written by setup, which most tests skip) exist; a connection must have been written.
+          if (c.includes("/") && !APP_CAPABILITIES.includes(c) && !state.catalog.capabilities.has(c)) return json({ error: { code: "invalid_message", message: `unknown capability ${c}`, retryable: false } }, 400);
         }
       }
       state.catalog[kind].set(name, body);
@@ -323,9 +339,50 @@ async function discord(method: string, url: URL, body: any, headers: Headers): P
     const c = state.channels.get(m[1]!);
     return c ? json(c) : json({ code: 10003, message: "Unknown Channel" }, 404);
   }
+  const manage = () => (state.refuseManage ? json({ code: 50013, message: "Missing Permissions" }, 403) : null);
+  if ((m = /^\/channels\/(\d+)$/.exec(p)) && (method === "PATCH" || method === "DELETE")) {
+    const c = state.channels.get(m[1]!);
+    if (!c) return json({ code: 10003, message: "Unknown Channel" }, 404);
+    const refused = manage();
+    if (refused) return refused;
+    if (method === "DELETE") {
+      state.channels.delete(c.id);
+      return json(c);
+    }
+    const { archived, locked, auto_archive_duration, rate_limit_per_user: _r, ...rest } = body;
+    Object.assign(c, rest);
+    if (rest.parent_id === null) delete c.parent_id;
+    if (archived !== undefined || locked !== undefined || auto_archive_duration !== undefined) {
+      c.thread_metadata = { ...c.thread_metadata, ...(archived !== undefined ? { archived } : {}), ...(locked !== undefined ? { locked } : {}), ...(auto_archive_duration !== undefined ? { auto_archive_duration } : {}) };
+    }
+    return json(c);
+  }
+  if ((m = /^\/guilds\/(\d+)\/channels$/.exec(p)) && method === "POST") {
+    const refused = manage();
+    if (refused) return refused;
+    const c: FakeChannel = { id: next("6"), type: body.type, guild_id: m[1]!, name: body.type === 0 ? String(body.name).toLowerCase().replace(/\s+/g, "-") : body.name, ...(body.parent_id ? { parent_id: body.parent_id } : {}), topic: body.topic ?? null, permission_overwrites: [] };
+    state.channels.set(c.id, c);
+    return json(c, 201);
+  }
+  if ((m = /^\/channels\/(\d+)(?:\/messages\/(\d+))?\/threads$/.exec(p)) && method === "POST") {
+    const parent = state.channels.get(m[1]!);
+    if (!parent) return json({ code: 10003, message: "Unknown Channel" }, 404);
+    const refused = manage();
+    if (refused) return refused;
+    if (m[2] && !state.messages.has(`${m[1]}/${m[2]}`)) return json({ code: 10008, message: "Unknown Message" }, 404);
+    // A thread from a message takes the message's id.
+    const t: FakeChannel = { id: m[2] ?? next("6"), type: body.type ?? 11, guild_id: parent.guild_id, name: body.name, parent_id: parent.id, thread_metadata: { archived: false, locked: false } };
+    state.channels.set(t.id, t);
+    return json(t, 201);
+  }
+  if ((m = /^\/guilds\/(\d+)\/threads\/active$/.exec(p)) && method === "GET") {
+    return json({ threads: [...state.channels.values()].filter((c) => c.guild_id === m![1] && [10, 11, 12].includes(c.type) && !c.thread_metadata?.archived) });
+  }
   if ((m = /^\/channels\/(\d+)\/webhooks$/.exec(p))) {
     if (method === "GET") return json([{ id: "77", application_id: "someone-else" }]);
-    return json({ id: next("8"), token: next("tok"), application_id: APP_ID, channel_id: m[1] });
+    const id = next("8");
+    webhookChannels.set(id, m[1]!);
+    return json({ id, token: next("tok"), application_id: APP_ID, channel_id: m[1] });
   }
   if ((m = /^\/channels\/(\d+)\/messages$/.exec(p)) && method === "GET") return json(state.history.get(m[1]!) ?? []);
   if ((m = /^\/channels\/(\d+)\/messages\/(\d+)$/.exec(p)) && method === "GET") {
@@ -342,8 +399,16 @@ async function discord(method: string, url: URL, body: any, headers: Headers): P
     const named = (body.attachments ?? []) as { id: number; filename: string }[];
     if (files.some((f) => !named.some((a) => f.field === `files[${a.id}]` && a.filename === f.name))) return json({ code: 50035, message: "Invalid Form Body" }, 400);
     if (!body.content && !files.length) return json({ code: 50006, message: "Cannot send an empty message" }, 400);
+    let threadId = url.searchParams.get("thread_id") ?? "";
+    if (body.thread_name) {
+      // A forum post: a new thread in the webhook's channel, started by this message.
+      const forum = state.channels.get(webhookChannels.get(m[1]!) ?? "");
+      if (!forum || forum.type !== 15) return json({ code: 220001, message: "Webhooks posted to forum channels must have a thread_name or thread_id" }, 400);
+      threadId = next("6");
+      state.channels.set(threadId, { id: threadId, type: 11, guild_id: forum.guild_id, name: body.thread_name, parent_id: forum.id, thread_metadata: { archived: false } });
+    }
     return json({
-      id: next("5"), channel_id: url.searchParams.get("thread_id") ?? "", content: body.content, webhook_id: m[1], author: { id: m[1], username: body.username },
+      id: next("5"), channel_id: threadId, content: body.content, webhook_id: m[1], author: { id: m[1], username: body.username },
       attachments: files.map((f, i) => ({ id: String(i), filename: f.name, size: f.bytes.length })),
     });
   }
@@ -466,7 +531,7 @@ export async function nestEvent(event: Record<string, unknown>): Promise<Respons
   return SELF.fetch(`${BOT}/hooks/nest`, { method: "POST", body, headers: { "nest-signature": `t=${t},v1=${await signWebhook(env.NEST_WEBHOOK_SECRET!, t, body)}` } });
 }
 
-/** A Nest-Identity token for the bot's MCP server. */
+/** A Nest-Identity token for the bot's MCP server (`/mcp` unless `aud` says another of its servers). */
 export async function identity(claims: Record<string, unknown>): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
   const h = b64urlJson({ alg: "EdDSA", kid: "k1", typ: "JWT" });
@@ -475,7 +540,7 @@ export async function identity(claims: Record<string, unknown>): Promise<string>
   return `${h}.${p}.${b64url(new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, key, new TextEncoder().encode(`${h}.${p}`))))}`;
 }
 
-export async function mcp(token: string, method: string, params: Record<string, unknown> = {}): Promise<Response> {
+export async function mcp(token: string, method: string, params: Record<string, unknown> = {}, path = "/mcp"): Promise<Response> {
   const { SELF } = await import("cloudflare:test");
-  return SELF.fetch(`${BOT}/mcp`, { method: "POST", headers: { "nest-identity": token, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+  return SELF.fetch(`${BOT}${path}`, { method: "POST", headers: { "nest-identity": token, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
 }

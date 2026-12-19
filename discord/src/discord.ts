@@ -76,13 +76,18 @@ export interface Channel {
   parent_id?: string | null;
   topic?: string | null;
   position?: number;
+  /** A thread's state. */
+  thread_metadata?: { archived?: boolean; locked?: boolean; auto_archive_duration?: number };
   permission_overwrites?: { id: string; type: number; allow: string; deny: string }[];
 }
 
 export const PERM = {
   ADMINISTRATOR: 1n << 3n,
+  MANAGE_CHANNELS: 1n << 4n,
   MANAGE_GUILD: 1n << 5n,
   VIEW_CHANNEL: 1n << 10n,
+  MANAGE_THREADS: 1n << 34n,
+  CREATE_PUBLIC_THREADS: 1n << 35n,
   /** Pinning and unpinning (split from Manage Messages, which no longer grants it). */
   PIN_MESSAGES: 1n << 51n,
 } as const;
@@ -111,6 +116,8 @@ export interface Webhook {
 export const THREAD_TYPES = new Set([10, 11, 12]);
 /** Channel types an agent may post to and read: text, announcement, the threads, voice text, forum posts. */
 export const TEXT_TYPES = new Set([0, 2, 5, 10, 11, 12, 15]);
+/** Channel types by name. */
+export const CHANNEL = { TEXT: 0, CATEGORY: 4, ANNOUNCEMENT: 5, ANNOUNCEMENT_THREAD: 10, PUBLIC_THREAD: 11, PRIVATE_THREAD: 12, FORUM: 15 } as const;
 
 /** A file to attach to a message. */
 export interface OutgoingFile {
@@ -221,10 +228,34 @@ export class Discord {
     return this.call("POST", `/channels/${channel}/webhooks`, { name }, { reason: "nest agents post through this webhook" });
   }
 
-  /** Post as `username` through a webhook; `wait` so the message (its id) comes back. */
+  /** A new channel in the server (Manage Channels). */
+  createChannel(guild: string, body: { name: string; type: number; topic?: string; parent_id?: string }, reason: string): Promise<Channel> {
+    return this.call("POST", `/guilds/${guild}/channels`, body, { reason });
+  }
+
+  /** Change a channel or thread (Manage Channels; a thread: Manage Threads). */
+  editChannel(id: string, body: Record<string, unknown>, reason: string): Promise<Channel> {
+    return this.call("PATCH", `/channels/${id}`, body, { reason });
+  }
+
+  async deleteChannel(id: string, reason: string): Promise<void> {
+    await this.call("DELETE", `/channels/${id}`, undefined, { reason });
+  }
+
+  /** A thread from a message, or on its own (a public thread: Create Public Threads). */
+  startThread(channel: string, body: { name: string; type?: number; auto_archive_duration?: number }, reason: string, message?: string): Promise<Channel> {
+    return this.call("POST", message ? `/channels/${channel}/messages/${message}/threads` : `/channels/${channel}/threads`, body, { reason });
+  }
+
+  /** The server's active threads (every kind the bot can see). */
+  activeThreads(guild: string): Promise<{ threads: Channel[] }> {
+    return this.call("GET", `/guilds/${guild}/threads/active`);
+  }
+
+  /** Post as `username` through a webhook; `wait` so the message (its id) comes back. In a forum, `thread_name` starts a post. */
   executeWebhook(
     webhook: { id: string; token: string },
-    body: { content: string; username: string; avatar_url?: string; allowed_mentions: unknown; components?: unknown[] },
+    body: { content: string; username: string; avatar_url?: string; allowed_mentions: unknown; components?: unknown[]; thread_name?: string },
     threadId?: string,
   ): Promise<Message> {
     return this.call("POST", `/webhooks/${webhook.id}/${webhook.token}`, body, { query: { wait: "true", ...(threadId ? { thread_id: threadId } : {}) }, auth: false });

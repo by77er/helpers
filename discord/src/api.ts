@@ -10,8 +10,11 @@ import { discordFrom, everyoneCanView } from "./discord";
 import { directory, type Env, guild } from "./env";
 import type { UserGuild } from "./sessions";
 
-/** View Channel, Send Messages, Send Messages in Threads, Read Message History, Add Reactions, Manage Roles, Manage Webhooks, Pin Messages. */
-export const BOT_PERMISSIONS = String(275683281984n | (1n << 51n));
+/**
+ * View Channel, Send Messages, Send Messages in Threads, Read Message History, Add Reactions, Manage Roles, Manage
+ * Webhooks, Pin Messages; and for agents that shape the server: Manage Channels, Manage Threads, Create Public Threads.
+ */
+export const BOT_PERMISSIONS = String(275683281984n | (1n << 51n) | (1n << 4n) | (1n << 34n) | (1n << 35n));
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 const problem = (status: number, error: string) => json({ error }, status);
@@ -186,7 +189,7 @@ async function overview(env: Env, g: UserGuild) {
       name: a.name, template: a.template, state: a.state, nest_state: a.nest_state, hands: a.hands, role_id: a.role_id, avatar_url: a.avatar_url,
       // What the agent posts with: its own, or the one generated from its server and name.
       avatar: a.avatar_url ?? avatarUrl(env.PUBLIC_BASE_URL, agentAvatarSeed(g.id, a.name)),
-      instructions: a.instructions, created_by: a.created_by_name, created_ms: a.created_ms, channel_id: a.reply_channel, home_channel: a.home_channel ?? null, connections: a.connections,
+      instructions: a.instructions, created_by: a.created_by_name, spawned_by: a.spawned_by ?? null, created_ms: a.created_ms, channel_id: a.reply_channel, home_channel: a.home_channel ?? null, connections: a.connections,
       template_title: a.template_title, template_version: a.template_version, template_latest: a.template_latest, template_change: a.template_change, template_gone: a.template_gone, app_behind: a.app_behind,
     })),
     connections,

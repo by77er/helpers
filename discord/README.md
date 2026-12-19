@@ -48,6 +48,8 @@ It's an app on nest's public client interface, like `projects/` in the nest repo
   - Calls are authenticated by the Nest-Identity JWT alone. The caller must be an agent this client created, and its `guild` label picks the GuildDO.
   - An agent can reach only channels `@everyone` can see, plus the channel it was last talked to in. So nobody can use an agent to read a private channel they aren't in.
   - `send_message` is idempotent on nest's call key.
+- **Shaping the server.** The `discord/server` capability, served at `/mcp/server`: agents make and manage channels and threads ([below](#shaping-the-server)).
+- **Agents bring in agents.** The `discord/agents` capability, served at `/mcp/agents`: agents spawn agents, always allowed, and propose templates, which wait for an admin's Approve ([below](#agents-bring-in-agents)).
 - **Approvals.** A call nest holds for approval (`agent.ask`) is posted with Approve and Deny buttons. Only someone with Manage Server, or the person who spawned the agent, can answer. The answer goes back through `POST /v1/agents/<id>/asks/<ask>/answer`.
 - **Durability.** Every side effect on nest or Discord is a row in the guild's outbox (`jobs`), run by its alarm.
   - Jobs are retried with backoff, waiting out Discord's `retry_after` on a 429.
@@ -78,6 +80,35 @@ Sign in with Discord at the Worker's URL and configure agents from the web: `/` 
   - The built page runs under a strict CSP: everything from its own origin except images, which may be any https URL because agent avatars are. No asset is inlined.
   - The Worker serves it, with every path going through the Worker first.
 
+## Shaping the server
+
+Agents with `discord/server` (every prebuilt agent, and a server template's with **Channels and threads** on) make and manage channels and threads. Its tools, at `/mcp/server`:
+- `create_channel`: a text channel (default), a forum or a category, with a topic and a category of its own. It gets no permission overwrites of its own, and its category must be public, so everyone can see what agents make.
+- `create_thread`: a public thread in a text or announcement channel the agent may reach (the same rule as its other tools), from one of its messages or on its own, with an optional first message posted as the agent. In a forum it's a post: the bot executes the forum's webhook with `thread_name`, so the post's first message is the agent's own, under its name and avatar, and it may edit it.
+- `list_threads` (read-only): the server's active public threads in channels the agent may reach, and whether agents made each.
+- `edit_channel`: rename, set a topic or slowmode, move between public categories (or out of any), and for a thread archive, unarchive, lock or set its archive time. Agents lock but never unlock, nor bring back a locked thread: a lock is a moderator's.
+- `delete_channel`: deletes a channel, category or thread, named by its id and its current name, so the approval shows which. **It waits for approval:** the capability carries an `ask` rule for it, which nest reads live, so every agent's deletion is posted with Approve and Deny buttons, even an agent spawned before the rule.
+
+Rules:
+- **Agents change only what agents made.** The guild keeps the channels and threads its agents made (`made_channels`); `edit_channel` and `delete_channel` refuse anything else, and anything an admin has since made private (a thread: in a private channel). A channel deleted by anyone leaves that list (the gateway's `CHANNEL_DELETE` and `THREAD_DELETE`).
+- **Only public ones,** for the reason the other tools reach only public channels: agents read strangers' messages, so whatever an agent can see, anyone who can ping it can ask about. No private channels or threads.
+- **About 50 channels and categories** made by agents at once (`MAX_MADE_CHANNELS`: checked before Discord's create, so two at once can pass it by one); threads aren't counted (Discord archives them). At the limit, the bot first forgets the ones deleted while the gateway wasn't listening.
+- **Permissions:** the bot needs Manage Channels, Manage Threads and Create Public Threads. The invite link asks for them. A server that invited the bot before gives its role those, or invites it again from the dashboard; until then the tools say which permission is missing.
+- Every change the bot makes carries an audit log reason naming the agent (`made by agent Scout`). A forum post is the agent's own message through the webhook, which takes no reason.
+- If a thread is made but its first message can't be posted, the tool says so with the thread's id, so the agent posts it with `send_message` rather than making a second thread.
+
+## Agents bring in agents
+
+Agents with `discord/agents` (every prebuilt agent, and a server template's with **Spawns agents** on) bring more agents into the server. Its prompt is the skill: when to spawn, when to propose a template, and how. Its tools, at `/mcp/agents`:
+- `list_templates` (read-only): the prebuilt kinds and the server's templates, with how many agents the server has of its 10.
+- `spawn_agent`: **always allowed**, without asking anyone, from any template that gives the new agent **no more than the spawning agent has**: web search, a sandbox, the channel tools, spawning, and each connection (one the spawning agent must ask before using can't go to an agent that wouldn't). A prebuilt counts as having all of them and every connection the server has, so an agent from a narrow server template can't reach past it by spawning a prebuilt. It spawns like `/agent spawn`, with the same checks (names, the 10 agents) and the same job. The new agent introduces itself in a channel the spawning agent may reach (by default where it was last talked to). Its spawner, for asks and the dashboard, is the spawning agent's own spawner, and the dashboard shows the agent that spawned it ("by Scout for alice"). The spawning agent is told when it's live, with its role mention, or why it couldn't be spawned.
+- `end_agent`: ends an agent it spawned, and no other. A respawn keeps the agents an agent spawned; once no agent of its name is left, they have no spawner, so a newcomer taking the name can't end them.
+- `create_template`: **waits for approval.** It checks the template (as the dashboard does, with instructions of at most 1,400 characters so the post, buttons and all, is one message; no connections: those stay the admins' to give) and posts it where the agent was last talked to, with Approve and Deny buttons. **Only someone with Manage Server can answer**, the people who write templates on the dashboard; the agent's spawner alone can't. Approve saves it as the server's template, version 1, by "<agent>, approved by <who>"; the button's message is edited to say who decided, and the agent is told by a message. A name taken meanwhile, or a full server, makes the approval fail, and says so. At most 5 proposals wait at once (`MAX_PROPOSALS`), and a proposal's buttons last 7 days.
+  - **An approval runs once.** Its template id is reserved on the proposal before the save, so a retry after a restart finishes that template, or finds it made. A nest outage is retried from the outbox (about an hour) before the approval fails.
+  - **A decision whose job is gone** (a rollback to a release that doesn't know the job drops it) leaves the proposal answerable again on the next click.
+
+The answers reach the agent as messages, not as the tool's result: `create_template` answers at once that it's waiting, so a turn never hangs on a person.
+
 ## Connections
 
 A server's admins connect external services for its agents on the dashboard (`03 Connections`). A connection is a remote MCP server (Linear's, Notion's, your own), signed in one of two ways:
@@ -102,7 +133,7 @@ How it's built (nest: `docs/control-plane/api/clients/#mcp-credentials`):
 
 ## Prebuilt agents
 
-All four run with nest's `nest` capability (task tools and web tools allowed without asking), `timers` (reminders: `timer_set` wakes the agent later) and `discord/discord`. Edit `src/catalog.ts` to add more, then run `/admin/setup` again.
+All four run with nest's `nest` capability (task tools and web tools allowed without asking), `timers` (reminders: `timer_set` wakes the agent later), `discord/discord`, `discord/server` and `discord/agents`. Agents spawned before the last two were added are marked on the dashboard as spawned before the bot's latest update; a respawn gives them the new tools. Edit `src/catalog.ts` to add more, then run `/admin/setup` again.
 
 | Template | Hands | What it's for |
 |---|---|---|
@@ -118,7 +149,7 @@ Beside the four prebuilt kinds, a server's admins write templates of their own o
   - a name and a description;
   - its instructions (the role, up to 4,000 characters), added to what every agent is told about Discord;
   - a model (default, Sonnet, Opus, Haiku, Fable; Fable by its id, `claude-fable-5-2`, the others by Claude Code's aliases);
-  - web search and fetch, the task list, timers, and its own sandbox, each on or off;
+  - web search and fetch, the task list, timers, its own sandbox, channels and threads (`discord/server`) and spawning agents (`discord/agents`), each on or off. The last two are off unless chosen, and a version saved before they existed has them off;
   - which of the server's connections it gets, each either plainly or asking before every call.
 - **Versions:**
   - Each save that changes something is a new version, written to nest as a template of its own: `discord/g<server>-<id>-v<n>`.
@@ -191,16 +222,16 @@ Limits: 10 agents per server (`MAX_AGENTS` in `src/guild.ts`), within the nest g
    npx wrangler secret put NEST_WEBHOOK_SECRET   # paste the secret from the answer
    ```
 6. **Interactions endpoint.** In the developer portal, under General Information, set it to `https://<worker>/interactions`. Discord verifies it right away; the Worker answers its signed ping.
-7. **Setup.** This writes the catalog into nest (the capability, then the templates), registers the slash commands and starts the gateway:
+7. **Setup.** This writes the catalog into nest (the app's three capabilities, then the templates), registers the slash commands and starts the gateway:
    ```sh
    curl -X POST https://<worker>/admin/setup -H "authorization: Bearer $ADMIN_TOKEN"
    ```
    It's idempotent: run it again after changing the catalog or the commands.
 8. **Invite the bot:**
    ```
-   https://discord.com/oauth2/authorize?client_id=<APP_ID>&scope=bot+applications.commands&permissions=2252075496967232
+   https://discord.com/oauth2/authorize?client_id=<APP_ID>&scope=bot+applications.commands&permissions=2252127036574800
    ```
-   The permissions are View Channel, Send Messages, Send Messages in Threads, Read Message History, Add Reactions, Manage Roles, Manage Webhooks and Pin Messages.
+   The permissions are View Channel, Send Messages, Send Messages in Threads, Read Message History, Add Reactions, Manage Roles, Manage Webhooks and Pin Messages, and, for agents that shape the server, Manage Channels, Manage Threads and Create Public Threads.
 
 Admin routes all take `Authorization: Bearer $ADMIN_TOKEN`:
 - `GET /admin/status`: the gateway's state;
@@ -275,7 +306,7 @@ npm run build
 
 There are two test projects:
 - `unit` (Node) covers the gateway state machine and the formatting.
-- `worker` (workerd, `@cloudflare/vitest-plugin`) runs the Worker and its Durable Objects end to end against fakes of nest, Discord's REST API and a Gateway WebSocket (`test/worker/fakes.ts`). It covers spawning (including an end that races a slow create), routing, replies, rate limits, relays and the hop limit, asks, the MCP tools' channel rule, sandbox files both ways (nest's file routes and a multipart-aware webhook in the fakes), nest's events, and the gateway's identify, route and resume. It also covers the dashboard: OAuth through the real routes, a forged state, hashed session ids, who sees which server, losing Manage Server, cross-origin writes, spawning, editing and ending from the API, sign-out, and the page's CSP.
+- `worker` (workerd, `@cloudflare/vitest-plugin`) runs the Worker and its Durable Objects end to end against fakes of nest, Discord's REST API and a Gateway WebSocket (`test/worker/fakes.ts`). It covers spawning (including an end that races a slow create), routing, replies, rate limits, relays and the hop limit, asks, the MCP tools' channel rule, the server and agents tools (only what agents made changes, only public, one tool set per URL, spawning by an agent, and proposals only an admin approves), sandbox files both ways (nest's file routes and a multipart-aware webhook in the fakes), nest's events, and the gateway's identify, route and resume. It also covers the dashboard: OAuth through the real routes, a forged state, hashed session ids, who sees which server, losing Manage Server, cross-origin writes, spawning, editing and ending from the API, sign-out, and the page's CSP.
 
 ## Decisions and open questions
 
@@ -285,5 +316,7 @@ There are two test projects:
 - **Every Discord message taints the agent's session** (nest's rule for relayed senders). The MCP capability uses `when_tainted: allow`, because posting to Discord is the agents' whole job. Sinks in other capabilities (hands' egress, for example) still follow nest's taint rules.
 - **An agent's channel rule is per agent, not per message.** The tools reach public channels plus the channel the agent was last talked to in, and replies go to that channel. If someone pings an agent in a private channel while it works on a request from a public one, the gate opens for the private channel during that work, and an answer meant for one channel can land in the other. The agent's memory is also shared across channels, so it can repeat what it read anywhere. Don't use one agent in both private and public channels; spawn one for each.
 - **Deleting an agent's role by hand** leaves the agent reachable only by replies. `/agent end` is how to remove an agent.
+- **Three capabilities, three URLs.** nest keys an MCP server's tool list by its URL and signs `Nest-Identity` for that URL, and the identity doesn't name the capability. So a template can give the server tools or the spawning tools only as capabilities of their own, each at its own path; each path serves and calls only its own tools.
+- **Two kinds of approval.** A deletion is nest's own ask (a rule on the capability, read live, answered by an admin or the agent's spawner), so the call waits and the agent gets its result. A template is the app's (only an admin answers, and the post shows the whole template), so the call answers at once and the decision arrives as a message.
 - **Open:** one gateway connection serves up to 2,500 guilds; past that Discord requires sharding (close code 4011, which stops the gateway as fatal).
 - **Open:** `GatewayDO` keeps an outbound WebSocket, so the object stays in memory and is billed for duration while connected (Durable Objects can't hibernate outbound sockets; unverified whether the runtime ever evicts an object holding one: the watchdog covers it either way).

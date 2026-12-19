@@ -1,7 +1,7 @@
 // The nest-discord Worker. Its routes:
 // - POST /interactions: Discord's slash commands and buttons (Ed25519-signed by Discord);
 // - POST /hooks/nest: nest's events about the app's agents (HMAC-signed by nest);
-// - POST /mcp: the agents' Discord tools (Nest-Identity);
+// - POST /mcp, /mcp/server, /mcp/agents: the agents' tools, one capability each (Nest-Identity);
 // - /admin/*: setup and the gateway's switch (ADMIN_TOKEN);
 // - GET /avatars/v1/<seed>.png: a generated avatar, the default for agents without one (src/avatar.ts);
 // - /auth/* and /api/*: the dashboard's Discord sign-in and its JSON API (src/auth.ts, src/api.ts);
@@ -19,7 +19,7 @@ import { discordFrom } from "./discord";
 import { directory, type Env, gateway, guild } from "./env";
 import { APP_LABEL } from "./identity";
 import { handleInteractions } from "./interactions";
-import { handleMcp } from "./mcp";
+import { handleMcp, isMcpPath } from "./mcp";
 import { clientIdOf, NestError, nestFrom } from "./nest";
 import { routable, verifySignature } from "./nest-webhook";
 
@@ -151,7 +151,7 @@ export default {
     try {
       if (path === "/interactions") return await handleInteractions(request, env);
       if (path === "/hooks/nest") return await nestHook(request, env);
-      if (path === "/mcp") return await handleMcp(request, env);
+      if (isMcpPath(path)) return await handleMcp(request, env, path);
       if (path.startsWith("/admin/")) return await admin(request, env, path);
       if (path.startsWith("/avatars/")) return await handleAvatar(request, path);
       if (path === "/auth/login" && request.method === "GET") return await login(env);

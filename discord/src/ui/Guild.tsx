@@ -155,7 +155,7 @@ function AgentRow({ guild, agent: a, view, reload }: { guild: string; agent: Age
           {a.app_behind ? " · spawned before the bot's latest update: respawn for its new tools" : ""}
           {a.hands ? " · own sandbox" : ""}
           {homeName ? ` · home #${homeName}` : ""}
-          {channel && channel !== homeName ? ` · last in #${channel}` : ""} · by {a.created_by} · {ago(a.created_ms)}
+          {channel && channel !== homeName ? ` · last in #${channel}` : ""} · by {a.spawned_by ? `${a.spawned_by} for ${a.created_by}` : a.created_by} · {ago(a.created_ms)}
           {!a.role_id && a.state === "live" ? " · role deleted" : ""}
           {uses.length > 0 ? ` · uses ${uses.join(", ")}` : ""}
         </div>

@@ -15,7 +15,7 @@ const MODELS: { id: Model; label: string }[] = [
   { id: "fable", label: "Fable" },
 ];
 
-const BLANK: TemplateSpec = { title: "", description: "", instructions: "", model: "default", web: true, tasks: true, timers: true, sandbox: false, connections: [] };
+const BLANK: TemplateSpec = { title: "", description: "", instructions: "", model: "default", web: true, tasks: true, timers: true, sandbox: false, server: false, spawning: false, connections: [] };
 
 /** What an agent from a spec can use, in a phrase: the parts that set it apart. */
 export function toolsOf(spec: TemplateSpec, connections: Connection[]): string {
@@ -24,6 +24,8 @@ export function toolsOf(spec: TemplateSpec, connections: Connection[]): string {
   if (spec.tasks) parts.push("task list");
   if (spec.timers) parts.push("timers");
   if (spec.sandbox) parts.push("own sandbox");
+  if (spec.server) parts.push("channels and threads");
+  if (spec.spawning) parts.push("spawns agents");
   for (const c of spec.connections) {
     const name = connections.find((x) => x.entry === c.entry)?.name;
     if (name) parts.push(c.ask ? `${name} (asks)` : name);
@@ -262,6 +264,20 @@ function TemplateForm({
             <span>
               Own sandbox
               <span className="hint">A Linux microVM with a shell and files, to write and run code.</span>
+            </span>
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={!!spec.server} onChange={(e) => set("server", e.target.checked)} />
+            <span>
+              Channels and threads
+              <span className="hint">Makes public channels and threads, and edits or deletes the ones agents made. Deleting asks first; agents never unlock.</span>
+            </span>
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={!!spec.spawning} onChange={(e) => set("spawning", e.target.checked)} />
+            <span>
+              Spawns agents
+              <span className="hint">Brings in more agents, from templates that give them no more than it has, and proposes new templates for an admin to approve.</span>
             </span>
           </label>
         </div>

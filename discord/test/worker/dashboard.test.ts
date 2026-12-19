@@ -314,7 +314,7 @@ describe("connections", () => {
     expect(live.connections).toEqual([r.entry]);
     const create = callsTo("POST", "/v1/agents").find((c) => c.body.labels.guild === g)!;
     expect(create.body.template).toBe(`discord/g${g}-scribe`);
-    expect(state.catalog.templates.get(`discord/g${g}-scribe`).capabilities).toEqual(["nest", "timers", "discord/discord", `discord/${r.entry}`]);
+    expect(state.catalog.templates.get(`discord/g${g}-scribe`).capabilities).toEqual(["nest", "timers", "discord/discord", "discord/server", "discord/agents", `discord/${r.entry}`]);
   });
 
   it("removes a connection: the server's templates first (nest refuses to delete a capability one lists), then the capability and its key", async () => {

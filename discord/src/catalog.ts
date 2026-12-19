@@ -3,7 +3,7 @@
 // docs/control-plane/durable-objects/catalog/), written with `PUT /v1/catalog/{templates,capabilities}/…`.
 // A sync writes every entry whole, so running it twice leaves nest as one run did.
 
-import { TOOLS } from "./tools";
+import { AGENT_TOOLS, SERVER_TOOLS, TOOLS, type ToolDef } from "./tools";
 
 /** The API client's name, which is its catalog namespace. */
 export const NAMESPACE = "discord";
@@ -90,26 +90,74 @@ export const PREBUILT: Record<string, Prebuilt> = {
 export const prebuilt = (kind: string): Prebuilt | undefined => (Object.hasOwn(PREBUILT, kind) ? PREBUILT[kind] : undefined);
 
 export const templateName = (entry: string) => `${NAMESPACE}/${entry}`;
+/** The Discord tools every agent has: post, react, read. */
 export const CAPABILITY = `${NAMESPACE}/discord`;
+/** Shaping the server: channels and threads (`/mcp/server`). */
+export const SERVER_CAPABILITY = `${NAMESPACE}/server`;
+/** Bringing in more agents and proposing templates (`/mcp/agents`): the agents' "skill". */
+export const AGENTS_CAPABILITY = `${NAMESPACE}/agents`;
+
+/** The prefix nest gives a capability's tools (`discord/server` → `discord-server_<tool>`), which rules match. */
+const toolPrefix = (capability: string) => `${capability.replace("/", "-")}_`;
+
+/**
+ * An MCP capability of the app's own, served at `${base}${path}`.
+ * - No `auth`: nest sends no bearer, and the Nest-Identity token is the only credential.
+ * - No `tools` allowlist: nest gives an agent whatever the server lists, and a tool added later reaches live agents
+ *   through nest's relisting. This app writes both the server and the capability, so a list here would only freeze
+ *   each agent at the tools of its spawn. The lists below are still copied at spawn: a read-only tool added later
+ *   counts as a sink until a respawn, which `when_tainted: "allow"` makes moot.
+ * - Every agent reads strangers' messages by design, so its session is always tainted; acting in Discord is what
+ *   it is for (`when_tainted: "allow"`). What must wait for a person says so in `rules`, which nest reads live.
+ */
+function appCapability(base: string, path: string, tools: ToolDef[], prompt: string, rules?: { pattern: string; decision: "ask"; reason: string }[]) {
+  return {
+    prompt,
+    mcp: {
+      url: `${base}${path}`,
+      read_only: tools.filter((t) => t.readOnly).map((t) => t.name),
+      idempotent: tools.filter((t) => t.idempotent).map((t) => t.name),
+      when_tainted: "allow",
+    },
+    ...(rules?.length ? { rules } : {}),
+  };
+}
 
 /** The MCP capability for the app's Discord tools, served at `${base}/mcp`. */
 export function capability(base: string) {
-  return {
-    prompt: "The discord tools post, react and read in the Discord server you live in.",
-    mcp: {
-      // No `auth`: nest sends no bearer, and the Nest-Identity token is the only credential.
-      url: `${base}/mcp`,
-      // No `tools` allowlist: nest gives an agent whatever this server lists, and a tool added later reaches
-      // live agents through nest's relisting. This app writes both the server and the capability, so a list
-      // here would only freeze each agent at the tools of its spawn. The lists below are still copied at spawn:
-      // a read-only tool added later counts as a sink until a respawn, which `when_tainted: "allow"` makes moot.
-      read_only: TOOLS.filter((t) => t.readOnly).map((t) => t.name),
-      idempotent: TOOLS.filter((t) => t.idempotent).map((t) => t.name),
-      // Every agent reads strangers' messages by design, so its session is always tainted; posting to
-      // Discord is what it is for.
-      when_tainted: "allow",
-    },
-  };
+  return appCapability(base, "/mcp", TOOLS, "The discord tools post, react and read in the Discord server you live in.");
+}
+
+export const SERVER_PROMPT = [
+  "The discord-server tools shape the Discord server you live in: create_channel makes a public text or forum channel, or a category; create_thread starts a public thread (in a forum, a post whose first message is yours); list_threads lists the open threads; edit_channel renames, moves or describes a channel, sets slowmode, or archives and locks a thread; delete_channel deletes one.",
+  "You may edit and delete only channels and threads that agents made here, and only while they're public. A deletion names the channel and waits until someone in the server approves it: say what you're waiting for.",
+  "Make a channel or thread when people ask for one or a conversation clearly needs its own place, not on your own whim; name it plainly, and say where it is (<#channel id>).",
+].join("\n");
+
+/** The MCP capability for shaping the server, served at `${base}/mcp/server`. Deleting asks first (read live by nest). */
+export function serverCapability(base: string) {
+  return appCapability(base, "/mcp/server", SERVER_TOOLS, SERVER_PROMPT, [
+    { pattern: `${toolPrefix(SERVER_CAPABILITY)}delete_channel`, decision: "ask", reason: "deleting a channel or thread loses its messages" },
+  ]);
+}
+
+/** The agents' skill: when and how to bring in more agents and propose templates. */
+export const AGENTS_PROMPT = [
+  "The discord-agents tools bring more agents into this Discord server and design new kinds of agent.",
+  "- list_templates: the templates agents are spawned from: the prebuilt kinds and the server's own.",
+  "- spawn_agent: spawn an agent from a template that gives no more than you have (list_templates), with a name and instructions that say what it's for and who asked. It introduces itself in the channel you name (by default the one you were last talked to in), and you get a message once it's live, with how to mention it. A server has at most 10 agents. Spawn one for lasting or parallel work that needs a specialist, not for an answer you can give yourself.",
+  "- end_agent: end an agent you spawned, once its work is done.",
+  "- create_template: propose a new kind of agent: a name, a one-line description, its role (instructions, up to 1,400 characters), a model, and which tools it gets. It's posted where you were last talked to with Approve and Deny buttons, and only someone with Manage Server can approve it. You get a message with the decision; once approved, spawn from it by its name. Propose one only when no template fits, and say why in the channel.",
+].join("\n");
+
+/** The MCP capability for spawning agents and proposing templates, served at `${base}/mcp/agents`. */
+export function agentsCapability(base: string) {
+  return appCapability(base, "/mcp/agents", AGENT_TOOLS, AGENTS_PROMPT);
+}
+
+/** The app's own capabilities by name, as written to nest. */
+export function appCapabilities(base: string): Record<string, ReturnType<typeof appCapability>> {
+  return { [CAPABILITY]: capability(base), [SERVER_CAPABILITY]: serverCapability(base), [AGENTS_CAPABILITY]: agentsCapability(base) };
 }
 
 /** A guild's own template for `kind`: the prebuilt one plus the guild's connections. */
@@ -175,7 +223,7 @@ export function template(p: Prebuilt, connections: string[] = []) {
     // `nest` allows the built-ins; `timers` gives timer_set, timer_cancel and timer_list; `hands` the
     // sandbox's tools. The operator's capabilities, which a client's templates may name. Then the guild's
     // connections, if it has any.
-    capabilities: ["nest", "timers", ...(p.hands ? ["hands"] : []), CAPABILITY, ...connections.map(connectionCapability)],
+    capabilities: ["nest", "timers", ...(p.hands ? ["hands"] : []), CAPABILITY, SERVER_CAPABILITY, AGENTS_CAPABILITY, ...connections.map(connectionCapability)],
     launch: { ...(p.model ? { model: p.model } : {}), builtin_tools: BUILTIN, system_prompt: { mode: "append", text: `${commonPrompt({ timers: true, connections: true, sandbox: p.hands })}\n${p.prompt}` } },
     hands: p.hands ? "required" : "forbidden",
     credential: CREDENTIAL,
@@ -212,6 +260,10 @@ export interface TemplateSpec {
   timers: boolean;
   /** A sandbox of its own (nest's hands). */
   sandbox: boolean;
+  /** Shapes the server: makes and manages channels and threads (`discord/server`). Absent in versions saved before it: false. */
+  server?: boolean;
+  /** Spawns agents and proposes templates (`discord/agents`). Absent in versions saved before it: false. */
+  spawning?: boolean;
   /** The server's connections it gets; `ask`: every call to it waits for an approval, reads included. */
   connections: { entry: string; ask: boolean }[];
 }
@@ -222,14 +274,14 @@ export const TEMPLATE_LIMITS = { title: 40, description: 120, instructions: 4000
 export function prebuiltSpec(kind: string): TemplateSpec | null {
   const p = prebuilt(kind);
   if (!p) return null;
-  return { title: p.title, description: p.description, instructions: p.prompt, model: "default", web: true, tasks: true, timers: true, sandbox: p.hands, connections: [] };
+  return { title: p.title, description: p.description, instructions: p.prompt, model: "default", web: true, tasks: true, timers: true, sandbox: p.hands, server: true, spawning: true, connections: [] };
 }
 
 /**
  * Check and tidy what a person sent: a spec, or why not. `connections` are the server's usable ones; each is
  * listed once, in the server's order.
  */
-export function readTemplateSpec(input: unknown, connections: readonly string[]): { spec: TemplateSpec } | { error: string } {
+export function readTemplateSpec(input: unknown, connections: readonly string[], limits: { instructions: number } = TEMPLATE_LIMITS): { spec: TemplateSpec } | { error: string } {
   if (typeof input !== "object" || input === null || Array.isArray(input)) return { error: "a template is a JSON object" };
   const o = input as Record<string, unknown>;
   const text = (k: string) => (typeof o[k] === "string" ? (o[k] as string).trim() : "");
@@ -238,7 +290,7 @@ export function readTemplateSpec(input: unknown, connections: readonly string[])
   const instructions = text("instructions").replace(/\r\n?/g, "\n");
   if (!title || title.length > TEMPLATE_LIMITS.title) return { error: `a template's name is 1-${TEMPLATE_LIMITS.title} characters` };
   if (description.length > TEMPLATE_LIMITS.description) return { error: `a template's description is at most ${TEMPLATE_LIMITS.description} characters` };
-  if (!instructions || instructions.length > TEMPLATE_LIMITS.instructions) return { error: `a template's instructions are 1-${TEMPLATE_LIMITS.instructions} characters` };
+  if (!instructions || instructions.length > limits.instructions) return { error: `a template's instructions are 1-${limits.instructions.toLocaleString("en-US")} characters` };
   const model = o.model ?? "default";
   if (!MODELS.includes(model as Model)) return { error: `the model is one of ${MODELS.join(", ")}` };
   const flag = (k: string) => o[k] === true;
@@ -253,6 +305,8 @@ export function readTemplateSpec(input: unknown, connections: readonly string[])
   return {
     spec: {
       title, description, instructions, model: model as Model, web: flag("web"), tasks: flag("tasks"), timers: flag("timers"), sandbox: flag("sandbox"),
+      // Written only when on, so a version saved before they existed reads the same as one that leaves them off.
+      ...(flag("server") ? { server: true } : {}), ...(flag("spawning") ? { spawning: true } : {}),
       connections: connections.filter((e) => asked.has(e)).map((entry) => ({ entry, ask: asked.get(entry)! })),
     },
   };
@@ -274,7 +328,11 @@ export function templateId(title: string, taken: (id: string) => boolean): strin
 /** A version's nest template. */
 export function customTemplate(spec: TemplateSpec) {
   return {
-    capabilities: ["nest", ...(spec.timers ? ["timers"] : []), ...(spec.sandbox ? ["hands"] : []), CAPABILITY, ...spec.connections.map((c) => connectionCapability(c.entry))],
+    capabilities: [
+      "nest", ...(spec.timers ? ["timers"] : []), ...(spec.sandbox ? ["hands"] : []), CAPABILITY,
+      ...(spec.server ? [SERVER_CAPABILITY] : []), ...(spec.spawning ? [AGENTS_CAPABILITY] : []),
+      ...spec.connections.map((c) => connectionCapability(c.entry)),
+    ],
     launch: {
       ...(spec.model !== "default" ? { model: MODEL_ARG[spec.model] } : {}),
       builtin_tools: [...(spec.tasks ? TASK_TOOLS : []), ...(spec.web ? WEB_TOOLS : [])],
@@ -298,7 +356,7 @@ export function spawnOverrides(spec: TemplateSpec): { rules: { pattern: string; 
  * `instructions` (only the instructions: a message can tell it), or `respawn`.
  */
 export function versionChange(from: TemplateSpec, to: TemplateSpec): "same" | "instructions" | "respawn" {
-  const shape = (s: TemplateSpec) => JSON.stringify([s.model, s.web, s.tasks, s.timers, s.sandbox, s.connections]);
+  const shape = (s: TemplateSpec) => JSON.stringify([s.model, s.web, s.tasks, s.timers, s.sandbox, s.connections, !!s.server, !!s.spawning]);
   if (shape(from) !== shape(to)) return "respawn";
   return from.instructions === to.instructions ? "same" : "instructions";
 }
@@ -320,7 +378,15 @@ export function spawnFingerprint(base: string, kind: { template: string; spec: T
     if (!p) return null;
     tpl = template(p, connections);
   }
-  return digest(JSON.stringify([tpl, overrides, capability(base)]));
+  // The app's capabilities the template lists, the Discord one first as before: a version that lists no other
+  // keeps the digest it had before they existed.
+  const listed = (tpl as { capabilities: string[] }).capabilities;
+  // Their rules are left out: nest reads rules live, so a change to them reaches agents without a respawn.
+  const others = [SERVER_CAPABILITY, AGENTS_CAPABILITY].filter((c) => listed.includes(c)).map((c) => {
+    const { rules: _live, ...rest } = appCapabilities(base)[c]!;
+    return rest;
+  });
+  return digest(JSON.stringify([tpl, overrides, capability(base), ...others]));
 }
 
 /** A 53-bit hash (cyrb53) as hex: enough to tell versions apart, not a security measure. */
@@ -339,7 +405,7 @@ function digest(text: string): string {
 
 export function catalogFor(base: string): { capabilities: Record<string, unknown>; templates: Record<string, unknown> } {
   return {
-    capabilities: { [CAPABILITY]: capability(base) },
+    capabilities: appCapabilities(base),
     templates: Object.fromEntries(Object.entries(PREBUILT).map(([k, p]) => [templateName(k), template(p)])),
   };
 }

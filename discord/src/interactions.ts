@@ -1,4 +1,4 @@
-// POST /interactions: Discord's HTTP interactions (slash commands, autocomplete, the ask buttons), each
+// POST /interactions: Discord's HTTP interactions (slash commands, autocomplete, the ask and proposal buttons), each
 // signed with the application's Ed25519 key. Anything slow (a spawn) is the guild's outbox job: the
 // command answers at once, deferred, and the job edits that answer when it's done.
 // https://discord.com/developers/docs/interactions/receiving-and-responding
@@ -64,6 +64,12 @@ export async function interaction(i: Interaction, env: Env): Promise<Response> {
   }
 
   if (i.type === T.COMPONENT) {
+    // An agent's proposed template: the template is made from the guild's outbox, which then edits the message.
+    const t = /^tpl:([yn]):(p[0-9a-f]{1,32})$/.exec(i.data?.custom_id ?? "");
+    if (t) {
+      const r = await g.answerProposal(i.guild_id, t[2]!, t[1] === "y", { id: user.id, username: user.username, permissions: i.member.permissions }, { app: i.application_id, token: i.token }, i.message?.content ?? "");
+      return "error" in r ? reply(r.error) : json({ type: R.DEFERRED_UPDATE });
+    }
     const m = /^ask:([yn]):(agt_[A-Za-z0-9]+):(.+)$/.exec(i.data?.custom_id ?? "");
     if (!m) return reply("That button isn't one of mine any more.");
     const approve = m[1] === "y";

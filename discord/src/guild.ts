@@ -11,7 +11,7 @@ import {
   type TemplateSpec, versionChange, versionTemplateName,
 } from "./catalog";
 import {
-  type Attachment, type Channel, type Discord, DiscordError, discordFrom, ERR, everyoneCanView, MAX_CONTENT, MAX_FILES_OUT, MAX_UPLOAD_BYTES, type Message, type OutgoingFile, PERM,
+  type Attachment, CHANNEL, type Channel, type Discord, DiscordError, discordFrom, ERR, everyoneCanView, MAX_CONTENT, MAX_FILES_OUT, MAX_UPLOAD_BYTES, type Message, type OutgoingFile, PERM,
   TEXT_TYPES, THREAD_TYPES,
 } from "./discord";
 import { directory, gateway, type Env } from "./env";
@@ -42,6 +42,14 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 /** How long a channel's or the @everyone role's permissions are trusted from cache. */
 const CACHE_MS = HOUR;
+/** Channels and categories (not threads) agents may have made in a server at once. */
+export const MAX_MADE_CHANNELS = 50;
+/** Templates agents may have waiting for approval in a server at once. */
+export const MAX_PROPOSALS = 5;
+/** A template an agent proposes: its instructions are at most this, so the approval post shows them whole. */
+export const PROPOSAL_INSTRUCTIONS = 1400;
+/** How long a proposal's buttons work. */
+const PROPOSAL_MS = 7 * DAY;
 
 export type AgentState = "spawning" | "live" | "ending";
 
@@ -73,7 +81,12 @@ export type AgentRow = {
   template_version: number | null;
   /** What the app's code gave it at spawn (`spawnFingerprint`); null: spawned before it was recorded. */
   spawn_fingerprint: string | null;
+  /** The agent that spawned it (`spawn_agent`), by name; null: a person did. Only that agent may end it. */
+  spawned_by: string | null;
 };
+
+/** A template an agent proposed (`create_template`), until someone with Manage Server decides. */
+type ProposalRow = { id: string; agent_name: string; agent_id: string; spec: string; channel_id: string; state: "pending" | "deciding" | "approved" | "denied" | "failed"; template_id: string | null; ms: number };
 
 /** A server's own template; its versions are in `template_versions`. `deleted`: no new spawns, kept for its agents. */
 export type TemplateRow = { id: string; state: "active" | "deleted"; current: number; created_by: string; created_ms: number };
@@ -156,6 +169,8 @@ export type Job =
       respawn?: true;
       /** The agent it replaces: replies to that one's messages reach this one. */
       previous?: string;
+      /** Spawned by an agent (`spawn_agent`), which is told once it's live (or why it couldn't be). */
+      by_agent?: { name: string; agent_id: string };
     }
   /** Delete the nest templates of versions nothing needs any more. */
   | { kind: "gc_templates" }
@@ -184,7 +199,9 @@ export type Job =
   | { kind: "delete_role"; role_id: string }
   /** A message to an agent from the app itself or a person (an instructions change). */
   | { kind: "note"; agent_id: string; text: string; from: string; request_id: string }
-  | { kind: "followup"; interaction: Interaction; content: string; components?: unknown[] };
+  | { kind: "followup"; interaction: Interaction; content: string; components?: unknown[] }
+  /** An admin's Approve or Deny of an agent's proposed template: the template is made (or not), the button's message edited, the agent told. */
+  | { kind: "decide_template"; proposal: string; approve: boolean; user: { id: string; username: string }; interaction: Interaction; content: string };
 
 /** A failure that won't get better by retrying. */
 class Permanent extends Error {}
@@ -199,6 +216,8 @@ export type SpawnRequest = {
   user: { id: string; username: string };
   channel_id: string;
   interaction: Interaction | null;
+  /** An agent spawning it (`spawn_agent`): `user` is then that agent's own spawner. */
+  by_agent?: { name: string; agent_id: string };
 };
 
 /** A tool's outcome; `result` is JSON text (what crosses the RPC is plain data). */
@@ -279,6 +298,15 @@ export class GuildDO extends DurableObject<Env> {
     // agent) however often its delivery is retried: its file id, or why it couldn't be (file_id null).
     this.sql.exec(`CREATE TABLE IF NOT EXISTS uploads (
       attachment_id TEXT NOT NULL, agent_id TEXT NOT NULL, file_id TEXT, why TEXT, ms INTEGER NOT NULL, PRIMARY KEY (attachment_id, agent_id))`);
+    // Added with the server and agents tools: the agent that spawned an agent; the channels and threads agents made
+    // (the only ones agents may change); templates agents proposed, waiting for an admin.
+    if (!cols.includes("spawned_by")) this.sql.exec("ALTER TABLE agents ADD COLUMN spawned_by TEXT");
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS made_channels (channel_id TEXT PRIMARY KEY, kind TEXT NOT NULL, agent TEXT NOT NULL, ms INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS proposals (
+        id TEXT PRIMARY KEY, agent_name TEXT NOT NULL, agent_id TEXT NOT NULL, spec TEXT NOT NULL, channel_id TEXT NOT NULL,
+        state TEXT NOT NULL, template_id TEXT, ms INTEGER NOT NULL);
+    `);
   }
 
   // ---- state ----
@@ -396,6 +424,8 @@ export class GuildDO extends DurableObject<Env> {
     this.sql.exec("DELETE FROM transcripts WHERE ms < ?", now - 8 * DAY);
     this.sql.exec("DELETE FROM uploads WHERE ms < ?", now - 8 * DAY);
     this.sql.exec("DELETE FROM channels WHERE fetched_ms < ?", now - DAY);
+    // A proposal nobody answered expires (its buttons then say so); a decided one is kept as long, for the record.
+    this.sql.exec("DELETE FROM proposals WHERE ms < ? AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.key = 'decide:' || proposals.id)", now - PROPOSAL_MS);
   }
 
   private async run(id: number, job: Job, attempts: number): Promise<void> {
@@ -434,6 +464,8 @@ export class GuildDO extends DurableObject<Env> {
         return this.runAnswer(job);
       case "gc_templates":
         return this.gcTemplates();
+      case "decide_template":
+        return this.runDecide(job);
       case "interrupt":
         try {
           await this.nest().interrupt(job.agent_id);
@@ -446,6 +478,15 @@ export class GuildDO extends DurableObject<Env> {
 
   /** A job given up: what's left is undone and whoever asked is told. */
   private async failed(job: Job, e: unknown): Promise<void> {
+    if (job.kind === "decide_template") {
+      const p = this.sql.exec<ProposalRow>("SELECT * FROM proposals WHERE id = ? AND state = 'deciding'", job.proposal).toArray()[0];
+      if (!p) return;
+      const why = String(e instanceof Error ? e.message : e).slice(0, 300);
+      this.sql.exec("UPDATE proposals SET state = 'failed' WHERE id = ?", p.id);
+      await this.enqueue({ kind: "followup", interaction: job.interaction, content: `${job.content.slice(0, 1800)}\nApproved by <@${job.user.id}>, but it couldn't be added: ${why}`, components: [] });
+      await this.enqueue({ kind: "note", agent_id: p.agent_id, text: `${job.user.username} approved the template you proposed, but it couldn't be added: ${why}`, from: senderLabel(job.user.username), request_id: `decided:${p.id}` });
+      return;
+    }
     if (job.kind !== "spawn") return;
     const why = String(e instanceof Error ? e.message : e).slice(0, 300);
     const row = this.agentByName(job.name);
@@ -472,6 +513,9 @@ export class GuildDO extends DurableObject<Env> {
       }
     }
     if (job.interaction) await this.enqueue({ kind: "followup", interaction: job.interaction, content: `Couldn't spawn **${job.name}**: ${why}` });
+    if (job.by_agent) {
+      await this.enqueue({ kind: "note", agent_id: job.by_agent.agent_id, text: `${job.name}, the agent you spawned, couldn't be spawned: ${why}`, from: senderLabel("nest bot"), request_id: `spawned:${job.name}:${row?.spawn_key ?? "gone"}:failed` });
+    }
   }
 
   // ---- spawning and ending ----
@@ -487,11 +531,13 @@ export class GuildDO extends DurableObject<Env> {
     const count = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM agents").one().n;
     if (count >= MAX_AGENTS) return { error: `this server already has ${MAX_AGENTS} agents: end one first` };
     this.sql.exec(
-      `INSERT INTO agents (name, template, template_version, spawn_key, state, avatar_url, reply_channel, depth, created_by, created_by_name, created_ms, instructions)
-       VALUES (?, ?, ?, ?, 'spawning', ?, ?, 0, ?, ?, ?, ?)`,
-      r.name, kind.id, kind.version, crypto.randomUUID(), r.avatar_url, r.channel_id, r.user.id, r.user.username, Date.now(), r.instructions,
+      `INSERT INTO agents (name, template, template_version, spawn_key, state, avatar_url, reply_channel, depth, created_by, created_by_name, created_ms, instructions, spawned_by)
+       VALUES (?, ?, ?, ?, 'spawning', ?, ?, 0, ?, ?, ?, ?, ?)`,
+      r.name, kind.id, kind.version, crypto.randomUUID(), r.avatar_url, r.channel_id, r.user.id, r.user.username, Date.now(), r.instructions, r.by_agent?.name ?? null,
     );
-    await this.enqueue({ kind: "spawn", name: r.name, spawner: r.user, instructions: r.instructions, channel_id: r.channel_id, interaction: r.interaction });
+    await this.enqueue({
+      kind: "spawn", name: r.name, spawner: r.user, instructions: r.instructions, channel_id: r.channel_id, interaction: r.interaction, ...(r.by_agent ? { by_agent: r.by_agent } : {}),
+    });
     return { ok: true };
   }
 
@@ -606,13 +652,24 @@ export class GuildDO extends DurableObject<Env> {
             `${job.spawner.username} (<@${job.spawner.id}>) respawned you from your template's latest version${where ? `, in #${where}` : ""}. You start fresh: you don't remember earlier conversations here, so read the channel's history if you need them.${job.instructions ? ` Your instructions here:\n${job.instructions}` : ""}`,
             "Say in a sentence that you're back.",
           ]
-        : [
-            `${job.spawner.username} (<@${job.spawner.id}>) spawned you${where ? ` in #${where}` : ""}${job.instructions ? `, with these instructions:\n${job.instructions}` : "."}`,
-            "Say hello there in a sentence or two.",
-          ]),
+        : job.by_agent
+          ? [
+              `${job.by_agent.name}, another agent here, spawned you${where ? ` in #${where}` : ""}, on behalf of ${job.spawner.username} (<@${job.spawner.id}>)${job.instructions ? `, with these instructions:\n${job.instructions}` : "."}`,
+              "Say hello there in a sentence or two.",
+            ]
+          : [
+              `${job.spawner.username} (<@${job.spawner.id}>) spawned you${where ? ` in #${where}` : ""}${job.instructions ? `, with these instructions:\n${job.instructions}` : "."}`,
+              "Say hello there in a sentence or two.",
+            ]),
     ].join("\n");
     await nest.postInbox(row.agent_id!, intro, { from: senderLabel(job.spawner.username), requestId: `intro:${row.spawn_key}` });
     this.sql.exec("UPDATE agents SET state = 'live' WHERE name = ? AND state = 'spawning'", row.name);
+    if (job.by_agent) {
+      await this.enqueue({
+        kind: "note", agent_id: job.by_agent.agent_id, from: senderLabel("nest bot"), request_id: `spawned:${row.name}:${row.spawn_key}`,
+        text: `${row.name}, the ${kind.title.toLowerCase()} agent you spawned, is live${where ? ` in #${where}` : ""}. Mention it as <@&${row.role_id}>; end it with end_agent when its work is done.`,
+      });
+    }
     if (job.interaction) {
       await this.enqueue({
         kind: "followup",
@@ -647,9 +704,18 @@ export class GuildDO extends DurableObject<Env> {
     }
     if (job.spawn_key) this.sql.exec("DELETE FROM agents WHERE spawn_key = ? AND state = 'ending'", job.spawn_key);
     else this.sql.exec("DELETE FROM agents WHERE name = ? AND state = 'ending'", job.name);
+    this.orphan(job.name);
     // An ending agent's home already left the gateway's set (it counts spawning and live agents only).
     if (job.role_id) await this.enqueue({ kind: "delete_role", role_id: job.role_id });
     if (job.interaction) await this.enqueue({ kind: "followup", interaction: job.interaction, content: `**${job.name}** has left.` });
+  }
+
+  /**
+   * The agents `name` spawned have no spawner once no agent of that name is left (a respawn keeps the name and its
+   * agents), so a later agent taking the name can't end them.
+   */
+  private orphan(name: string): void {
+    if (!this.agentByName(name)) this.sql.exec("UPDATE agents SET spawned_by = NULL WHERE spawned_by = ? COLLATE NOCASE", name);
   }
 
   /** Interrupt an agent's turn. Answered at once; nest is told from the outbox (Discord gives a reply 3 s). */
@@ -812,6 +878,85 @@ export class GuildDO extends DurableObject<Env> {
     await this.enqueue({ kind: "followup", interaction: job.interaction, content: `${job.content.slice(0, 1800)}\n${verdict}`, components: [] });
   }
 
+  // ---- templates agents propose ----
+
+  /**
+   * Approve or deny an agent's proposed template from its buttons: only someone with Manage Server (who may write
+   * templates on the dashboard). Checked here, at once; the template is made from the outbox, which then edits the
+   * message to say who decided and tells the agent.
+   */
+  async answerProposal(
+    guildId: string, id: string, approve: boolean, user: { id: string; username: string; permissions: string }, interaction: Interaction, content: string,
+  ): Promise<{ ok: true } | { error: string }> {
+    this.bind(guildId);
+    const p = this.sql.exec<ProposalRow>("SELECT * FROM proposals WHERE id = ?", id).toArray()[0];
+    if (!p || (p.state === "pending" && p.ms < Date.now() - PROPOSAL_MS)) return { error: "that proposal has expired (they last 7 days): the agent can propose it again" };
+    // A decision whose job is gone (a rollback to a release without it dropped the job) didn't happen: ask again.
+    if (p.state === "deciding" && !this.sql.exec("SELECT 1 FROM jobs WHERE key = ?", `decide:${id}`).toArray().length) {
+      this.sql.exec("UPDATE proposals SET state = 'pending' WHERE id = ?", id);
+      p.state = "pending";
+    }
+    if (p.state !== "pending") return { error: p.state === "deciding" ? "someone is answering that proposal right now" : `that proposal was already ${p.state}` };
+    if (!(BigInt(user.permissions || "0") & (PERM.MANAGE_GUILD | PERM.ADMINISTRATOR))) return { error: "only someone with Manage Server can approve or deny a template" };
+    // In this synchronous step: a second click finds it taken.
+    this.sql.exec("UPDATE proposals SET state = 'deciding' WHERE id = ?", id);
+    await this.enqueue({ kind: "decide_template", proposal: id, approve, user: { id: user.id, username: user.username }, interaction, content }, `decide:${id}`);
+    return { ok: true };
+  }
+
+  private async runDecide(job: Extract<Job, { kind: "decide_template" }>): Promise<void> {
+    const p = this.sql.exec<ProposalRow>("SELECT * FROM proposals WHERE id = ?", job.proposal).toArray()[0];
+    if (!p || p.state !== "deciding") return;
+    const spec = JSON.parse(p.spec) as TemplateSpec;
+    const by = job.user.username;
+    let verdict: string;
+    let note: string;
+    if (!job.approve) {
+      this.sql.exec("UPDATE proposals SET state = 'denied' WHERE id = ?", p.id);
+      verdict = `🚫 Denied by <@${job.user.id}>`;
+      note = `${by} denied the template you proposed, "${spec.title}".`;
+    } else {
+      // Its id, reserved before the save, so a retry after a restart finishes this template rather than making another.
+      let reserved = p.template_id;
+      if (!reserved) {
+        const taken = (x: string) =>
+          this.sql.exec("SELECT 1 FROM templates WHERE id = ?", x).toArray().length > 0 || this.sql.exec("SELECT 1 FROM proposals WHERE template_id = ? AND id != ?", x, p.id).toArray().length > 0;
+        reserved = templateId(spec.title, taken);
+        this.sql.exec("UPDATE proposals SET template_id = ? WHERE id = ?", reserved, p.id);
+      }
+      // A name taken since, or the server's templates full: the save says so, and the proposal ends there.
+      const r = await this.writeVersion(this.guildId(), null, spec, null, { id: job.user.id, username: `${p.agent_name}, approved by ${by}`.slice(0, 100) }, reserved);
+      // nest down for a while: the job tries again (and `failed` ends the proposal if it never comes back).
+      if ("error" in r && r.retryable) throw new Error(r.error);
+      if ("error" in r) {
+        this.sql.exec("UPDATE proposals SET state = 'failed' WHERE id = ?", p.id);
+        verdict = `Approved by <@${job.user.id}>, but it couldn't be added: ${r.error}`;
+        note = `${by} approved the template you proposed, "${spec.title}", but it couldn't be added: ${r.error}.`;
+      } else {
+        this.sql.exec("UPDATE proposals SET state = 'approved', template_id = ? WHERE id = ?", r.id, p.id);
+        verdict = `✅ Approved by <@${job.user.id}>: spawn from **${spec.title}** (\`${r.id}\`)`;
+        note = `${by} approved the template you proposed, "${spec.title}" (id ${r.id}). Spawn agents from it with spawn_agent.`;
+      }
+    }
+    await this.enqueue({ kind: "followup", interaction: job.interaction, content: `${job.content.slice(0, 1800)}\n${verdict}`, components: [] });
+    await this.enqueue({ kind: "note", agent_id: p.agent_id, text: note, from: senderLabel(by), request_id: `decided:${p.id}` });
+  }
+
+  /** The approval post for a proposed template: everything it would give an agent, whole (within one message). */
+  private proposalPost(agent: string, spec: TemplateSpec): string {
+    const tools = ["Discord", spec.web && "web", spec.tasks && "task list", spec.timers && "timers", spec.sandbox && "own sandbox", spec.server && "manages channels and threads", spec.spawning && "spawns agents and proposes templates"]
+      .filter(Boolean).join(", ");
+    return [
+      `🧩 **${agent}** proposes a new template, **${spec.title}**${spec.description ? `: ${spec.description}` : ""}`,
+      `Model: ${spec.model} · Tools: ${tools}`,
+      "Instructions:",
+      "```",
+      spec.instructions.replace(/```/g, "ʼʼʼ"),
+      "```",
+      "Someone with Manage Server can approve it (it joins the server's templates).",
+    ].join("\n");
+  }
+
   // ---- the server's own templates ----
 
   private activeTemplates(): TemplateRow[] {
@@ -882,20 +1027,29 @@ export class GuildDO extends DurableObject<Env> {
   /** The save itself, for a spec already checked (`saveTemplate`, or a connection's removal). */
   private async writeVersion(
     guildId: string, id: string | null, spec: TemplateSpec, base: number | null, by: { id: string; username: string },
-  ): Promise<{ id: string; version: number } | { error: string; conflict?: true }> {
+    /** A new template's id, reserved by the caller beforehand, so a retried save finishes or finds the same template. */
+    reserved?: string,
+  ): Promise<{ id: string; version: number } | { error: string; conflict?: true; retryable?: true }> {
+    if (id === null && reserved) {
+      const t = this.sql.exec<TemplateRow>("SELECT * FROM templates WHERE id = ?", reserved).toArray()[0];
+      // Made by an earlier attempt that was cut off after its save.
+      if (t && t.current > 0) return { id: reserved, version: t.current };
+    }
     const title = spec.title.toLowerCase();
     const clash = Object.values(PREBUILT).some((p) => p.title.toLowerCase() === title) ||
       this.activeTemplates().some((t) => t.id !== id && this.spec(t.id, t.current)?.title.toLowerCase() === title);
     if (clash) return { error: `there's already a template called ${spec.title} here` };
     let isNew = false;
     if (id === null) {
-      // Counting the ones being made too, so saves at once can't pass the limit together.
-      if (this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM templates WHERE state = 'active'").one().n >= MAX_TEMPLATES) {
+      // Counting the ones being made too, so saves at once can't pass the limit together (a reserved one's
+      // cut-off attempt left its own row, which is this save's).
+      const own = reserved ? this.sql.exec("SELECT 1 FROM templates WHERE id = ? AND current = 0", reserved).toArray().length : 0;
+      if (this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM templates WHERE state = 'active'").one().n - own >= MAX_TEMPLATES) {
         return { error: `this server already has ${MAX_TEMPLATES} templates: delete one first` };
       }
       const taken = (x: string) => this.sql.exec("SELECT 1 FROM templates WHERE id = ?", x).toArray().length > 0;
-      id = templateId(spec.title, taken);
-      this.sql.exec("INSERT INTO templates (id, state, current, created_by, created_ms) VALUES (?, 'active', 0, ?, ?)", id, by.username, Date.now());
+      id = reserved ?? templateId(spec.title, taken);
+      this.sql.exec("INSERT OR IGNORE INTO templates (id, state, current, created_by, created_ms) VALUES (?, 'active', 0, ?, ?)", id, by.username, Date.now());
       isNew = true;
     } else {
       const t = this.sql.exec<TemplateRow>("SELECT * FROM templates WHERE id = ? AND state = 'active' AND current > 0", id).toArray()[0];
@@ -916,7 +1070,7 @@ export class GuildDO extends DurableObject<Env> {
     } catch (e) {
       this.sql.exec("DELETE FROM template_versions WHERE id = ? AND version = ?", id, n);
       if (isNew) this.sql.exec("DELETE FROM templates WHERE id = ? AND current = 0", id);
-      return { error: nestProblem(e) };
+      return { error: nestProblem(e), ...(e instanceof NestError && e.permanent ? {} : { retryable: true as const }) };
     }
     this.sql.exec("UPDATE template_versions SET in_nest = 1 WHERE id = ? AND version = ?", id, n);
     // Only from the version it was based on (another writer can't have moved it: the reservation kept them out).
@@ -994,9 +1148,9 @@ export class GuildDO extends DurableObject<Env> {
     // one takes the name and the role.
     this.sql.exec("DELETE FROM agents WHERE name = ?", row.name);
     this.sql.exec(
-      `INSERT INTO agents (name, template, template_version, spawn_key, state, role_id, avatar_url, reply_channel, home_channel, depth, created_by, created_by_name, created_ms, instructions)
-       VALUES (?, ?, ?, ?, 'spawning', ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
-      row.name, kind.id, kind.version, crypto.randomUUID(), row.role_id, row.avatar_url, row.reply_channel, row.home_channel, row.created_by, row.created_by_name, Date.now(), row.instructions,
+      `INSERT INTO agents (name, template, template_version, spawn_key, state, role_id, avatar_url, reply_channel, home_channel, depth, created_by, created_by_name, created_ms, instructions, spawned_by)
+       VALUES (?, ?, ?, ?, 'spawning', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+      row.name, kind.id, kind.version, crypto.randomUUID(), row.role_id, row.avatar_url, row.reply_channel, row.home_channel, row.created_by, row.created_by_name, Date.now(), row.instructions, row.spawned_by,
     );
     await this.enqueue({ kind: "end", agent_id: row.agent_id, sandbox_id: row.sandbox_id, name: row.name, spawn_key: row.spawn_key, role_id: null, by: `a respawn by ${by.username}`, interaction: null });
     await this.enqueue({ kind: "spawn", name: row.name, spawner: by, instructions: row.instructions, channel_id: row.reply_channel ?? "", interaction: null, respawn: true, previous: row.agent_id });
@@ -1196,7 +1350,10 @@ export class GuildDO extends DurableObject<Env> {
   forgetChannel(guildId: string, channelId: string, gone = true): void {
     this.bind(guildId);
     this.sql.exec("DELETE FROM channels WHERE channel_id = ?", channelId);
-    if (gone) this.sql.exec("DELETE FROM webhooks WHERE channel_id = ?", channelId);
+    if (gone) {
+      this.sql.exec("DELETE FROM webhooks WHERE channel_id = ?", channelId);
+      this.sql.exec("DELETE FROM made_channels WHERE channel_id = ?", channelId);
+    }
   }
 
   forgetPermissions(guildId: string): void {
@@ -1549,6 +1706,7 @@ export class GuildDO extends DurableObject<Env> {
       case "agent.exited":
         // Ended from here, the row went with the end; otherwise it ended itself or nest ended it.
         this.sql.exec("DELETE FROM agents WHERE agent_id = ?", e.agent);
+        this.orphan(row.name);
         if (row.home_channel) await this.enqueue({ kind: "sync_home" }, "sync_home");
         if (row.role_id) await this.enqueue({ kind: "delete_role", role_id: row.role_id });
         if (row.reply_channel && row.state !== "ending") {
@@ -1580,6 +1738,11 @@ export class GuildDO extends DurableObject<Env> {
       if (e instanceof DiscordError && e.permanent) return null;
       throw e;
     }
+    return this.remember(c);
+  }
+
+  /** Cache a channel Discord just gave. */
+  private remember(c: Channel): ChannelRow {
     const row: ChannelRow = {
       channel_id: c.id, guild_id: c.guild_id ?? null, parent_id: c.parent_id ?? null, name: c.name ?? null, type: c.type,
       overwrites: JSON.stringify(c.permission_overwrites ?? []), fetched_ms: Date.now(),
@@ -1630,16 +1793,20 @@ export class GuildDO extends DurableObject<Env> {
     const thread = THREAD_TYPES.has(ch.type);
     const target = thread ? ch.parent_id : ch.channel_id;
     if (!target) throw new Permanent(`thread ${channelId} has no parent`);
-    const out = (hook: { id: string; token: string }) => ({ hook, ...(thread ? { threadId: channelId } : {}) });
+    return { hook: await this.hookFor(target), ...(thread ? { threadId: channelId } : {}) };
+  }
+
+  /** The app's webhook in a channel (not a thread), made the first time. */
+  private async hookFor(target: string): Promise<{ id: string; token: string }> {
     const known = this.knownWebhook(target);
-    if (known) return out(known);
+    if (known) return known;
     // One creation per channel at a time: two posts racing into a new channel share the one webhook.
     let making = this.makingWebhook.get(target);
     if (!making) {
       making = this.makeWebhook(target).finally(() => this.makingWebhook.delete(target));
       this.makingWebhook.set(target, making);
     }
-    return out(await making);
+    return making;
   }
 
   private makingWebhook = new Map<string, Promise<{ id: string; token: string }>>();
@@ -1913,8 +2080,368 @@ export class GuildDO extends DurableObject<Env> {
               .map((a) => ({ name: a.name, kind: a.template, ...(a.role_id ? { mention: `<@&${a.role_id}>` } : {}) })),
           },
         };
+      // ---- shaping the server (/mcp/server) ----
+      case "create_channel": {
+        const name = str("name")?.trim() ?? "";
+        const kinds: Record<string, number> = { text: CHANNEL.TEXT, forum: CHANNEL.FORUM, category: CHANNEL.CATEGORY };
+        const kind = typeof args.kind === "string" ? args.kind : "text";
+        const topic = str("topic")?.trim() || null;
+        const parent = snowflake("category_id");
+        if (!name || name.length > 100) return { error: "create_channel needs a name of 1-100 characters" };
+        if (!Object.hasOwn(kinds, kind)) return { error: "kind is text, forum or category" };
+        if (args.category_id !== undefined && !parent) return { error: "category_id is a category's id" };
+        if (kind === "category" && (topic || parent)) return { error: "a category has no topic and isn't in a category" };
+        if (topic && topic.length > 1024) return { error: "a topic is at most 1,024 characters" };
+        if (parent) {
+          const bad = await this.categoryProblem(parent);
+          if (bad) return { error: bad };
+        }
+        const made = () => this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM made_channels WHERE kind != 'thread'").one().n;
+        if (made() >= MAX_MADE_CHANNELS) {
+          // Forget the ones deleted while the gateway wasn't listening, then count again.
+          const live = new Set((await this.discord().guildChannels(this.guildId())).map((c) => c.id));
+          for (const r of this.sql.exec<{ channel_id: string }>("SELECT channel_id FROM made_channels WHERE kind != 'thread'").toArray()) {
+            if (!live.has(r.channel_id)) this.sql.exec("DELETE FROM made_channels WHERE channel_id = ?", r.channel_id);
+          }
+          if (made() >= MAX_MADE_CHANNELS) return { error: `agents have made ${MAX_MADE_CHANNELS} channels here already: delete some first` };
+        }
+        let c: Channel;
+        try {
+          c = await this.discord().createChannel(this.guildId(), { name, type: kinds[kind]!, ...(topic ? { topic } : {}), ...(parent ? { parent_id: parent } : {}) }, `made by agent ${row.name}`);
+        } catch (e) {
+          if (e instanceof DiscordError && e.status === 403) return { error: missingPermission("make channels", "Manage Channels") };
+          throw e;
+        }
+        this.sql.exec("INSERT OR REPLACE INTO made_channels (channel_id, kind, agent, ms) VALUES (?, ?, ?, ?)", c.id, kind, row.name, Date.now());
+        this.remember(c);
+        return { result: { channel_id: c.id, name: c.name ?? name, kind, ...(kind === "category" ? {} : { mention: `<#${c.id}>` }) } };
+      }
+      case "create_thread": {
+        const channel = snowflake("channel_id");
+        const name = str("name")?.trim() ?? "";
+        const message = snowflake("message_id");
+        const content = str("content")?.trim() ?? "";
+        const minutes = args.auto_archive_minutes;
+        if (!channel || !name || name.length > 100) return { error: "create_thread needs channel_id and a name of 1-100 characters" };
+        if (args.message_id !== undefined && !message) return { error: "message_id is a message's id" };
+        if (minutes !== undefined && ![60, 1440, 4320, 10080].includes(minutes as number)) return { error: "auto_archive_minutes is 60, 1440, 4320 or 10080" };
+        const ch = await this.reachable(row, channel);
+        if (typeof ch === "string") return { error: ch };
+        const reason = `started by agent ${row.name}`;
+        if (ch.type === CHANNEL.FORUM) {
+          // A forum post is a thread whose first message starts it: posted as the agent, through the forum's webhook.
+          if (message) return { error: "a forum post starts with its own first message: give content, not message_id" };
+          if (minutes !== undefined) return { error: "a forum post archives as its forum says: leave out auto_archive_minutes" };
+          if (!content) return { error: "a forum post needs content: its first message" };
+          if (content.length > MAX_CONTENT) return { error: "a forum post's first message is at most 2,000 characters: post the rest in it with send_message" };
+          const hook = await this.hookFor(channel);
+          const roles = this.liveAgents().map((a) => a.role_id).filter((r): r is string => !!r);
+          let m: Message;
+          try {
+            m = await this.discord().executeWebhook(hook, {
+              content, username: row.name, avatar_url: row.avatar_url ?? avatarUrl(this.env.PUBLIC_BASE_URL, agentAvatarSeed(this.guildId(), row.name)),
+              allowed_mentions: allowedMentions(content, roles), thread_name: name,
+            });
+          } catch (e) {
+            if (e instanceof DiscordError && e.code === ERR.UNKNOWN_WEBHOOK) {
+              this.sql.exec("DELETE FROM webhooks WHERE webhook_id = ?", hook.id);
+              return { error: "the forum's webhook was just deleted: try again" };
+            }
+            throw e;
+          }
+          const thread = m.channel_id;
+          this.sql.exec("INSERT OR IGNORE INTO posted (message_id, agent_id, ms, notice) VALUES (?, ?, ?, 0)", m.id, row.agent_id, Date.now());
+          this.sql.exec("INSERT OR REPLACE INTO made_channels (channel_id, kind, agent, ms) VALUES (?, 'thread', ?, ?)", thread, row.name, Date.now());
+          await this.relay({ kind: "post", agent_id: row.agent_id!, name: row.name, avatar_url: row.avatar_url, channel_id: thread, content, depth: row.depth + 1, sent: 1, posted: [m.id] });
+          return { result: { thread_id: thread, mention: `<#${thread}>`, message_ids: [m.id] } };
+        }
+        if (ch.type !== CHANNEL.TEXT && ch.type !== CHANNEL.ANNOUNCEMENT) return { error: "threads start in a text, announcement or forum channel" };
+        let t: Channel;
+        try {
+          t = await this.discord().startThread(
+            channel,
+            { name, ...(message ? {} : { type: ch.type === CHANNEL.ANNOUNCEMENT ? CHANNEL.ANNOUNCEMENT_THREAD : CHANNEL.PUBLIC_THREAD }), ...(minutes ? { auto_archive_duration: minutes as number } : {}) },
+            reason,
+            message ?? undefined,
+          );
+        } catch (e) {
+          if (e instanceof DiscordError && e.status === 403) return { error: missingPermission("start threads", "Create Public Threads") };
+          if (e instanceof DiscordError && e.code === ERR.UNKNOWN_MESSAGE) return { error: "there's no such message in that channel" };
+          throw e;
+        }
+        this.sql.exec("INSERT OR REPLACE INTO made_channels (channel_id, kind, agent, ms) VALUES (?, 'thread', ?, ?)", t.id, row.name, Date.now());
+        this.remember(t);
+        let ids: string[] = [];
+        if (content) {
+          try {
+            ids = await this.postAs(
+              { kind: "post", agent_id: row.agent_id!, name: row.name, avatar_url: row.avatar_url, channel_id: t.id, content: content.slice(0, 8000), depth: row.depth + 1, sent: 0, posted: [] },
+              () => undefined,
+            );
+          } catch (e) {
+            // The thread is made either way: say so, so a retry doesn't make a second one.
+            const why = String(e instanceof Error ? e.message : e).slice(0, 300);
+            return { result: { thread_id: t.id, mention: `<#${t.id}>`, note: `the thread was made, but your first message wasn't posted (${why}): post it with send_message` } };
+          }
+        }
+        return { result: { thread_id: t.id, mention: `<#${t.id}>`, ...(ids.length ? { message_ids: ids } : {}) } };
+      }
+      case "list_threads": {
+        const only = snowflake("channel_id");
+        if (args.channel_id !== undefined && !only) return { error: "channel_id is a channel's id" };
+        const g = this.guildId();
+        const [{ threads }, all, perms] = await Promise.all([this.discord().activeThreads(g), this.discord().guildChannels(g), this.everyonePerms()]);
+        const parents = new Map(all.map((c) => [c.id, c]));
+        const made = new Set(this.sql.exec<{ channel_id: string }>("SELECT channel_id FROM made_channels WHERE kind = 'thread'").toArray().map((r) => r.channel_id));
+        const visible = threads.filter((t) => {
+          if (only && t.parent_id !== only) return false;
+          if (t.id === row.reply_channel) return true;
+          const parent = t.parent_id ? parents.get(t.parent_id) : undefined;
+          return t.type !== CHANNEL.PRIVATE_THREAD && !!parent && (parent.id === row.reply_channel || everyoneCanView(g, perms, parent));
+        });
+        return {
+          result: {
+            threads: visible.slice(0, 100).map((t) => ({
+              id: t.id, name: t.name ?? null, channel_id: t.parent_id ?? null, agent_made: made.has(t.id), ...(t.thread_metadata?.locked ? { locked: true } : {}),
+            })),
+          },
+        };
+      }
+      case "edit_channel": {
+        const id = snowflake("channel_id");
+        if (!id) return { error: "edit_channel needs channel_id" };
+        const ch = await this.manageable(id);
+        if (typeof ch === "string") return { error: ch };
+        const thread = THREAD_TYPES.has(ch.type);
+        const category = ch.type === CHANNEL.CATEGORY;
+        const body: Record<string, unknown> = {};
+        if (args.name !== undefined) {
+          const name = str("name")?.trim() ?? "";
+          if (!name || name.length > 100) return { error: "a name is 1-100 characters" };
+          body.name = name;
+        }
+        if (args.topic !== undefined) {
+          if (thread || category) return { error: "only a text or forum channel has a topic" };
+          const topic = str("topic")?.trim() ?? "";
+          if (topic.length > 1024) return { error: "a topic is at most 1,024 characters" };
+          body.topic = topic;
+        }
+        if (args.category_id !== undefined) {
+          if (thread || category) return { error: "only a channel moves between categories" };
+          if (args.category_id === null) body.parent_id = null;
+          else {
+            const parent = snowflake("category_id");
+            if (!parent) return { error: "category_id is a category's id, or null" };
+            const bad = await this.categoryProblem(parent);
+            if (bad) return { error: bad };
+            body.parent_id = parent;
+          }
+        }
+        if (args.slowmode_s !== undefined) {
+          const n = args.slowmode_s;
+          if (category) return { error: "a category has no slowmode" };
+          if (typeof n !== "number" || !Number.isInteger(n) || n < 0 || n > 21600) return { error: "slowmode_s is 0-21600 seconds" };
+          body.rate_limit_per_user = n;
+        }
+        for (const k of ["archived", "locked"] as const) {
+          if (args[k] === undefined) continue;
+          if (!thread) return { error: `only a thread is ${k}` };
+          if (typeof args[k] !== "boolean") return { error: `${k} is true or false` };
+          body[k] = args[k];
+        }
+        // A lock is a moderator's word: agents lock, never unlock, nor bring back a locked thread.
+        if (body.locked === false) return { error: "only a moderator unlocks a thread" };
+        if (body.archived === false && (await this.discord().getChannel(id)).thread_metadata?.locked) return { error: "that thread is locked: only a moderator brings it back" };
+        if (args.auto_archive_minutes !== undefined) {
+          if (!thread) return { error: "only a thread archives itself" };
+          if (![60, 1440, 4320, 10080].includes(args.auto_archive_minutes as number)) return { error: "auto_archive_minutes is 60, 1440, 4320 or 10080" };
+          body.auto_archive_duration = args.auto_archive_minutes;
+        }
+        if (!Object.keys(body).length) return { error: "nothing to change: give a name, topic, category_id, slowmode_s, or a thread's archived, locked or auto_archive_minutes" };
+        try {
+          await this.discord().editChannel(id, body, `changed by agent ${row.name}`);
+        } catch (e) {
+          if (e instanceof DiscordError && e.status === 403) return { error: missingPermission("change it", thread ? "Manage Threads" : "Manage Channels") };
+          throw e;
+        }
+        this.sql.exec("DELETE FROM channels WHERE channel_id = ?", id);
+        return { result: { ok: true, channel_id: id } };
+      }
+      case "delete_channel": {
+        const id = snowflake("channel_id");
+        const name = str("name")?.trim() ?? "";
+        if (!id || !name) return { error: "delete_channel needs channel_id and its name" };
+        const ch = await this.manageable(id);
+        if (typeof ch === "string") return { error: ch };
+        // Named, so whoever approves the deletion reads which channel it is, not only an id.
+        if ((ch.name ?? "").toLowerCase() !== name.replace(/^#/, "").toLowerCase()) return { error: `that channel is called ${ch.name ?? "nothing"}, not ${name}` };
+        try {
+          await this.discord().deleteChannel(id, `deleted by agent ${row.name}`);
+        } catch (e) {
+          if (e instanceof DiscordError && e.status === 403) return { error: missingPermission("delete it", THREAD_TYPES.has(ch.type) ? "Manage Threads" : "Manage Channels") };
+          if (!(e instanceof DiscordError && e.code === ERR.UNKNOWN_CHANNEL)) throw e;
+        }
+        this.forgetChannel(this.guildId(), id);
+        // A home channel that's gone is no one's home.
+        if (this.sql.exec("SELECT 1 FROM agents WHERE home_channel = ?", id).toArray().length) {
+          this.sql.exec("UPDATE agents SET home_channel = NULL WHERE home_channel = ?", id);
+          await this.enqueue({ kind: "sync_home" }, "sync_home");
+        }
+        return { result: { ok: true, deleted: id } };
+      }
+      // ---- bringing in agents (/mcp/agents) ----
+      case "list_templates": {
+        const templates = [
+          ...Object.entries(PREBUILT).map(([id, p]) => ({ id, name: p.title, description: p.description, kind: "prebuilt", model: "default", sandbox: p.hands })),
+          ...this.activeTemplates().map((t) => {
+            const sp = this.spec(t.id, t.current)!;
+            return { id: t.id, name: sp.title, description: sp.description, kind: "server", model: sp.model, sandbox: sp.sandbox };
+          }),
+        ];
+        const agents = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM agents").one().n;
+        return { result: { templates, agents, max_agents: MAX_AGENTS } };
+      }
+      case "spawn_agent": {
+        const ref = str("template")?.trim() ?? "";
+        const name = str("name")?.trim() ?? "";
+        const instructions = str("instructions")?.trim() || null;
+        if (!ref || !name) return { error: "spawn_agent needs a template and a name" };
+        if (args.channel_id !== undefined && !snowflake("channel_id")) return { error: "channel_id is a channel's id" };
+        const channel = snowflake("channel_id") ?? row.reply_channel;
+        if (!channel) return { error: "say where it introduces itself (channel_id)" };
+        const ch = await this.reachable(row, channel);
+        if (typeof ch === "string") return { error: ch };
+        if (ch.type === CHANNEL.FORUM) return { error: "a forum takes messages only in its posts: name a text channel or a post" };
+        const over = this.spawnsMore(row, ref);
+        if (over) return { error: over };
+        const r = await this.spawn(this.guildId(), {
+          template: ref, name, avatar_url: null, instructions, channel_id: channel, interaction: null,
+          // Its asks are answered by the person behind the agent that spawned it, as for that agent's own.
+          user: { id: row.created_by, username: row.created_by_name }, by_agent: { name: row.name, agent_id: row.agent_id! },
+        });
+        if ("error" in r) return { error: r.error };
+        return { result: { ok: true, name, state: "spawning", note: `It introduces itself in <#${channel}>; you'll get a message once it's live.` } };
+      }
+      case "end_agent": {
+        const name = str("name")?.trim() ?? "";
+        const target = name ? this.agentByName(name) : undefined;
+        if (!target) return { error: `there's no agent called ${name} here` };
+        if (target.spawned_by?.toLowerCase() !== row.name.toLowerCase()) return { error: `you can end only agents you spawned, and ${target.name} isn't one` };
+        const r = await this.end(this.guildId(), target.name, `agent ${row.name}`, null);
+        return "error" in r ? { error: r.error } : { result: { ok: true, ending: target.name } };
+      }
+      case "create_template": {
+        const on = (k: string, dflt: boolean) => (typeof args[k] === "boolean" ? (args[k] as boolean) : dflt);
+        const read = readTemplateSpec(
+          {
+            title: args.name, description: args.description ?? "", instructions: args.instructions, model: args.model ?? "default",
+            web: on("web", true), tasks: on("tasks", true), timers: on("timers", true), sandbox: on("sandbox", false), server: on("server", false), spawning: on("spawning", false),
+            connections: [],
+          },
+          [],
+          { instructions: PROPOSAL_INSTRUCTIONS },
+        );
+        if ("error" in read) return { error: read.error };
+        const spec = read.spec;
+        const channel = row.reply_channel;
+        if (!channel) return { error: "you haven't been talked to anywhere yet, so there's nowhere to ask" };
+        const ch = await this.reachable(row, channel);
+        if (typeof ch === "string") return { error: `can't ask where you were last talked to: ${ch}` };
+        // From here to the insert, nothing awaits: two proposals at once can't both pass the checks.
+        const title = spec.title.toLowerCase();
+        if (Object.values(PREBUILT).some((x) => x.title.toLowerCase() === title) || this.activeTemplates().some((t) => this.spec(t.id, t.current)?.title.toLowerCase() === title)) {
+          return { error: `there's already a template called ${spec.title} here` };
+        }
+        if (this.activeTemplates().length >= MAX_TEMPLATES) return { error: `this server already has ${MAX_TEMPLATES} templates: an admin has to delete one first` };
+        const waiting = this.sql.exec<{ spec: string }>("SELECT spec FROM proposals WHERE state IN ('pending', 'deciding')").toArray();
+        if (waiting.some((w) => (JSON.parse(w.spec) as TemplateSpec).title.toLowerCase() === title)) return { error: `a template called ${spec.title} is already waiting for approval` };
+        if (waiting.length >= MAX_PROPOSALS) return { error: `${MAX_PROPOSALS} proposed templates are already waiting for approval here` };
+        const id = `p${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+        this.sql.exec("INSERT INTO proposals (id, agent_name, agent_id, spec, channel_id, state, ms) VALUES (?, ?, ?, ?, ?, 'pending', ?)", id, row.name, row.agent_id, JSON.stringify(spec), channel, Date.now());
+        const components = [
+          {
+            type: 1,
+            components: [
+              { type: 2, style: 3, label: "Approve", custom_id: `tpl:y:${id}` },
+              { type: 2, style: 4, label: "Deny", custom_id: `tpl:n:${id}` },
+            ],
+          },
+        ];
+        await this.enqueuePost(row, channel, this.proposalPost(row.name, spec), MAX_HOPS + 1, `proposal:${id}`, { notice: true, components });
+        return { result: { pending: true, proposal: id, note: `Posted in <#${channel}> for someone with Manage Server to approve; you'll get a message with the decision.` } };
+      }
       default:
         return { error: `no tool ${tool}` };
     }
   }
+
+  /**
+   * What an agent from a template (or the agent `row` itself) can use beyond Discord: always allowed to spawn, an
+   * agent still may not hand a new one more than it has, or anyone who can ping it could get any tool the server has.
+   */
+  private powers(kind: { template: string; spec: TemplateSpec | null }, connections: string[]): { web: boolean; sandbox: boolean; server: boolean; spawning: boolean; connections: Map<string, boolean> } {
+    if (kind.spec) {
+      const s = kind.spec;
+      return { web: s.web, sandbox: s.sandbox, server: !!s.server, spawning: !!s.spawning, connections: new Map(s.connections.map((c) => [c.entry, c.ask])) };
+    }
+    // A prebuilt: every tool, and the connections it was (or would be) given, none asking.
+    return { web: true, sandbox: !!prebuilt(kind.template)?.hands, server: true, spawning: true, connections: new Map(connections.map((c) => [c, false])) };
+  }
+
+  /** Why `row` may not spawn from `ref`: the template gives something `row` lacks (null: it may). Unknown templates are `spawn`'s to refuse. */
+  private spawnsMore(row: AgentRow, ref: string): string | null {
+    const target = this.resolveTemplate(ref);
+    const mine = this.kindOf(row);
+    if (!target || !mine) return null;
+    const theirs = this.powers(
+      { template: target.id, spec: target.version ? this.spec(target.id, target.version) : null },
+      this.activeConnections().map((c) => c.entry),
+    );
+    const have = this.powers({ template: row.template, spec: mine.spec }, row.connections ? (JSON.parse(row.connections) as string[]) : []);
+    const lacks: string[] = [];
+    if (theirs.web && !have.web) lacks.push("web search");
+    if (theirs.sandbox && !have.sandbox) lacks.push("a sandbox");
+    if (theirs.server && !have.server) lacks.push("the channel tools");
+    if (theirs.spawning && !have.spawning) lacks.push("spawning");
+    for (const [entry, ask] of theirs.connections) {
+      const name = this.sql.exec<{ name: string }>("SELECT name FROM connections WHERE entry = ?", entry).toArray()[0]?.name ?? entry;
+      if (!have.connections.has(entry)) lacks.push(name);
+      else if (have.connections.get(entry) && !ask) lacks.push(`${name} without asking`);
+    }
+    return lacks.length ? `you may spawn only agents with no more than you have, and that template gives ${lacks.join(", ")}` : null;
+  }
+
+  /** Why `id` can't hold agents' channels: it must be a public category of this server. */
+  private async categoryProblem(id: string): Promise<string | null> {
+    const cat = await this.channel(id);
+    if (!cat || cat.guild_id !== this.guildId() || cat.type !== CHANNEL.CATEGORY) return "that isn't a category of this server";
+    if (!everyoneCanView(this.guildId(), await this.everyonePerms(), { id: cat.channel_id, type: cat.type, permission_overwrites: JSON.parse(cat.overwrites) })) {
+      return "that category isn't public: agents make channels only where everyone can see them";
+    }
+    return null;
+  }
+
+  /**
+   * A channel, category or thread agents may change: one agents made here, still in the server, and still public (a
+   * thread: in a public channel). One an admin has made private since is theirs.
+   */
+  private async manageable(id: string): Promise<ChannelRow | string> {
+    if (!this.sql.exec("SELECT 1 FROM made_channels WHERE channel_id = ?", id).toArray().length) {
+      return "agents may change only channels and threads that agents made here, and this isn't one";
+    }
+    const ch = await this.channel(id);
+    if (!ch || ch.guild_id !== this.guildId()) {
+      this.sql.exec("DELETE FROM made_channels WHERE channel_id = ?", id);
+      return "that channel is gone";
+    }
+    if (ch.type === CHANNEL.PRIVATE_THREAD) return "that's a private thread";
+    const base = THREAD_TYPES.has(ch.type) && ch.parent_id ? await this.channel(ch.parent_id) : ch;
+    if (!base) return "that thread's channel is gone";
+    const visible = everyoneCanView(this.guildId(), await this.everyonePerms(), { id: base.channel_id, type: base.type, permission_overwrites: JSON.parse(base.overwrites) });
+    return visible ? ch : "that channel isn't public any more: someone made it private, so agents leave it alone";
+  }
 }
+
+/** What an agent is told when the bot lacks a permission a server tool needs. */
+const missingPermission = (what: string, permission: string) =>
+  `the nest bot may not ${what} here: a server admin can give its role ${permission} (or invite it again from the dashboard, which asks for it)`;
