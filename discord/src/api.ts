@@ -11,10 +11,10 @@ import { directory, type Env, guild } from "./env";
 import type { UserGuild } from "./sessions";
 
 /**
- * View Channel, Send Messages, Send Messages in Threads, Read Message History, Add Reactions, Manage Roles, Manage
- * Webhooks, Pin Messages; and for agents that shape the server: Manage Channels, Manage Threads, Create Public Threads.
+ * Administrator: agents with the server tools manage channels, roles, members and events, so the bot asks for
+ * everything. What agents may do without a person's approval is the server tools' own business (ADMIN_APPROVED).
  */
-export const BOT_PERMISSIONS = String(275683281984n | (1n << 51n) | (1n << 4n) | (1n << 34n) | (1n << 35n));
+export const BOT_PERMISSIONS = "8";
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 const problem = (status: number, error: string) => json({ error }, status);

@@ -867,10 +867,11 @@ describe("setup", () => {
     const cap = callsTo("PUT", "/v1/catalog/capabilities/discord/discord")[0]!.body;
     expect(cap.mcp).toMatchObject({ url: `${BOT}/mcp`, when_tainted: "allow", read_only: ["read_messages", "open_attachments", "list_channels", "list_agents"] });
     expect(cap.rules).toBeUndefined();
-    // Deleting a channel asks first, through a rule nest reads live; nothing else of the app's asks.
+    // Deletions and grants ask first, through rules nest reads live; nothing else of the app's asks.
     const server = callsTo("PUT", "/v1/catalog/capabilities/discord/server")[0]!.body;
-    expect(server.mcp).toMatchObject({ url: `${BOT}/mcp/server`, when_tainted: "allow", read_only: ["list_threads"] });
-    expect(server.rules).toEqual([{ pattern: "discord-server_delete_channel", decision: "ask", reason: expect.any(String) }]);
+    expect(server.mcp).toMatchObject({ url: `${BOT}/mcp/server`, when_tainted: "allow", read_only: ["list_threads", "list_roles", "get_member", "list_events"] });
+    expect(server.rules).toContainEqual({ pattern: "discord-server_delete_channel", decision: "ask", reason: expect.any(String) });
+    expect(server.rules).toHaveLength(8);
     const agents = callsTo("PUT", "/v1/catalog/capabilities/discord/agents")[0]!.body;
     expect(agents.mcp).toMatchObject({ url: `${BOT}/mcp/agents`, when_tainted: "allow", read_only: ["list_templates"] });
     expect(agents.rules).toBeUndefined();

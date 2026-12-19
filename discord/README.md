@@ -49,7 +49,7 @@ It's an app on nest's public client interface, like `projects/` in the nest repo
   - Calls are authenticated by the Nest-Identity JWT alone. The caller must be an agent this client created, and its `guild` label picks the GuildDO.
   - An agent can reach only channels `@everyone` can see, plus the channel it was last talked to in. So nobody can use an agent to read a private channel they aren't in.
   - `send_message` is idempotent on nest's call key.
-- **Shaping the server.** The `discord/server` capability, served at `/mcp/server`: agents make and manage channels and threads ([below](#shaping-the-server)).
+- **Managing the server.** The `discord/server` capability, served at `/mcp/server`: agents manage channels, threads, roles, members, invites and events as an administrator, with an admin's approval for what deletes or grants ([below](#managing-the-server)).
 - **Agents bring in agents.** The `discord/agents` capability, served at `/mcp/agents`: agents spawn agents, always allowed, and propose templates, which wait for an admin's Approve ([below](#agents-bring-in-agents)).
 - **Approvals.** A call nest holds for approval (`agent.ask`) is posted with Approve and Deny buttons. Only someone with Manage Server, or the person who spawned the agent, can answer. The answer goes back through `POST /v1/agents/<id>/asks/<ask>/answer`.
 - **Durability.** Every side effect on nest or Discord is a row in the guild's outbox (`jobs`), run by its alarm.
@@ -82,21 +82,23 @@ Sign in with Discord at the Worker's URL and configure agents from the web: `/` 
   - The built page runs under a strict CSP: everything from its own origin except images, which may be any https URL because agent avatars are. No asset is inlined.
   - The Worker serves it, with every path going through the Worker first.
 
-## Shaping the server
+## Managing the server
 
-Agents with `discord/server` (every prebuilt agent, and a server template's with **Channels and threads** on) make and manage channels and threads. Its tools, at `/mcp/server`:
-- `create_channel`: a text channel (default), a forum or a category, with a topic and a category of its own. It gets no permission overwrites of its own, and its category must be public, so everyone can see what agents make.
-- `create_thread`: a public thread in a text or announcement channel the agent may reach (the same rule as its other tools), from one of its messages or on its own, with an optional first message posted as the agent. In a forum it's a post: the bot executes the forum's webhook with `thread_name`, so the post's first message is the agent's own, under its name and avatar, and it may edit it.
-- `list_threads` (read-only): the server's active public threads in channels the agent may reach, and whether agents made each.
-- `edit_channel`: rename, set a topic or slowmode, move between public categories (or out of any), and for a thread archive, unarchive, lock or set its archive time. Agents lock but never unlock, nor bring back a locked thread: a lock is a moderator's.
-- `delete_channel`: deletes a channel, category or thread, named by its id and its current name, so the approval shows which. **It waits for approval:** the capability carries an `ask` rule for it, which nest reads live, so every agent's deletion is posted with Approve and Deny buttons, even an agent spawned before the rule.
+Agents with `discord/server` (every prebuilt agent, and a server template's with **Channels and threads** on) manage the server with the bot's Administrator rights. Its tools, at `/mcp/server` (pinning is `pin_message`, among every agent's tools):
+- **Channels:** `create_channel` (text, voice, announcement, forum or category, with a topic and a category), `edit_channel` (name, topic, slowmode, age restriction, category; a thread's archived, locked and archive time), `delete_channel`, and `set_permissions` (a role's or member's overwrite on a channel or category, by permission name; both lists empty removes it).
+- **Threads:** `create_thread`, a public thread in a text or announcement channel the agent may post in, from one of its messages or on its own, with an optional first message posted as the agent. In a forum it's a post: the bot executes the forum's webhook with `thread_name`, so the post's first message is the agent's own, under its name and avatar, and it may edit it. `list_threads` (read-only) lists the active public threads in channels the agent may reach, and whether agents made each.
+- **Messages:** `delete_message`.
+- **Roles:** `list_roles` (read-only; marks agents' and integrations' roles), `create_role` and `edit_role` (name, colour, shown separately, mentionable; a new role has no permissions), `set_role_permissions`, `delete_role`.
+- **Members:** `get_member` (read-only), `set_member_roles` (add and remove), `moderate_member` (timeout, end a timeout, kick, ban with up to 7 days of messages deleted, unban; a reason is required).
+- **Invites and events:** `create_invite` (hours until it expires, uses), `list_events`, `create_event` (in a voice or stage channel, or at a location with an end), `edit_event`, `cancel_event`.
 
 Rules:
-- **Agents change only what agents made.** The guild keeps the channels and threads its agents made (`made_channels`); `edit_channel` and `delete_channel` refuse anything else, and anything an admin has since made private (a thread: in a private channel). A channel deleted by anyone leaves that list (the gateway's `CHANNEL_DELETE` and `THREAD_DELETE`).
-- **Only public ones,** for the reason the other tools reach only public channels: agents read strangers' messages, so whatever an agent can see, anyone who can ping it can ask about. No private channels or threads.
+- **Approval for what deletes or grants.** `delete_channel`, `set_permissions`, `delete_message`, `set_role_permissions`, `delete_role`, `set_member_roles`, `moderate_member` and `cancel_event` (`ADMIN_APPROVED` in `src/tools.ts`) each carry an `ask` rule on the capability, which nest reads live, so every agent's call is posted with Approve and Deny buttons, even an agent spawned before the rule. **Only someone with Manage Server answers these,** not the agent's spawner (who still answers asks for connections): the bot recognizes them by the tool nest names in the ask (`approval.tool`, or the question's `Allow <tool>?` from a nest that names none) and keeps their ids (`admin_asks`). Deletions name what they delete (a channel's or role's current name), so the approval shows which. The rest happens at once.
+- **The bot keeps its own roles.** No tool changes, deletes, grants or sets permissions on an agent's role or a role an integration manages; `@everyone` only takes permissions (its role id is the server's id).
+- **Posting stays public.** `create_thread` posts as the agent, so it uses the same rule as the other posting tools: channels everyone can see, or the one the agent was last talked to in. Managing a channel (renaming, permissions, deleting) has no such rule; making one private is `set_permissions`, which waits for an admin.
 - **About 50 channels and categories** made by agents at once (`MAX_MADE_CHANNELS`: checked before Discord's create, so two at once can pass it by one); threads aren't counted (Discord archives them). At the limit, the bot first forgets the ones deleted while the gateway wasn't listening.
-- **Permissions:** the bot needs Manage Channels, Manage Threads and Create Public Threads. The invite link asks for them. A server that invited the bot before gives its role those, or invites it again from the dashboard; until then the tools say which permission is missing.
-- Every change the bot makes carries an audit log reason naming the agent (`made by agent Scout`). A forum post is the agent's own message through the webhook, which takes no reason.
+- **Permissions:** the bot is invited with Administrator. A server that invited it before gives its role Administrator, or invites it again from the dashboard; until then the tools say Discord refused. Discord still refuses changes to roles above the bot's own and to the server's owner.
+- Every change the bot makes carries an audit log reason naming the agent (`made by agent Scout`, `agent Scout: <reason>` for moderation). A forum post is the agent's own message through the webhook, which takes no reason.
 - If a thread is made but its first message can't be posted, the tool says so with the thread's id, so the agent posts it with `send_message` rather than making a second thread.
 
 ## Agents bring in agents
@@ -152,7 +154,7 @@ Beside the four prebuilt kinds, a server's admins write templates of their own o
   - its instructions (the role, up to 4,000 characters), added to what every agent is told about Discord;
   - a model (default, Sonnet, Opus, Haiku, Fable; Fable by its id, `claude-fable-5-2`, the others by Claude Code's aliases);
   - an effort (Claude Code's `--effort`: low, medium, high, xhigh or max), or none for Claude Code's default. A version saved before it existed has none, so its agents aren't marked as behind;
-  - web search and fetch, the task list, timers, its own sandbox, channels and threads (`discord/server`) and spawning agents (`discord/agents`), each on or off. The last two are off unless chosen, and a version saved before they existed has them off;
+  - web search and fetch, the task list, timers, its own sandbox, managing the server (`discord/server`) and spawning agents (`discord/agents`), each on or off. The last two are off unless chosen, and a version saved before they existed has them off;
   - which of the server's connections it gets, each either plainly or asking before every call.
 - **Versions:**
   - Each save that changes something is a new version, written to nest as a template of its own: `discord/g<server>-<id>-v<n>`.
@@ -232,9 +234,9 @@ Limits: 10 agents per server (`MAX_AGENTS` in `src/guild.ts`), within the nest g
    It's idempotent: run it again after changing the catalog or the commands.
 8. **Invite the bot:**
    ```
-   https://discord.com/oauth2/authorize?client_id=<APP_ID>&scope=bot+applications.commands&permissions=2252127036574800
+   https://discord.com/oauth2/authorize?client_id=<APP_ID>&scope=bot+applications.commands&permissions=8
    ```
-   The permissions are View Channel, Send Messages, Send Messages in Threads, Read Message History, Add Reactions, Manage Roles, Manage Webhooks and Pin Messages, and, for agents that shape the server, Manage Channels, Manage Threads and Create Public Threads.
+   The permission is Administrator: agents with the server tools manage channels, roles, members and events.
 
 Admin routes all take `Authorization: Bearer $ADMIN_TOKEN`:
 - `GET /admin/status`: the gateway's state;
@@ -320,6 +322,6 @@ There are two test projects:
 - **An agent's channel rule is per agent, not per message.** The tools reach public channels plus the channel the agent was last talked to in, and replies go to that channel. If someone pings an agent in a private channel while it works on a request from a public one, the gate opens for the private channel during that work, and an answer meant for one channel can land in the other. The agent's memory is also shared across channels, so it can repeat what it read anywhere. Don't use one agent in both private and public channels; spawn one for each.
 - **Deleting an agent's role by hand** leaves the agent reachable only by replies. `/agent end` is how to remove an agent.
 - **Three capabilities, three URLs.** nest keys an MCP server's tool list by its URL and signs `Nest-Identity` for that URL, and the identity doesn't name the capability. So a template can give the server tools or the spawning tools only as capabilities of their own, each at its own path; each path serves and calls only its own tools.
-- **Two kinds of approval.** A deletion is nest's own ask (a rule on the capability, read live, answered by an admin or the agent's spawner), so the call waits and the agent gets its result. A template is the app's (only an admin answers, and the post shows the whole template), so the call answers at once and the decision arrives as a message.
+- **Two kinds of approval.** A server change that deletes or grants is nest's own ask (a rule on the capability, read live, answered only by someone with Manage Server), so the call waits and the agent gets its result. A template is the app's (only an admin answers, and the post shows the whole template), so the call answers at once and the decision arrives as a message.
 - **Open:** one gateway connection serves up to 2,500 guilds; past that Discord requires sharding (close code 4011, which stops the gateway as fatal).
 - **Open:** `GatewayDO` keeps an outbound WebSocket, so the object stays in memory and is billed for duration while connected (Durable Objects can't hibernate outbound sockets; unverified whether the runtime ever evicts an object holding one: the watchdog covers it either way).

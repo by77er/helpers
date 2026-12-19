@@ -33,7 +33,7 @@ export function toolsOf(spec: TemplateSpec, connections: Connection[]): string {
   if (spec.tasks) parts.push("task list");
   if (spec.timers) parts.push("timers");
   if (spec.sandbox) parts.push("own sandbox");
-  if (spec.server) parts.push("channels and threads");
+  if (spec.server) parts.push("manages the server");
   if (spec.spawning) parts.push("spawns agents");
   for (const c of spec.connections) {
     const name = connections.find((x) => x.entry === c.entry)?.name;
@@ -297,8 +297,8 @@ function TemplateForm({
           <label className="check">
             <input type="checkbox" checked={!!spec.server} onChange={(e) => set("server", e.target.checked)} />
             <span>
-              Channels and threads
-              <span className="hint">Makes public channels and threads, and edits or deletes the ones agents made. Deleting asks first; agents never unlock.</span>
+              Manages the server
+              <span className="hint">Channels, threads, roles, members, invites and events, as an administrator. Deleting, permissions, giving roles and moderation wait for an admin's approval.</span>
             </span>
           </label>
           <label className="check">

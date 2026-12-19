@@ -94,17 +94,18 @@ export const TOOLS: ToolDef[] = [
 const CHANNEL_NAME = { type: "string", minLength: 1, maxLength: 100 };
 const ARCHIVE_MINUTES = { type: "integer", enum: [60, 1440, 4320, 10080], description: "Minutes without messages before it's archived (default 1440: a day)." };
 
-/** Shaping the server: what `discord/server` lists. Only public channels and threads; agents manage only what agents made. */
+/** Managing the server: what `discord/server` lists. The bot is an administrator; ADMIN_APPROVED's tools ask first. */
 export const SERVER_TOOLS: ToolDef[] = [
+  // ---- channels and threads ----
   {
     name: "create_channel",
-    description: "Make a public channel in your server: a text channel (default), a forum (its posts are threads), or a category to group channels under. Everyone in the server can see it.",
+    description: "Make a channel: text (default), voice, announcement, forum (its posts are threads), or a category to group channels under. It's public until set_permissions says otherwise.",
     inputSchema: obj(
       {
         name: { ...CHANNEL_NAME, description: "Its name (Discord writes a text channel's in lowercase-with-dashes)." },
-        kind: { type: "string", enum: ["text", "forum", "category"], description: "text (default), forum or category." },
-        topic: { type: "string", maxLength: 1024, description: "What it's for, shown at its top (not for a category)." },
-        category_id: snowflake("A public category to put it in (not for a category)."),
+        kind: { type: "string", enum: ["text", "voice", "announcement", "forum", "category"], description: "text (default), voice, announcement, forum or category." },
+        topic: { type: "string", maxLength: 1024, description: "What it's for, shown at its top (text, announcement and forum channels)." },
+        category_id: snowflake("A category to put it in (not for a category)."),
       },
       ["name"],
     ),
@@ -134,16 +135,17 @@ export const SERVER_TOOLS: ToolDef[] = [
   {
     name: "edit_channel",
     description:
-      "Change a channel, category or thread that agents made: rename it, set its topic or slowmode, move it to another public category (or none, with category_id null); for a thread, archive, unarchive or lock it (only a moderator unlocks). Only public ones.",
+      "Change a channel, category or thread: rename it, set its topic, slowmode or age restriction, move it to another category (or none, with category_id null); for a thread, archive, unarchive, lock or unlock it.",
     inputSchema: obj(
       {
         channel_id: snowflake("The channel, category or thread."),
         name: CHANNEL_NAME,
-        topic: { type: "string", maxLength: 1024, description: "Empty to clear it (text and forum channels)." },
-        category_id: { anyOf: [snowflake("A public category."), { type: "null" }], description: "Move a channel into this category, or out of any with null." },
+        topic: { type: "string", maxLength: 1024, description: "Empty to clear it (text, announcement and forum channels)." },
+        category_id: { anyOf: [snowflake("A category."), { type: "null" }], description: "Move a channel into this category, or out of any with null." },
         slowmode_s: { type: "integer", minimum: 0, maximum: 21600, description: "Seconds each person waits between messages (0: off)." },
+        nsfw: { type: "boolean", description: "Age-restricted." },
         archived: { type: "boolean", description: "A thread: archive (true) or bring back (false)." },
-        locked: { type: "boolean", description: "A thread: lock it (true), so only moderators may bring it back. Agents don't unlock." },
+        locked: { type: "boolean", description: "A thread: lock (true) or unlock (false)." },
         auto_archive_minutes: ARCHIVE_MINUTES,
       },
       ["channel_id"],
@@ -152,12 +154,190 @@ export const SERVER_TOOLS: ToolDef[] = [
   },
   {
     name: "delete_channel",
-    description: "Delete a channel, category or thread that agents made, with its messages. Waits for someone in the server to approve it.",
+    description: "Delete a channel, category or thread, with its messages. Waits for someone with Manage Server to approve it.",
     inputSchema: obj({ channel_id: snowflake("The channel, category or thread."), name: { ...CHANNEL_NAME, description: "Its current name, so whoever approves sees which one." } }, ["channel_id", "name"]),
     idempotent: true,
     destructive: true,
   },
+  {
+    name: "set_permissions",
+    description:
+      "Set what a role or member may do in a channel or category (its permission overwrite): allow and deny take permission names like view_channel, send_messages, read_message_history, manage_messages, connect, speak. Both empty removes the overwrite. To make a channel private, deny view_channel to @everyone (the server's id is its role id) and allow it to who should see it. Waits for someone with Manage Server to approve it.",
+    inputSchema: obj(
+      {
+        channel_id: snowflake("The channel or category."),
+        target_id: snowflake("The role's or member's id (@everyone's role id is the server's id)."),
+        target: { type: "string", enum: ["role", "member"], description: "Whether target_id is a role (default) or a member." },
+        allow: { type: "array", items: { type: "string" }, maxItems: 50, description: "Permissions it gets here." },
+        deny: { type: "array", items: { type: "string" }, maxItems: 50, description: "Permissions it loses here." },
+      },
+      ["channel_id", "target_id"],
+    ),
+    idempotent: true,
+  },
+  // ---- messages ----
+  {
+    name: "delete_message",
+    description: "Delete anyone's message. Waits for someone with Manage Server to approve it.",
+    inputSchema: obj({ channel_id: snowflake("The channel or thread id."), message_id: snowflake("The message id."), reason: { type: "string", maxLength: 300, description: "Why, for the audit log and whoever approves." } }, ["channel_id", "message_id"]),
+    idempotent: true,
+    destructive: true,
+  },
+  // ---- roles and members ----
+  {
+    name: "list_roles",
+    description: "The server's roles, highest first: id, name, colour, permissions, and whether a role is an agent's or managed by an integration (those can't be changed here).",
+    inputSchema: obj({}),
+    readOnly: true,
+    idempotent: true,
+  },
+  {
+    name: "create_role",
+    description: "Make a role with no permissions, for grouping, pinging or channel access (set_permissions). set_role_permissions gives it server-wide permissions.",
+    inputSchema: obj(
+      {
+        name: { type: "string", minLength: 1, maxLength: 100 },
+        color: { type: "string", pattern: "^#[0-9a-fA-F]{6}$", description: "#rrggbb." },
+        hoist: { type: "boolean", description: "Shown separately in the member list." },
+        mentionable: { type: "boolean", description: "Anyone may ping it." },
+      },
+      ["name"],
+    ),
+  },
+  {
+    name: "edit_role",
+    description: "Rename a role, or change its colour, whether it's shown separately, or whether anyone may ping it.",
+    inputSchema: obj(
+      {
+        role_id: snowflake("The role."),
+        name: { type: "string", minLength: 1, maxLength: 100 },
+        color: { type: "string", pattern: "^#[0-9a-fA-F]{6}$", description: "#rrggbb." },
+        hoist: { type: "boolean" },
+        mentionable: { type: "boolean" },
+      },
+      ["role_id"],
+    ),
+    idempotent: true,
+  },
+  {
+    name: "set_role_permissions",
+    description: "Set a role's server-wide permissions (by name, as list_roles shows them; replaces what it has). Waits for someone with Manage Server to approve it.",
+    inputSchema: obj({ role_id: snowflake("The role."), permissions: { type: "array", items: { type: "string" }, maxItems: 50 } }, ["role_id", "permissions"]),
+    idempotent: true,
+  },
+  {
+    name: "delete_role",
+    description: "Delete a role. Waits for someone with Manage Server to approve it.",
+    inputSchema: obj({ role_id: snowflake("The role."), name: { type: "string", minLength: 1, maxLength: 100, description: "Its current name, so whoever approves sees which one." } }, ["role_id", "name"]),
+    idempotent: true,
+    destructive: true,
+  },
+  {
+    name: "get_member",
+    description: "A member of the server: name, nickname, roles, when they joined, and any timeout.",
+    inputSchema: obj({ user_id: snowflake("The member's user id.") }, ["user_id"]),
+    readOnly: true,
+    idempotent: true,
+  },
+  {
+    name: "set_member_roles",
+    description: "Give a member roles, or take roles away. Waits for someone with Manage Server to approve it.",
+    inputSchema: obj(
+      {
+        user_id: snowflake("The member's user id."),
+        add: { type: "array", items: snowflake("A role id."), maxItems: 20 },
+        remove: { type: "array", items: snowflake("A role id."), maxItems: 20 },
+      },
+      ["user_id"],
+    ),
+    idempotent: true,
+  },
+  {
+    name: "moderate_member",
+    description:
+      "Time a member out (they can't talk for a while), end a timeout, kick them, ban them (optionally deleting their recent messages), or unban them. Waits for someone with Manage Server to approve it.",
+    inputSchema: obj(
+      {
+        user_id: snowflake("The member's user id."),
+        action: { type: "string", enum: ["timeout", "end_timeout", "kick", "ban", "unban"] },
+        minutes: { type: "integer", minimum: 1, maximum: 40320, description: "A timeout's length (up to 28 days)." },
+        delete_message_hours: { type: "integer", minimum: 0, maximum: 168, description: "A ban: delete their messages from this many hours back (default 0)." },
+        reason: { type: "string", minLength: 1, maxLength: 300, description: "Why, for the audit log and whoever approves." },
+      },
+      ["user_id", "action", "reason"],
+    ),
+    destructive: true,
+  },
+  // ---- invites and events ----
+  {
+    name: "create_invite",
+    description: "An invite link to a channel of the server.",
+    inputSchema: obj(
+      {
+        channel_id: snowflake("The channel people land in."),
+        max_age_hours: { type: "integer", minimum: 0, maximum: 168, description: "Hours until it expires (default 24; 0: never)." },
+        max_uses: { type: "integer", minimum: 0, maximum: 100, description: "How many people may use it (default 0: any number)." },
+      },
+      ["channel_id"],
+    ),
+  },
+  {
+    name: "list_events",
+    description: "The server's scheduled events: id, name, when, where, and whether they're scheduled, live, over or cancelled.",
+    inputSchema: obj({}),
+    readOnly: true,
+    idempotent: true,
+  },
+  {
+    name: "create_event",
+    description: "Schedule a server event: in a voice or stage channel (channel_id), or somewhere else (location, which needs an end).",
+    inputSchema: obj(
+      {
+        name: { type: "string", minLength: 1, maxLength: 100 },
+        start: { type: "string", description: "When it starts: ISO 8601 with a time zone, e.g. 2026-12-24T18:00:00Z." },
+        end: { type: "string", description: "When it ends (required with location)." },
+        channel_id: snowflake("A voice or stage channel."),
+        location: { type: "string", minLength: 1, maxLength: 100, description: "Where, when it isn't in a channel." },
+        description: { type: "string", maxLength: 1000 },
+      },
+      ["name", "start"],
+    ),
+  },
+  {
+    name: "edit_event",
+    description: "Change a scheduled event's name, description, start or end.",
+    inputSchema: obj(
+      {
+        event_id: snowflake("The event."),
+        name: { type: "string", minLength: 1, maxLength: 100 },
+        description: { type: "string", maxLength: 1000 },
+        start: { type: "string", description: "ISO 8601 with a time zone." },
+        end: { type: "string", description: "ISO 8601 with a time zone." },
+      },
+      ["event_id"],
+    ),
+    idempotent: true,
+  },
+  {
+    name: "cancel_event",
+    description: "Cancel and remove a scheduled event. Waits for someone with Manage Server to approve it.",
+    inputSchema: obj({ event_id: snowflake("The event.") }, ["event_id"]),
+    idempotent: true,
+    destructive: true,
+  },
 ];
+
+/** The server tools that wait for an approval from someone with Manage Server (nest `ask` rules on `discord/server`). */
+export const ADMIN_APPROVED: Record<string, string> = {
+  delete_channel: "deleting a channel or thread loses its messages",
+  set_permissions: "a channel's permissions decide who sees and does what in it",
+  delete_message: "deleting a message can't be undone",
+  set_role_permissions: "a role's permissions apply across the server",
+  delete_role: "deleting a role takes it from everyone who has it",
+  set_member_roles: "roles can grant access and permissions",
+  moderate_member: "timeouts, kicks and bans act on a person",
+  cancel_event: "cancelling an event removes it for everyone interested",
+};
 
 /** Bringing in agents: what `discord/agents` lists. Spawning is always allowed; a new template waits for an admin. */
 export const AGENT_TOOLS: ToolDef[] = [
@@ -204,7 +384,7 @@ export const AGENT_TOOLS: ToolDef[] = [
         tasks: { type: "boolean", description: "A task list (default true)." },
         timers: { type: "boolean", description: "Timers that wake it later (default true)." },
         sandbox: { type: "boolean", description: "A Linux sandbox of its own, to write and run code (default false)." },
-        server: { type: "boolean", description: "Makes and manages channels and threads (default false)." },
+        server: { type: "boolean", description: "Manages the server: channels, roles, members, events (default false)." },
         spawning: { type: "boolean", description: "Spawns agents and proposes templates itself (default false)." },
       },
       ["name", "instructions"],

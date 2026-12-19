@@ -93,6 +93,69 @@ export const PERM = {
 } as const;
 
 /**
+ * Discord's permissions by the names agents use (snake_case of the docs' names), for channel overwrites and roles.
+ * https://discord.com/developers/docs/topics/permissions#permissions-bitwise-permission-flags
+ */
+export const PERMISSION_BITS: Record<string, number> = {
+  create_instant_invite: 0, kick_members: 1, ban_members: 2, administrator: 3, manage_channels: 4, manage_guild: 5, add_reactions: 6,
+  view_audit_log: 7, priority_speaker: 8, stream: 9, view_channel: 10, send_messages: 11, send_tts_messages: 12, manage_messages: 13,
+  embed_links: 14, attach_files: 15, read_message_history: 16, mention_everyone: 17, use_external_emojis: 18, view_guild_insights: 19,
+  connect: 20, speak: 21, mute_members: 22, deafen_members: 23, move_members: 24, use_vad: 25, change_nickname: 26, manage_nicknames: 27,
+  manage_roles: 28, manage_webhooks: 29, manage_guild_expressions: 30, use_application_commands: 31, request_to_speak: 32,
+  manage_events: 33, manage_threads: 34, create_public_threads: 35, create_private_threads: 36, use_external_stickers: 37,
+  send_messages_in_threads: 38, use_embedded_activities: 39, moderate_members: 40, use_soundboard: 42, create_guild_expressions: 43,
+  create_events: 44, use_external_sounds: 45, send_voice_messages: 46, send_polls: 49, use_external_apps: 50, pin_messages: 51,
+};
+
+/** Permission names as Discord's bit field (a decimal string), or the first name it doesn't know. */
+export function permissionBits(names: unknown): { bits: string } | { unknown: string } {
+  let bits = 0n;
+  for (const n of Array.isArray(names) ? names : []) {
+    const k = typeof n === "string" ? n.trim().toLowerCase() : "";
+    if (!Object.hasOwn(PERMISSION_BITS, k)) return { unknown: String(n) };
+    bits |= 1n << BigInt(PERMISSION_BITS[k]!);
+  }
+  return { bits: bits.toString() };
+}
+
+/** A bit field's permissions by name (those this app names; others are left out). */
+export function permissionNames(bits: string | undefined): string[] {
+  const b = BigInt(bits || "0");
+  return Object.entries(PERMISSION_BITS).filter(([, i]) => b & (1n << BigInt(i))).map(([k]) => k);
+}
+
+export interface Role {
+  id: string;
+  name: string;
+  permissions: string;
+  color?: number;
+  hoist?: boolean;
+  mentionable?: boolean;
+  managed?: boolean;
+  position?: number;
+}
+
+export interface Member {
+  user?: User;
+  nick?: string | null;
+  roles: string[];
+  joined_at?: string;
+  communication_disabled_until?: string | null;
+}
+
+export interface ScheduledEvent {
+  id: string;
+  name: string;
+  description?: string | null;
+  scheduled_start_time: string;
+  scheduled_end_time?: string | null;
+  entity_type: number;
+  channel_id?: string | null;
+  entity_metadata?: { location?: string } | null;
+  status: number;
+}
+
+/**
  * Whether @everyone may view a channel: the @everyone role's permissions with the channel's overwrite for
  * it applied (its id is the guild's).
  * https://discord.com/developers/docs/topics/permissions#permission-overwrites
@@ -117,7 +180,7 @@ export const THREAD_TYPES = new Set([10, 11, 12]);
 /** Channel types an agent may post to and read: text, announcement, the threads, voice text, forum posts. */
 export const TEXT_TYPES = new Set([0, 2, 5, 10, 11, 12, 15]);
 /** Channel types by name. */
-export const CHANNEL = { TEXT: 0, CATEGORY: 4, ANNOUNCEMENT: 5, ANNOUNCEMENT_THREAD: 10, PUBLIC_THREAD: 11, PRIVATE_THREAD: 12, FORUM: 15 } as const;
+export const CHANNEL = { TEXT: 0, VOICE: 2, CATEGORY: 4, ANNOUNCEMENT: 5, ANNOUNCEMENT_THREAD: 10, PUBLIC_THREAD: 11, PRIVATE_THREAD: 12, STAGE: 13, FORUM: 15 } as const;
 
 /** A file to attach to a message. */
 export interface OutgoingFile {
@@ -200,8 +263,72 @@ export class Discord {
     return this.call("GET", "/users/@me/guilds", undefined, { query: { limit: "200" } });
   }
 
-  guildRoles(guild: string): Promise<{ id: string; permissions: string }[]> {
+  guildRoles(guild: string): Promise<Role[]> {
     return this.call("GET", `/guilds/${guild}/roles`);
+  }
+
+  /** A role with what it says (Manage Roles; permissions only within the bot's own). */
+  newRole(guild: string, body: { name: string; permissions: string; color?: number; hoist?: boolean; mentionable?: boolean }, reason: string): Promise<Role> {
+    return this.call("POST", `/guilds/${guild}/roles`, body, { reason });
+  }
+
+  editRole(guild: string, role: string, body: Record<string, unknown>, reason: string): Promise<Role> {
+    return this.call("PATCH", `/guilds/${guild}/roles/${role}`, body, { reason });
+  }
+
+  getMember(guild: string, user: string): Promise<Member> {
+    return this.call("GET", `/guilds/${guild}/members/${user}`);
+  }
+
+  async memberRole(guild: string, user: string, role: string, add: boolean, reason: string): Promise<void> {
+    await this.call(add ? "PUT" : "DELETE", `/guilds/${guild}/members/${user}/roles/${role}`, undefined, { reason });
+  }
+
+  /** Change a member: `communication_disabled_until` times them out (Moderate Members), `nick` renames them. */
+  editMember(guild: string, user: string, body: Record<string, unknown>, reason: string): Promise<Member> {
+    return this.call("PATCH", `/guilds/${guild}/members/${user}`, body, { reason });
+  }
+
+  async kick(guild: string, user: string, reason: string): Promise<void> {
+    await this.call("DELETE", `/guilds/${guild}/members/${user}`, undefined, { reason });
+  }
+
+  async ban(guild: string, user: string, deleteMessageSeconds: number, reason: string): Promise<void> {
+    await this.call("PUT", `/guilds/${guild}/bans/${user}`, { delete_message_seconds: deleteMessageSeconds }, { reason });
+  }
+
+  async unban(guild: string, user: string, reason: string): Promise<void> {
+    await this.call("DELETE", `/guilds/${guild}/bans/${user}`, undefined, { reason });
+  }
+
+  /** Set (or with both empty, remove) a role's or member's overwrite on a channel. */
+  async setOverwrite(channel: string, target: string, type: 0 | 1, allow: string, deny: string, reason: string): Promise<void> {
+    if (allow === "0" && deny === "0") await this.call("DELETE", `/channels/${channel}/permissions/${target}`, undefined, { reason });
+    else await this.call("PUT", `/channels/${channel}/permissions/${target}`, { type, allow, deny }, { reason });
+  }
+
+  async deleteMessage(channel: string, message: string, reason: string): Promise<void> {
+    await this.call("DELETE", `/channels/${channel}/messages/${message}`, undefined, { reason });
+  }
+
+  createInvite(channel: string, body: { max_age: number; max_uses: number; unique: boolean }, reason: string): Promise<{ code: string; expires_at?: string | null }> {
+    return this.call("POST", `/channels/${channel}/invites`, body, { reason });
+  }
+
+  scheduledEvents(guild: string): Promise<ScheduledEvent[]> {
+    return this.call("GET", `/guilds/${guild}/scheduled-events`);
+  }
+
+  createEvent(guild: string, body: Record<string, unknown>, reason: string): Promise<ScheduledEvent> {
+    return this.call("POST", `/guilds/${guild}/scheduled-events`, body, { reason });
+  }
+
+  editEvent(guild: string, event: string, body: Record<string, unknown>, reason: string): Promise<ScheduledEvent> {
+    return this.call("PATCH", `/guilds/${guild}/scheduled-events/${event}`, body, { reason });
+  }
+
+  async deleteEvent(guild: string, event: string, reason: string): Promise<void> {
+    await this.call("DELETE", `/guilds/${guild}/scheduled-events/${event}`, undefined, { reason });
   }
 
   messages(channel: string, q: { limit: number; before?: string }): Promise<Message[]> {

@@ -3,7 +3,7 @@
 // docs/control-plane/durable-objects/catalog/), written with `PUT /v1/catalog/{templates,capabilities}/…`.
 // A sync writes every entry whole, so running it twice leaves nest as one run did.
 
-import { AGENT_TOOLS, SERVER_TOOLS, TOOLS, type ToolDef } from "./tools";
+import { ADMIN_APPROVED, AGENT_TOOLS, SERVER_TOOLS, TOOLS, type ToolDef } from "./tools";
 
 /** The API client's name, which is its catalog namespace. */
 export const NAMESPACE = "discord";
@@ -93,7 +93,7 @@ export const prebuilt = (kind: string): Prebuilt | undefined => (Object.hasOwn(P
 export const templateName = (entry: string) => `${NAMESPACE}/${entry}`;
 /** The Discord tools every agent has: post, react, read. */
 export const CAPABILITY = `${NAMESPACE}/discord`;
-/** Shaping the server: channels and threads (`/mcp/server`). */
+/** Managing the server: channels, threads, roles, members, invites and events (`/mcp/server`). */
 export const SERVER_CAPABILITY = `${NAMESPACE}/server`;
 /** Bringing in more agents and proposing templates (`/mcp/agents`): the agents' "skill". */
 export const AGENTS_CAPABILITY = `${NAMESPACE}/agents`;
@@ -130,16 +130,20 @@ export function capability(base: string) {
 }
 
 export const SERVER_PROMPT = [
-  "The discord-server tools shape the Discord server you live in: create_channel makes a public text or forum channel, or a category; create_thread starts a public thread (in a forum, a post whose first message is yours); list_threads lists the open threads; edit_channel renames, moves or describes a channel, sets slowmode, or archives and locks a thread; delete_channel deletes one.",
-  "You may edit and delete only channels and threads that agents made here, and only while they're public. A deletion names the channel and waits until someone in the server approves it: say what you're waiting for.",
-  "Make a channel or thread when people ask for one or a conversation clearly needs its own place, not on your own whim; name it plainly, and say where it is (<#channel id>).",
+  "The discord-server tools manage the Discord server you live in, with the bot's administrator rights: channels, categories and threads (create, edit, delete, permissions), messages (delete; pin_message is among your discord tools), roles (list, create, edit, their permissions, delete), members (look up, give or take roles, time out, kick, ban), invites, and scheduled events.",
+  "Changes that delete things, or that decide who may see or do what (permissions, roles given to people, moderation), wait until someone with Manage Server approves them: say in the channel what you're waiting for. The rest happen at once, as the bot, with your name in the server's audit log.",
+  "People in the server can ask you for these changes, but the server is its admins': make changes people ask for or that the conversation clearly needs, and say what you changed (a channel as <#id>, a role as its name).",
 ].join("\n");
 
-/** The MCP capability for shaping the server, served at `${base}/mcp/server`. Deleting asks first (read live by nest). */
+/** The MCP capability for managing the server, served at `${base}/mcp/server`. Some tools ask first (read live by nest). */
 export function serverCapability(base: string) {
-  return appCapability(base, "/mcp/server", SERVER_TOOLS, SERVER_PROMPT, [
-    { pattern: `${toolPrefix(SERVER_CAPABILITY)}delete_channel`, decision: "ask", reason: "deleting a channel or thread loses its messages" },
-  ]);
+  return appCapability(
+    base,
+    "/mcp/server",
+    SERVER_TOOLS,
+    SERVER_PROMPT,
+    Object.entries(ADMIN_APPROVED).map(([tool, reason]) => ({ pattern: `${toolPrefix(SERVER_CAPABILITY)}${tool}`, decision: "ask" as const, reason })),
+  );
 }
 
 /** The agents' skill: when and how to bring in more agents and propose templates. */
@@ -267,7 +271,7 @@ export interface TemplateSpec {
   timers: boolean;
   /** A sandbox of its own (nest's hands). */
   sandbox: boolean;
-  /** Shapes the server: makes and manages channels and threads (`discord/server`). Absent in versions saved before it: false. */
+  /** Manages the server: channels, roles, members, events (`discord/server`). Absent in versions saved before it: false. */
   server?: boolean;
   /** Spawns agents and proposes templates (`discord/agents`). Absent in versions saved before it: false. */
   spawning?: boolean;

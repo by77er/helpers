@@ -12,7 +12,7 @@ import {
 } from "./catalog";
 import {
   type Attachment, CHANNEL, type Channel, type Discord, DiscordError, discordFrom, ERR, everyoneCanView, MAX_CONTENT, MAX_FILES_OUT, MAX_UPLOAD_BYTES, type Message, type OutgoingFile, PERM,
-  TEXT_TYPES, THREAD_TYPES,
+  permissionBits, permissionNames, type Role, TEXT_TYPES, THREAD_TYPES,
 } from "./discord";
 import { directory, gateway, type Env } from "./env";
 import { agentLabel, allowedMentions, avatarProblem, inboxText, isSilent, nameProblem, readableMentions, roleMentions, senderLabel, splitMessage } from "./format";
@@ -23,6 +23,7 @@ import {
 } from "./media";
 import { FILE_ID, MAX_FILE_BYTES, type Nest, NestError, nestFrom } from "./nest";
 import type { NestEvent } from "./nest-webhook";
+import { ADMIN_APPROVED } from "./tools";
 
 /** Live agents a guild may have at once (nest's grant bounds the whole app too). */
 export const MAX_AGENTS = 10;
@@ -301,7 +302,7 @@ export class GuildDO extends DurableObject<Env> {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS uploads (
       attachment_id TEXT NOT NULL, agent_id TEXT NOT NULL, file_id TEXT, why TEXT, ms INTEGER NOT NULL, PRIMARY KEY (attachment_id, agent_id))`);
     // Added with the server and agents tools: the agent that spawned an agent; the channels and threads agents made
-    // (the only ones agents may change); templates agents proposed, waiting for an admin.
+    // (counted against MAX_MADE_CHANNELS); templates agents proposed, waiting for an admin.
     if (!cols.includes("spawned_by")) this.sql.exec("ALTER TABLE agents ADD COLUMN spawned_by TEXT");
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS made_channels (channel_id TEXT PRIMARY KEY, kind TEXT NOT NULL, agent TEXT NOT NULL, ms INTEGER NOT NULL);
@@ -313,6 +314,8 @@ export class GuildDO extends DurableObject<Env> {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS problems (
       id INTEGER PRIMARY KEY, agent TEXT NOT NULL, text TEXT NOT NULL, count INTEGER NOT NULL, first_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL,
       UNIQUE (agent, text))`);
+    // Asks only someone with Manage Server answers (a server tool in ADMIN_APPROVED), not the agent's spawner.
+    this.sql.exec("CREATE TABLE IF NOT EXISTS admin_asks (ask TEXT PRIMARY KEY, ms INTEGER NOT NULL)");
   }
 
   // ---- state ----
@@ -882,7 +885,9 @@ export class GuildDO extends DurableObject<Env> {
     const row = this.agentById(agentId);
     if (!row) return { error: "that agent isn't here any more" };
     const perms = BigInt(user.permissions || "0");
-    if (!(perms & (PERM.MANAGE_GUILD | PERM.ADMINISTRATOR)) && user.id !== row.created_by) return { error: `only someone with Manage Server, or whoever spawned ${row.name}, can answer this` };
+    const admin = !!(perms & (PERM.MANAGE_GUILD | PERM.ADMINISTRATOR));
+    if (!admin && this.sql.exec("SELECT 1 FROM admin_asks WHERE ask = ?", ask).toArray().length) return { error: "only someone with Manage Server can answer this" };
+    if (!admin && user.id !== row.created_by) return { error: `only someone with Manage Server, or whoever spawned ${row.name}, can answer this` };
     await this.enqueue({ kind: "answer", agent_id: agentId, ask, approve, user_id: user.id, interaction, content }, `answer:${agentId}:${ask}`);
     return { ok: row.name };
   }
@@ -965,7 +970,7 @@ export class GuildDO extends DurableObject<Env> {
 
   /** The approval post for a proposed template: everything it would give an agent, whole (within one message). */
   private proposalPost(agent: string, spec: TemplateSpec): string {
-    const tools = ["Discord", spec.web && "web", spec.tasks && "task list", spec.timers && "timers", spec.sandbox && "own sandbox", spec.server && "manages channels and threads", spec.spawning && "spawns agents and proposes templates"]
+    const tools = ["Discord", spec.web && "web", spec.tasks && "task list", spec.timers && "timers", spec.sandbox && "own sandbox", spec.server && "manages the server", spec.spawning && "spawns agents and proposes templates"]
       .filter(Boolean).join(", ");
     return [
       `🧩 **${agent}** proposes a new template, **${spec.title}**${spec.description ? `: ${spec.description}` : ""}`,
@@ -1707,7 +1712,13 @@ export class GuildDO extends DurableObject<Env> {
       case "agent.ask": {
         if (!row.reply_channel) return;
         const q = (e.question ?? "").replace(/```/g, "ʼʼʼ").slice(0, 1600);
-        const content = `🔐 **${row.name}** is waiting for approval:\n\`\`\`\n${q}\n\`\`\`\nSomeone with Manage Server, or <@${row.created_by}>, can answer.`;
+        const adminOnly = adminAsk(e);
+        if (adminOnly) {
+          this.sql.exec("DELETE FROM admin_asks WHERE ms < ?", Date.now() - 30 * 86_400_000);
+          this.sql.exec("INSERT OR IGNORE INTO admin_asks (ask, ms) VALUES (?, ?)", e.ask, Date.now());
+        }
+        const who = adminOnly ? "Someone with Manage Server" : `Someone with Manage Server, or <@${row.created_by}>,`;
+        const content = `🔐 **${row.name}** is waiting for approval:\n\`\`\`\n${q}\n\`\`\`\n${who} can answer.`;
         const components = [
           {
             type: 1,
@@ -2116,14 +2127,15 @@ export class GuildDO extends DurableObject<Env> {
       // ---- shaping the server (/mcp/server) ----
       case "create_channel": {
         const name = str("name")?.trim() ?? "";
-        const kinds: Record<string, number> = { text: CHANNEL.TEXT, forum: CHANNEL.FORUM, category: CHANNEL.CATEGORY };
+        const kinds: Record<string, number> = { text: CHANNEL.TEXT, voice: CHANNEL.VOICE, announcement: CHANNEL.ANNOUNCEMENT, forum: CHANNEL.FORUM, category: CHANNEL.CATEGORY };
         const kind = typeof args.kind === "string" ? args.kind : "text";
         const topic = str("topic")?.trim() || null;
         const parent = snowflake("category_id");
         if (!name || name.length > 100) return { error: "create_channel needs a name of 1-100 characters" };
-        if (!Object.hasOwn(kinds, kind)) return { error: "kind is text, forum or category" };
+        if (!Object.hasOwn(kinds, kind)) return { error: "kind is text, voice, announcement, forum or category" };
         if (args.category_id !== undefined && !parent) return { error: "category_id is a category's id" };
         if (kind === "category" && (topic || parent)) return { error: "a category has no topic and isn't in a category" };
+        if (kind === "voice" && topic) return { error: "a voice channel has no topic" };
         if (topic && topic.length > 1024) return { error: "a topic is at most 1,024 characters" };
         if (parent) {
           const bad = await this.categoryProblem(parent);
@@ -2142,7 +2154,7 @@ export class GuildDO extends DurableObject<Env> {
         try {
           c = await this.discord().createChannel(this.guildId(), { name, type: kinds[kind]!, ...(topic ? { topic } : {}), ...(parent ? { parent_id: parent } : {}) }, `made by agent ${row.name}`);
         } catch (e) {
-          if (e instanceof DiscordError && e.status === 403) return { error: missingPermission("make channels", "Manage Channels") };
+          if (e instanceof DiscordError && e.status === 403) return { error: missingPermission("make channels") };
           throw e;
         }
         this.sql.exec("INSERT OR REPLACE INTO made_channels (channel_id, kind, agent, ms) VALUES (?, ?, ?, ?)", c.id, kind, row.name, Date.now());
@@ -2198,7 +2210,7 @@ export class GuildDO extends DurableObject<Env> {
             message ?? undefined,
           );
         } catch (e) {
-          if (e instanceof DiscordError && e.status === 403) return { error: missingPermission("start threads", "Create Public Threads") };
+          if (e instanceof DiscordError && e.status === 403) return { error: missingPermission("start threads") };
           if (e instanceof DiscordError && e.code === ERR.UNKNOWN_MESSAGE) return { error: "there's no such message in that channel" };
           throw e;
         }
@@ -2247,6 +2259,7 @@ export class GuildDO extends DurableObject<Env> {
         if (typeof ch === "string") return { error: ch };
         const thread = THREAD_TYPES.has(ch.type);
         const category = ch.type === CHANNEL.CATEGORY;
+        const voice = ch.type === CHANNEL.VOICE || ch.type === CHANNEL.STAGE;
         const body: Record<string, unknown> = {};
         if (args.name !== undefined) {
           const name = str("name")?.trim() ?? "";
@@ -2254,7 +2267,7 @@ export class GuildDO extends DurableObject<Env> {
           body.name = name;
         }
         if (args.topic !== undefined) {
-          if (thread || category) return { error: "only a text or forum channel has a topic" };
+          if (thread || category || voice) return { error: "only a text, announcement or forum channel has a topic" };
           const topic = str("topic")?.trim() ?? "";
           if (topic.length > 1024) return { error: "a topic is at most 1,024 characters" };
           body.topic = topic;
@@ -2276,25 +2289,27 @@ export class GuildDO extends DurableObject<Env> {
           if (typeof n !== "number" || !Number.isInteger(n) || n < 0 || n > 21600) return { error: "slowmode_s is 0-21600 seconds" };
           body.rate_limit_per_user = n;
         }
+        if (args.nsfw !== undefined) {
+          if (thread || category) return { error: "only a channel is age-restricted" };
+          if (typeof args.nsfw !== "boolean") return { error: "nsfw is true or false" };
+          body.nsfw = args.nsfw;
+        }
         for (const k of ["archived", "locked"] as const) {
           if (args[k] === undefined) continue;
           if (!thread) return { error: `only a thread is ${k}` };
           if (typeof args[k] !== "boolean") return { error: `${k} is true or false` };
           body[k] = args[k];
         }
-        // A lock is a moderator's word: agents lock, never unlock, nor bring back a locked thread.
-        if (body.locked === false) return { error: "only a moderator unlocks a thread" };
-        if (body.archived === false && (await this.discord().getChannel(id)).thread_metadata?.locked) return { error: "that thread is locked: only a moderator brings it back" };
         if (args.auto_archive_minutes !== undefined) {
           if (!thread) return { error: "only a thread archives itself" };
           if (![60, 1440, 4320, 10080].includes(args.auto_archive_minutes as number)) return { error: "auto_archive_minutes is 60, 1440, 4320 or 10080" };
           body.auto_archive_duration = args.auto_archive_minutes;
         }
-        if (!Object.keys(body).length) return { error: "nothing to change: give a name, topic, category_id, slowmode_s, or a thread's archived, locked or auto_archive_minutes" };
+        if (!Object.keys(body).length) return { error: "nothing to change: give a name, topic, category_id, slowmode_s, nsfw, or a thread's archived, locked or auto_archive_minutes" };
         try {
           await this.discord().editChannel(id, body, `changed by agent ${row.name}`);
         } catch (e) {
-          if (e instanceof DiscordError && e.status === 403) return { error: missingPermission("change it", thread ? "Manage Threads" : "Manage Channels") };
+          if (e instanceof DiscordError && e.status === 403) return { error: missingPermission("change it") };
           throw e;
         }
         this.sql.exec("DELETE FROM channels WHERE channel_id = ?", id);
@@ -2311,7 +2326,7 @@ export class GuildDO extends DurableObject<Env> {
         try {
           await this.discord().deleteChannel(id, `deleted by agent ${row.name}`);
         } catch (e) {
-          if (e instanceof DiscordError && e.status === 403) return { error: missingPermission("delete it", THREAD_TYPES.has(ch.type) ? "Manage Threads" : "Manage Channels") };
+          if (e instanceof DiscordError && e.status === 403) return { error: missingPermission("delete it") };
           if (!(e instanceof DiscordError && e.code === ERR.UNKNOWN_CHANNEL)) throw e;
         }
         this.forgetChannel(this.guildId(), id);
@@ -2321,6 +2336,307 @@ export class GuildDO extends DurableObject<Env> {
           await this.enqueue({ kind: "sync_home" }, "sync_home");
         }
         return { result: { ok: true, deleted: id } };
+      }
+      case "set_permissions": {
+        const id = snowflake("channel_id");
+        const target = snowflake("target_id");
+        if (!id || !target) return { error: "set_permissions needs channel_id and target_id" };
+        const kind = args.target === "member" ? 1 : args.target === undefined || args.target === "role" ? 0 : null;
+        if (kind === null) return { error: "target is role or member" };
+        const ch = await this.manageable(id);
+        if (typeof ch === "string") return { error: ch };
+        if (THREAD_TYPES.has(ch.type)) return { error: "a thread has its channel's permissions: set them on the channel" };
+        const allow = permissionBits(args.allow ?? []);
+        const deny = permissionBits(args.deny ?? []);
+        if ("unknown" in allow || "unknown" in deny) return { error: `there's no permission called ${"unknown" in allow ? allow.unknown : (deny as { unknown: string }).unknown}` };
+        if (BigInt(allow.bits) & BigInt(deny.bits)) return { error: "a permission is either allowed or denied, not both" };
+        if (kind === 0) {
+          const bad = this.roleProblem(await this.discord().guildRoles(this.guildId()), target, { everyone: true });
+          if (bad) return { error: bad };
+        }
+        try {
+          await this.discord().setOverwrite(id, target, kind, allow.bits, deny.bits, `set by agent ${row.name}`);
+        } catch (e) {
+          if (e instanceof DiscordError && e.status === 403) return { error: missingPermission("change its permissions") };
+          throw e;
+        }
+        // Who may see it changed: read it afresh next time.
+        this.sql.exec("DELETE FROM channels WHERE channel_id = ? OR parent_id = ?", id, id);
+        return { result: { ok: true, channel_id: id, target_id: target, allow: permissionNames(allow.bits), deny: permissionNames(deny.bits), removed: allow.bits === "0" && deny.bits === "0" } };
+      }
+      case "delete_message": {
+        const channel = snowflake("channel_id");
+        const message = snowflake("message_id");
+        if (!channel || !message) return { error: "delete_message needs channel_id and message_id" };
+        const ch = await this.manageable(channel);
+        if (typeof ch === "string") return { error: ch };
+        const why = str("reason")?.trim().slice(0, 300);
+        try {
+          await this.discord().deleteMessage(channel, message, `deleted by agent ${row.name}${why ? `: ${why}` : ""}`);
+        } catch (e) {
+          if (e instanceof DiscordError && e.code === ERR.UNKNOWN_MESSAGE) return { result: { ok: true, note: "it was already gone" } };
+          if (e instanceof DiscordError && e.status === 403) return { error: missingPermission("delete messages") };
+          throw e;
+        }
+        return { result: { ok: true } };
+      }
+      case "list_roles": {
+        const roles = await this.discord().guildRoles(this.guildId());
+        const agents = new Map(this.sql.exec<{ role_id: string; name: string }>("SELECT role_id, name FROM agents WHERE role_id IS NOT NULL").toArray().map((a) => [a.role_id, a.name]));
+        return {
+          result: {
+            roles: [...roles].sort((a, b) => (b.position ?? 0) - (a.position ?? 0)).map((r) => ({
+              id: r.id, name: r.id === this.guildId() ? "@everyone" : r.name, ...(r.color ? { color: `#${r.color.toString(16).padStart(6, "0")}` } : {}),
+              permissions: permissionNames(r.permissions), ...(r.hoist ? { hoist: true } : {}), ...(r.mentionable ? { mentionable: true } : {}),
+              ...(r.managed ? { managed: true } : {}), ...(agents.has(r.id) ? { agent: agents.get(r.id) } : {}),
+            })),
+          },
+        };
+      }
+      case "create_role":
+      case "edit_role": {
+        const editing = tool === "edit_role";
+        const id = snowflake("role_id");
+        if (editing && !id) return { error: "edit_role needs role_id" };
+        const body: Record<string, unknown> = {};
+        if (args.name !== undefined) {
+          const name = str("name")?.trim() ?? "";
+          if (!name || name.length > 100) return { error: "a role's name is 1-100 characters" };
+          body.name = name;
+        } else if (!editing) return { error: "create_role needs a name" };
+        if (args.color !== undefined) {
+          const c = colorInt(args.color);
+          if (c === null) return { error: "color is #rrggbb" };
+          body.color = c;
+        }
+        for (const k of ["hoist", "mentionable"] as const) {
+          if (args[k] === undefined) continue;
+          if (typeof args[k] !== "boolean") return { error: `${k} is true or false` };
+          body[k] = args[k];
+        }
+        try {
+          if (!editing) {
+            const r = await this.discord().newRole(this.guildId(), { name: body.name as string, permissions: "0", ...body }, `made by agent ${row.name}`);
+            return { result: { role_id: r.id, name: r.name, mention: `<@&${r.id}>` } };
+          }
+          const bad = this.roleProblem(await this.discord().guildRoles(this.guildId()), id!);
+          if (bad) return { error: bad };
+          if (!Object.keys(body).length) return { error: "nothing to change: give a name, color, hoist or mentionable" };
+          await this.discord().editRole(this.guildId(), id!, body, `changed by agent ${row.name}`);
+        } catch (e) {
+          if (e instanceof DiscordError && e.status === 403) return { error: missingPermission(editing ? "change that role" : "make roles") };
+          throw e;
+        }
+        return { result: { ok: true, role_id: id } };
+      }
+      case "set_role_permissions": {
+        const id = snowflake("role_id");
+        if (!id || !Array.isArray(args.permissions)) return { error: "set_role_permissions needs role_id and permissions (a list, empty for none)" };
+        const bits = permissionBits(args.permissions);
+        if ("unknown" in bits) return { error: `there's no permission called ${bits.unknown}` };
+        const bad = this.roleProblem(await this.discord().guildRoles(this.guildId()), id, { everyone: true });
+        if (bad) return { error: bad };
+        try {
+          await this.discord().editRole(this.guildId(), id, { permissions: bits.bits }, `permissions set by agent ${row.name}`);
+        } catch (e) {
+          if (e instanceof DiscordError && e.status === 403) return { error: missingPermission("change that role") };
+          throw e;
+        }
+        return { result: { ok: true, role_id: id, permissions: permissionNames(bits.bits) } };
+      }
+      case "delete_role": {
+        const id = snowflake("role_id");
+        const name = str("name")?.trim() ?? "";
+        if (!id || !name) return { error: "delete_role needs role_id and its name" };
+        const roles = await this.discord().guildRoles(this.guildId());
+        const bad = this.roleProblem(roles, id);
+        if (bad) return { error: bad };
+        const r = roles.find((x) => x.id === id)!;
+        if (r.name.toLowerCase() !== name.replace(/^@/, "").toLowerCase()) return { error: `that role is called ${r.name}, not ${name}` };
+        try {
+          await this.discord().deleteRole(this.guildId(), id, `deleted by agent ${row.name}`);
+        } catch (e) {
+          if (e instanceof DiscordError && e.status === 403) return { error: missingPermission("delete that role") };
+          throw e;
+        }
+        return { result: { ok: true, deleted: id } };
+      }
+      case "get_member": {
+        const user = snowflake("user_id");
+        if (!user) return { error: "get_member needs user_id" };
+        let m;
+        try {
+          m = await this.discord().getMember(this.guildId(), user);
+        } catch (e) {
+          if (e instanceof DiscordError && e.status === 404) return { error: "they aren't a member of this server" };
+          throw e;
+        }
+        const roles = new Map((await this.discord().guildRoles(this.guildId())).map((r) => [r.id, r.name]));
+        const until = m.communication_disabled_until && Date.parse(m.communication_disabled_until) > Date.now() ? m.communication_disabled_until : null;
+        return {
+          result: {
+            user_id: user, username: m.user?.username ?? null, name: m.user?.global_name ?? null, nick: m.nick ?? null, mention: `<@${user}>`,
+            roles: m.roles.map((r) => ({ id: r, name: roles.get(r) ?? null })), joined_at: m.joined_at ?? null, ...(until ? { timed_out_until: until } : {}),
+          },
+        };
+      }
+      case "set_member_roles": {
+        const user = snowflake("user_id");
+        const list = (k: string) => (Array.isArray(args[k]) ? (args[k] as unknown[]) : args[k] === undefined ? [] : null);
+        const add = list("add");
+        const remove = list("remove");
+        if (!user || !add || !remove) return { error: "set_member_roles needs user_id, and add and remove as lists of role ids" };
+        if (!add.length && !remove.length) return { error: "nothing to change: give roles to add or remove" };
+        if (add.some((r) => remove.includes(r))) return { error: "a role is either added or removed, not both" };
+        const roles = await this.discord().guildRoles(this.guildId());
+        for (const r of [...add, ...remove]) {
+          if (typeof r !== "string" || !/^\d{1,25}$/.test(r)) return { error: "roles are ids" };
+          const bad = this.roleProblem(roles, r);
+          if (bad) return { error: bad };
+        }
+        const reason = `by agent ${row.name}`;
+        try {
+          for (const r of add as string[]) await this.discord().memberRole(this.guildId(), user, r, true, reason);
+          for (const r of remove as string[]) await this.discord().memberRole(this.guildId(), user, r, false, reason);
+        } catch (e) {
+          if (e instanceof DiscordError && e.status === 404) return { error: "they aren't a member of this server" };
+          if (e instanceof DiscordError && e.status === 403) return { error: missingPermission("change their roles") };
+          throw e;
+        }
+        return { result: { ok: true, user_id: user, added: add, removed: remove } };
+      }
+      case "moderate_member": {
+        const user = snowflake("user_id");
+        const action = str("action");
+        const why = str("reason")?.trim().slice(0, 300) ?? "";
+        if (!user || !action || !why) return { error: "moderate_member needs user_id, action and reason" };
+        if (user === this.env.DISCORD_APPLICATION_ID) return { error: "that's the bot itself" };
+        const reason = `agent ${row.name}: ${why}`;
+        const g = this.guildId();
+        try {
+          switch (action) {
+            case "timeout": {
+              const minutes = args.minutes;
+              if (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes < 1 || minutes > 40320) return { error: "a timeout needs minutes, 1-40320 (28 days)" };
+              const until = new Date(Date.now() + minutes * 60_000).toISOString();
+              await this.discord().editMember(g, user, { communication_disabled_until: until }, reason);
+              return { result: { ok: true, timed_out_until: until } };
+            }
+            case "end_timeout":
+              await this.discord().editMember(g, user, { communication_disabled_until: null }, reason);
+              return { result: { ok: true } };
+            case "kick":
+              await this.discord().kick(g, user, reason);
+              return { result: { ok: true } };
+            case "ban": {
+              const hours = args.delete_message_hours ?? 0;
+              if (typeof hours !== "number" || !Number.isInteger(hours) || hours < 0 || hours > 168) return { error: "delete_message_hours is 0-168" };
+              await this.discord().ban(g, user, hours * 3600, reason);
+              return { result: { ok: true } };
+            }
+            case "unban":
+              await this.discord().unban(g, user, reason);
+              return { result: { ok: true } };
+            default:
+              return { error: "action is timeout, end_timeout, kick, ban or unban" };
+          }
+        } catch (e) {
+          if (e instanceof DiscordError && e.status === 404) return { error: action === "unban" ? "they aren't banned" : "they aren't a member of this server" };
+          if (e instanceof DiscordError && e.status === 403) return { error: missingPermission(`${action.replace("_", " ")} them`) };
+          throw e;
+        }
+      }
+      case "create_invite": {
+        const channel = snowflake("channel_id");
+        if (!channel) return { error: "create_invite needs channel_id" };
+        const ch = await this.manageable(channel);
+        if (typeof ch === "string") return { error: ch };
+        if (THREAD_TYPES.has(ch.type) || ch.type === CHANNEL.CATEGORY) return { error: "invites lead to a channel, not a thread or category" };
+        const hours = args.max_age_hours ?? 24;
+        const uses = args.max_uses ?? 0;
+        if (typeof hours !== "number" || !Number.isInteger(hours) || hours < 0 || hours > 168) return { error: "max_age_hours is 0-168" };
+        if (typeof uses !== "number" || !Number.isInteger(uses) || uses < 0 || uses > 100) return { error: "max_uses is 0-100" };
+        const inv = await this.discord().createInvite(channel, { max_age: hours * 3600, max_uses: uses, unique: true }, `made by agent ${row.name}`);
+        return { result: { url: `https://discord.gg/${inv.code}`, expires_at: inv.expires_at ?? null, max_uses: uses || null } };
+      }
+      case "list_events": {
+        const status = ["", "scheduled", "live", "over", "cancelled"];
+        const events = await this.discord().scheduledEvents(this.guildId());
+        return {
+          result: {
+            events: events.map((e) => ({
+              id: e.id, name: e.name, start: e.scheduled_start_time, end: e.scheduled_end_time ?? null, status: status[e.status] ?? "unknown",
+              ...(e.channel_id ? { channel_id: e.channel_id } : {}), ...(e.entity_metadata?.location ? { location: e.entity_metadata.location } : {}),
+              ...(e.description ? { description: e.description } : {}),
+            })),
+          },
+        };
+      }
+      case "create_event":
+      case "edit_event": {
+        const editing = tool === "edit_event";
+        const id = snowflake("event_id");
+        if (editing && !id) return { error: "edit_event needs event_id" };
+        const body: Record<string, unknown> = {};
+        if (args.name !== undefined) {
+          const name = str("name")?.trim() ?? "";
+          if (!name || name.length > 100) return { error: "an event's name is 1-100 characters" };
+          body.name = name;
+        } else if (!editing) return { error: "create_event needs a name" };
+        if (args.description !== undefined) {
+          const d = str("description") ?? "";
+          if (d.length > 1000) return { error: "a description is at most 1,000 characters" };
+          body.description = d;
+        }
+        for (const [k, field] of [["start", "scheduled_start_time"], ["end", "scheduled_end_time"]] as const) {
+          if (args[k] === undefined) continue;
+          const t = isoTime(args[k]);
+          if (!t) return { error: `${k} is a time in ISO 8601 with its zone, like 2026-12-24T18:00:00Z` };
+          if (Date.parse(t) < Date.now()) return { error: `${k} is in the past` };
+          body[field] = t;
+        }
+        if (!editing && !body.scheduled_start_time) return { error: "create_event needs a start" };
+        if (body.scheduled_end_time && body.scheduled_start_time && Date.parse(body.scheduled_end_time as string) <= Date.parse(body.scheduled_start_time as string)) {
+          return { error: "an event ends after it starts" };
+        }
+        if (!editing) {
+          const channel = snowflake("channel_id");
+          const location = str("location")?.trim() ?? "";
+          if (!!channel === !!location) return { error: "an event is in a voice or stage channel (channel_id) or somewhere else (location): one of them" };
+          if (channel) {
+            const ch = await this.manageable(channel);
+            if (typeof ch === "string") return { error: ch };
+            if (ch.type !== CHANNEL.VOICE && ch.type !== CHANNEL.STAGE) return { error: "an event's channel is a voice or stage channel" };
+            Object.assign(body, { channel_id: channel, entity_type: ch.type === CHANNEL.STAGE ? 1 : 2 });
+          } else {
+            if (location.length > 100) return { error: "a location is at most 100 characters" };
+            if (!body.scheduled_end_time) return { error: "an event somewhere else needs an end" };
+            Object.assign(body, { entity_type: 3, entity_metadata: { location } });
+          }
+          body.privacy_level = 2;
+        } else if (!Object.keys(body).length) return { error: "nothing to change: give a name, description, start or end" };
+        try {
+          const e = editing
+            ? await this.discord().editEvent(this.guildId(), id!, body, `changed by agent ${row.name}`)
+            : await this.discord().createEvent(this.guildId(), body, `scheduled by agent ${row.name}`);
+          return { result: { event_id: e.id, name: e.name, start: e.scheduled_start_time, url: `https://discord.com/events/${this.guildId()}/${e.id}` } };
+        } catch (e) {
+          if (e instanceof DiscordError && e.status === 404) return { error: "there's no such event" };
+          if (e instanceof DiscordError && e.status === 403) return { error: missingPermission("schedule events") };
+          throw e;
+        }
+      }
+      case "cancel_event": {
+        const id = snowflake("event_id");
+        if (!id) return { error: "cancel_event needs event_id" };
+        try {
+          await this.discord().deleteEvent(this.guildId(), id, `cancelled by agent ${row.name}`);
+        } catch (e) {
+          if (e instanceof DiscordError && e.status === 404) return { result: { ok: true, note: "there was no such event" } };
+          if (e instanceof DiscordError && e.status === 403) return { error: missingPermission("cancel events") };
+          throw e;
+        }
+        return { result: { ok: true } };
       }
       // ---- bringing in agents (/mcp/agents) ----
       case "list_templates": {
@@ -2447,34 +2763,54 @@ export class GuildDO extends DurableObject<Env> {
   /** Why `id` can't hold agents' channels: it must be a public category of this server. */
   private async categoryProblem(id: string): Promise<string | null> {
     const cat = await this.channel(id);
-    if (!cat || cat.guild_id !== this.guildId() || cat.type !== CHANNEL.CATEGORY) return "that isn't a category of this server";
-    if (!everyoneCanView(this.guildId(), await this.everyonePerms(), { id: cat.channel_id, type: cat.type, permission_overwrites: JSON.parse(cat.overwrites) })) {
-      return "that category isn't public: agents make channels only where everyone can see them";
-    }
-    return null;
+    return !cat || cat.guild_id !== this.guildId() || cat.type !== CHANNEL.CATEGORY ? "that isn't a category of this server" : null;
   }
 
-  /**
-   * A channel, category or thread agents may change: one agents made here, still in the server, and still public (a
-   * thread: in a public channel). One an admin has made private since is theirs.
-   */
+  /** A channel, category or thread of this server, for the server tools (the bot is an administrator). */
   private async manageable(id: string): Promise<ChannelRow | string> {
-    if (!this.sql.exec("SELECT 1 FROM made_channels WHERE channel_id = ?", id).toArray().length) {
-      return "agents may change only channels and threads that agents made here, and this isn't one";
-    }
     const ch = await this.channel(id);
     if (!ch || ch.guild_id !== this.guildId()) {
       this.sql.exec("DELETE FROM made_channels WHERE channel_id = ?", id);
-      return "that channel is gone";
+      return "that isn't a channel of this server";
     }
-    if (ch.type === CHANNEL.PRIVATE_THREAD) return "that's a private thread";
-    const base = THREAD_TYPES.has(ch.type) && ch.parent_id ? await this.channel(ch.parent_id) : ch;
-    if (!base) return "that thread's channel is gone";
-    const visible = everyoneCanView(this.guildId(), await this.everyonePerms(), { id: base.channel_id, type: base.type, permission_overwrites: JSON.parse(base.overwrites) });
-    return visible ? ch : "that channel isn't public any more: someone made it private, so agents leave it alone";
+    return ch;
+  }
+
+  /**
+   * A role the server tools may change or hand out: not an agent's (the bot keeps those), not one an integration
+   * manages; @everyone only where `everyone` allows (its permissions, a channel's overwrite).
+   */
+  private roleProblem(roles: Role[], id: string, o: { everyone?: boolean } = {}): string | null {
+    const r = roles.find((x) => x.id === id);
+    if (!r) return `there's no role ${id} here`;
+    if (r.id === this.guildId() && !o.everyone) return "that's @everyone: every member has it";
+    if (r.managed) return `${r.name} is managed by an integration (a bot's own role, the booster role): it can't be changed here`;
+    if (this.sql.exec("SELECT 1 FROM agents WHERE role_id = ?", id).toArray().length) return `${r.name} is an agent's role: the bot manages it`;
+    return null;
   }
 }
 
 /** What an agent is told when the bot lacks a permission a server tool needs. */
-const missingPermission = (what: string, permission: string) =>
-  `the nest bot may not ${what} here: a server admin can give its role ${permission} (or invite it again from the dashboard, which asks for it)`;
+const missingPermission = (what: string) =>
+  `the nest bot may not ${what} here: it needs Administrator (a server admin can give its role that, or invite it again from the dashboard), and its role above any role it changes`;
+
+/**
+ * Whether an ask is a server tool's that only someone with Manage Server answers: by the tool nest names
+ * (`approval.tool`), or, from a nest that names none, the question's `Allow <tool>?`.
+ */
+function adminAsk(e: Extract<NestEvent, { type: "agent.ask" }>): boolean {
+  const named = (e.approval as { tool?: unknown } | undefined)?.tool;
+  const tool = typeof named === "string" ? named : /^Allow (\S+)\?/.exec(e.question ?? "")?.[1] ?? "";
+  const m = /discord-server_+([a-z_]+)$/.exec(tool);
+  return !!m && Object.hasOwn(ADMIN_APPROVED, m[1]!);
+}
+
+/** A time an agent gave, as Discord takes it (ISO 8601 with a zone), or null. */
+function isoTime(v: unknown): string | null {
+  if (typeof v !== "string" || !/(?:[zZ]|[+-]\d\d:?\d\d)$/.test(v.trim())) return null;
+  const ms = Date.parse(v.trim());
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+/** A colour as `#rrggbb`, as Discord's integer. */
+const colorInt = (v: unknown): number | null => (typeof v === "string" && /^#[0-9a-fA-F]{6}$/.test(v) ? parseInt(v.slice(1), 16) : null);

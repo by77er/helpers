@@ -49,8 +49,16 @@ export const state = {
   history: new Map<string, unknown[]>(),
   /** While set, Discord refuses pins (403, Missing Permissions): the bot lacks Pin Messages. */
   refusePins: false,
-  /** While set, Discord refuses making, changing and deleting channels and threads (403): the bot lacks Manage Channels. */
+  /** While set, Discord refuses every server-management write (403, Missing Permissions): the bot isn't an administrator. */
   refuseManage: false,
+  /** Each server's roles besides @everyone. */
+  roles: new Map<string, { id: string; name: string; permissions: string; color?: number; hoist?: boolean; mentionable?: boolean; managed?: boolean; position: number }[]>(),
+  /** Members by `<guild>/<user>`. */
+  members: new Map<string, { user: { id: string; username: string; global_name?: string }; nick?: string | null; roles: string[]; joined_at: string; communication_disabled_until?: string | null }>(),
+  /** Bans as `<guild>/<user>`. */
+  bans: new Set<string>(),
+  /** Scheduled events by id. */
+  events: new Map<string, any>(),
   /** Webhook execute answers to fail with before succeeding (status, code, retry_after). */
   failExecute: [] as { status: number; code?: number; retry_after?: number }[],
   gateway: [] as GatewaySocket[],
@@ -115,6 +123,7 @@ export function reset(): void {
   state.failExecute.length = 0;
   state.refusePins = false;
   state.refuseManage = false;
+  state.bans.clear();
   state.gateway.length = 0;
   state.filesRoute = true;
   state.failUploads = 0;
@@ -418,10 +427,93 @@ async function discord(method: string, url: URL, body: any, headers: Headers): P
     return state.refusePins ? json({ code: 50013, message: "Missing Permissions" }, 403) : empty();
   }
   if ((m = /^\/guilds\/(\d+)\/roles$/.exec(p))) {
-    if (method === "POST") return json({ id: next("3"), name: body.name });
-    return json([{ id: m[1], permissions: VIEW }]);
+    const roles = state.roles.get(m[1]!) ?? [];
+    if (method === "POST") {
+      const refused = body.permissions === "0" ? null : manage();
+      if (refused) return refused;
+      const r = { id: next("3"), name: body.name, permissions: body.permissions ?? VIEW, color: body.color ?? 0, hoist: !!body.hoist, mentionable: !!body.mentionable, position: roles.length + 1 };
+      state.roles.set(m[1]!, [...roles, r]);
+      return json(r);
+    }
+    return json([{ id: m[1], name: "@everyone", permissions: VIEW, position: 0 }, ...roles]);
   }
-  if (/^\/guilds\/\d+\/roles\/\d+$/.test(p) && method === "DELETE") return empty();
+  if ((m = /^\/guilds\/(\d+)\/roles\/(\d+)$/.exec(p))) {
+    const roles = state.roles.get(m[1]!) ?? [];
+    const r = roles.find((x) => x.id === m![2]);
+    if (method === "DELETE") {
+      if (r) state.roles.set(m[1]!, roles.filter((x) => x !== r));
+      return empty();
+    }
+    if (method === "PATCH") {
+      const refused = manage();
+      if (refused) return refused;
+      if (!r) return json({ code: 10011, message: "Unknown Role" }, 404);
+      Object.assign(r, body);
+      return json(r);
+    }
+  }
+  if ((m = /^\/guilds\/(\d+)\/members\/(\d+)(?:\/roles\/(\d+))?$/.exec(p))) {
+    const key = `${m[1]}/${m[2]}`;
+    const mem = state.members.get(key);
+    if (method !== "GET") {
+      const refused = manage();
+      if (refused) return refused;
+    }
+    if (!mem) return json({ code: 10007, message: "Unknown Member" }, 404);
+    if (m[3]) {
+      mem.roles = method === "PUT" ? [...new Set([...mem.roles, m[3]])] : mem.roles.filter((r) => r !== m![3]);
+      return empty();
+    }
+    if (method === "PATCH") Object.assign(mem, body);
+    if (method === "DELETE") {
+      state.members.delete(key);
+      return empty();
+    }
+    return json(mem);
+  }
+  if ((m = /^\/guilds\/(\d+)\/bans\/(\d+)$/.exec(p))) {
+    const refused = manage();
+    if (refused) return refused;
+    const key = `${m[1]}/${m[2]}`;
+    if (method === "PUT") {
+      state.bans.add(key);
+      state.members.delete(key);
+      return empty();
+    }
+    return state.bans.delete(key) ? empty() : json({ code: 10026, message: "Unknown Ban" }, 404);
+  }
+  if ((m = /^\/channels\/(\d+)\/permissions\/(\d+)$/.exec(p))) {
+    const refused = manage();
+    if (refused) return refused;
+    const c = state.channels.get(m[1]!);
+    if (!c) return json({ code: 10003, message: "Unknown Channel" }, 404);
+    const rest = (c.permission_overwrites ?? []).filter((o) => o.id !== m![2]);
+    c.permission_overwrites = method === "PUT" ? [...rest, { id: m[2]!, type: body.type, allow: body.allow, deny: body.deny }] : rest;
+    return empty();
+  }
+  if ((m = /^\/channels\/(\d+)\/messages\/(\d+)$/.exec(p)) && method === "DELETE") {
+    const refused = manage();
+    if (refused) return refused;
+    return state.messages.delete(`${m[1]}/${m[2]}`) ? empty() : json({ code: 10008, message: "Unknown Message" }, 404);
+  }
+  if ((m = /^\/channels\/(\d+)\/invites$/.exec(p)) && method === "POST") {
+    return json({ code: `inv${next("")}`, expires_at: body.max_age ? new Date(Date.now() + body.max_age * 1000).toISOString() : null });
+  }
+  if ((m = /^\/guilds\/(\d+)\/scheduled-events(?:\/(\d+))?$/.exec(p))) {
+    const e = m[2] ? state.events.get(m[2]) : undefined;
+    if (method === "GET" && !m[2]) return json([...state.events.values()].filter((x) => x.guild_id === m![1]));
+    if (method === "POST") {
+      const ev = { id: next("9"), guild_id: m[1], status: 1, ...body };
+      state.events.set(ev.id, ev);
+      return json(ev);
+    }
+    if (!e) return json({ code: 10070, message: "Unknown Guild Scheduled Event" }, 404);
+    if (method === "PATCH") return json(Object.assign(e, body));
+    if (method === "DELETE") {
+      state.events.delete(e.id);
+      return empty();
+    }
+  }
   if ((m = /^\/guilds\/(\d+)$/.exec(p))) return json({ id: m[1], name: "Test Server" });
   if ((m = /^\/guilds\/(\d+)\/channels$/.exec(p))) return json([...state.channels.values()].filter((c) => c.guild_id === m![1]));
   if (/^\/applications\/\d+\/commands$/.test(p) && method === "PUT") return json(body);
