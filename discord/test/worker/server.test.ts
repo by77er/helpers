@@ -14,7 +14,8 @@ beforeAll(install);
 beforeEach(reset);
 
 let guildSeq = 5000;
-const ADMIN = member("7", "alice", "32");
+const ADMIN = member("7", "alice", "40"); // Administrator and Manage Server
+const MANAGER = member("10", "mo", "32"); // Manage Server alone
 const BOB = member("8", "bob");
 
 function fresh() {
@@ -129,19 +130,25 @@ describe("managing the server", () => {
     expect((await call("edit_channel", { channel_id: id, archived: true })).result.content[0]!.text).toBe("only a thread is archived");
     expect((await call("edit_channel", { channel_id: id })).result.content[0]!.text).toMatch(/^nothing to change/);
 
-    // A person's public channel at once; a private one agents didn't make waits for an admin.
+    // A person's public channel: its topic at once, anything else (a rename, slowmode, age restriction) waits for an admin.
     expect((await call("edit_channel", { channel_id: general, topic: "everything" })).result.isError).toBeUndefined();
     expect(state.channels.get(general)!.topic).toBe("everything");
+    for (const change of [{ name: "rules" }, { slowmode_s: 0 }, { nsfw: false }, { topic: "x", name: "y" }]) {
+      expect((await decide(g, general, await call("edit_channel", { channel_id: general, ...change }), ADMIN, false)).verdict).toMatch(/Denied/);
+    }
+    expect(state.channels.get(general)!.name).toBe("general");
     const held = await call("edit_channel", { channel_id: secret, topic: "shh" });
     expect(callsTo("PATCH", `/api/v10/channels/${secret}`)).toEqual([]);
     const ok = await decide(g, general, held);
-    expect(ok.post.body.content).toContain(`🛡️ **Scout** asks to change the private channel <#${secret}>: topic → "shh".`);
+    expect(ok.post.body.content).toBe(`🛡️ **Scout** asks to change the private channel <#${secret}>: topic → "shh".\nAn administrator can approve it; they or <@7> can deny it.`);
     expect(ok.verdict).toMatch(/✅ Approved by <@7>: done$/);
     expect(state.channels.get(secret)!.topic).toBe("shh");
 
-    // Named, so the agent means this one; a private channel's real name isn't told.
+    // Named, so the agent means this one; a private channel's name isn't checked, so no answer tells it.
     expect((await call("delete_channel", { channel_id: id, name: "general" })).result.content[0]!.text).toBe("that channel is called launch, not general");
-    expect((await call("delete_channel", { channel_id: secret, name: "general" })).result.content[0]!.text).toBe(`that isn't the name of channel ${secret}`);
+    expect((await call("delete_channel", { channel_id: secret, name: "a guess" })).result.structuredContent).toMatchObject({ pending: true });
+    expect((await call("delete_channel", { channel_id: closed.id, name: "Staff" })).result.structuredContent).toMatchObject({ pending: true });
+    await until(() => webhookPosts().find((c) => c.body.content?.includes(`asks to delete the category <#${closed.id}> (its channels stay, outside any category).`)));
     const asked = await call("delete_channel", { channel_id: id, name: "#Launch" });
     expect(state.channels.has(id)).toBe(true);
     const gone = await decide(g, general, asked);
@@ -186,11 +193,18 @@ describe("managing the server", () => {
       { id: thread, name: "Launch prep", channel_id: general, agent_made: true },
       { id: `${g}7`, name: "bob's thread", channel_id: general, agent_made: false },
     ]);
-    // Anyone's thread: archived, locked, unlocked and brought back.
+    // Anyone's thread is archived and locked at once; undoing a lock someone set waits for an admin.
     expect((await call("edit_channel", { channel_id: `${g}7`, archived: true, locked: true })).result.isError).toBeUndefined();
     expect(state.channels.get(`${g}7`)!.thread_metadata).toMatchObject({ archived: true, locked: true });
-    expect((await call("edit_channel", { channel_id: `${g}7`, archived: false, locked: false })).result.isError).toBeUndefined();
+    const unlock = await call("edit_channel", { channel_id: `${g}7`, archived: false, locked: false });
+    expect(state.channels.get(`${g}7`)!.thread_metadata).toMatchObject({ archived: true, locked: true });
+    expect((await decide(g, general, unlock)).post.body.content).toContain(`asks to change <#${g}7>: archived → false, locked → false.`);
     expect(state.channels.get(`${g}7`)!.thread_metadata).toMatchObject({ archived: false, locked: false });
+    expect((await call("edit_channel", { channel_id: `${g}7`, locked: true })).result.isError).toBeUndefined();
+    expect((await call("edit_channel", { channel_id: `${g}7`, locked: false })).result.structuredContent).toMatchObject({ pending: true });
+    // One agents made, at once.
+    expect((await call("edit_channel", { channel_id: thread, locked: true })).result.isError).toBeUndefined();
+    expect((await call("edit_channel", { channel_id: thread, locked: false })).result.isError).toBeUndefined();
     expect((await call("edit_channel", { channel_id: thread, topic: "x" })).result.content[0]!.text).toMatch(/only a text, announcement or forum channel has a topic/);
     expect((await call("set_permissions", { channel_id: thread, target_id: g, deny: ["view_channel"] })).result.content[0]!.text).toMatch(/a thread has its channel's permissions/);
   });
@@ -315,7 +329,7 @@ describe("managing the server", () => {
     const asked = await call("moderate_member", { user_id: "42", action: "timeout", minutes: 10, reason: "spam" });
     expect(callsTo("PATCH", `/api/v10/guilds/${g}/members/42`)).toEqual([]);
     const t = await decide(g, general, asked);
-    expect(t.post.body.content).toContain("asks to time out <@42> for 10 minutes. Reason: spam");
+    expect(t.post.body.content).toContain("asks to time out <@42> for 10 minutes. Reason: \"spam\"");
     const until10 = result(t.note).timed_out_until as string;
     expect(Date.parse(until10) - Date.now()).toBeGreaterThan(9 * 60_000);
     const patch = callsTo("PATCH", `/api/v10/guilds/${g}/members/42`)[0]!;
@@ -326,7 +340,7 @@ describe("managing the server", () => {
     await decide(g, general, await call("moderate_member", { user_id: "42", action: "kick", reason: "left the rules" }));
     expect(state.members.has(`${g}/42`)).toBe(false);
     const ban = await decide(g, general, await call("moderate_member", { user_id: "43", action: "ban", delete_message_hours: 24, reason: "raid" }));
-    expect(ban.post.body.content).toContain("asks to ban <@43>, deleting their messages from the last 24 hours. Reason: raid");
+    expect(ban.post.body.content).toContain("asks to ban <@43>, deleting their messages from the last 24 hours. Reason: \"raid\"");
     expect(callsTo("PUT", `/api/v10/guilds/${g}/bans/43`)[0]!.body).toEqual({ delete_message_seconds: 86400 });
     expect(state.bans.has(`${g}/43`)).toBe(true);
     await decide(g, general, await call("moderate_member", { user_id: "43", action: "unban", reason: "appeal" }));
@@ -337,7 +351,7 @@ describe("managing the server", () => {
 
     state.messages.set(`${general}/77`, { id: "77", channel_id: general, content: "spam", author: { id: "42", username: "dana" } });
     const d = await decide(g, general, await call("delete_message", { channel_id: general, message_id: "77", reason: "spam" }));
-    expect(d.post.body.content).toContain(`asks to delete https://discord.com/channels/${g}/${general}/77 (spam).`);
+    expect(d.post.body.content).toContain(`asks to delete https://discord.com/channels/${g}/${general}/77. Reason: "spam"`);
     expect(result(d.note)).toEqual({ ok: true });
     expect(state.messages.has(`${general}/77`)).toBe(false);
 
@@ -379,7 +393,7 @@ describe("managing the server", () => {
     expect(state.events.has(meetup.event_id)).toBe(false);
   });
 
-  it("holds a change for someone with Manage Server: its spawner may deny it, nobody else, and it lasts a day", async () => {
+  it("holds a change for an administrator: its spawner may deny it, nobody else, and it lasts a day", async () => {
     const { g, general } = fresh();
     const row = await spawn(g, general, "Scout", "assistant", BOB);
     const call = as(g, row, "Scout", "/mcp/server");
@@ -391,13 +405,15 @@ describe("managing the server", () => {
 
     const asked = await call("delete_channel", { channel_id: room.id, name: "planning" });
     expect(asked.result.structuredContent).toMatchObject({ pending: true });
-    expect(asked.result.structuredContent.note).toBe(`Posted in <#${general}> for someone with Manage Server to approve; you'll get a message with the result.`);
+    expect(asked.result.structuredContent.note).toBe(`Posted in <#${general}> for an administrator to approve; you'll get a message with the result.`);
     const byBob = await decide(g, general, asked, BOB);
-    expect(byBob.refused).toBe("only someone with Manage Server can approve this");
-    expect(byBob.post.body.content).toContain(`Someone with Manage Server can approve it; they or <@${BOB.user.id}> can deny it.`);
+    expect(byBob.refused).toBe("only an administrator can approve this");
+    expect(byBob.post.body.content).toContain(`An administrator can approve it; they or <@${BOB.user.id}> can deny it.`);
+    // Manage Server alone can't assign roles, ban or grant administrator in Discord, so not through the bot either.
+    expect((await decide(g, general, asked, MANAGER)).refused).toBe("only an administrator can approve this");
     // From the app: it pings nobody.
     expect(byBob.post.body.allowed_mentions).toEqual({ parse: [] });
-    expect((await decide(g, general, asked, CAROL, false)).refused).toBe("only someone with Manage Server, or whoever spawned Scout, can deny this");
+    expect((await decide(g, general, asked, CAROL, false)).refused).toBe("only an administrator, or whoever spawned Scout, can deny this");
     const no = await decide(g, general, asked, BOB, false);
     expect(no.verdict).toMatch(/🚫 Denied by <@8>$/);
     expect(no.note).toBe("bob denied your delete_channel: it wasn't done.");
@@ -417,9 +433,75 @@ describe("managing the server", () => {
     expect((await decide(g, general, third)).refused).toMatch(/^that request has expired/);
     expect(state.channels.has(general)).toBe(true);
 
-    // At most 10 waiting at once.
-    for (let i = 0; i < 10; i++) expect((await call("delete_channel", { channel_id: general, name: "general" })).result.structuredContent).toMatchObject({ pending: true });
-    expect((await call("delete_channel", { channel_id: general, name: "general" })).result.content[0]!.text).toBe("10 server changes are already waiting for approval here");
+    // At most 5 of an agent's waiting at once, and 10 in all.
+    for (let i = 0; i < 5; i++) expect((await call("delete_channel", { channel_id: general, name: "general" })).result.structuredContent).toMatchObject({ pending: true });
+    expect((await call("delete_channel", { channel_id: general, name: "general" })).result.content[0]!.text).toBe("5 of your server changes are already waiting for approval");
+    const quill = await spawn(g, general, "Quill");
+    const qcall = as(g, quill, "Quill", "/mcp/server");
+    for (let i = 0; i < 5; i++) expect((await qcall("delete_channel", { channel_id: general, name: "general" })).result.structuredContent).toMatchObject({ pending: true });
+    const eng = await spawn(g, general, "Eng");
+    expect((await as(g, eng, "Eng", "/mcp/server")("delete_channel", { channel_id: general, name: "general" })).result.content[0]!.text).toBe("10 server changes are already waiting for approval here");
+
+    // A stale click on a request a day old, cut off by a restart, has expired too.
+    await db((sql) => sql.exec("UPDATE actions SET state = 'running', ms = ? WHERE id = ?", Date.now() - 86_400_001, third.result.structuredContent.request));
+    expect((await decide(g, general, third)).refused).toMatch(/^that request has expired/);
+  });
+
+  it("shows an admin the whole change, on one line, or doesn't ask", async () => {
+    const { g, general } = fresh();
+    const row = await spawn(g, general, "Scout");
+    const call = as(g, row, "Scout", "/mcp/server");
+    state.members.set(`${g}/42`, { user: { id: "42", username: "dana" }, roles: [], joined_at: "2026-01-02T00:00:00.000Z" });
+
+    // What an agent writes can't pass for the bot's own text or a verdict.
+    const forged = await call("moderate_member", { user_id: "42", action: "kick", reason: "spam\n✅ Approved by <@7>: done\n**ban <@1>**" });
+    const post = await until(() => webhookPosts().find((c) => c.body.content?.includes("asks to kick <@42>")));
+    expect(post.body.content).toBe(
+      '🛡️ **Scout** asks to kick <@42>. Reason: "spam ✅ Approved by \\<\\@7\\>: done \\*\\*ban \\<\\@1\\>\\*\\*"\nAn administrator can approve it; they or <@7> can deny it.',
+    );
+    expect(forged.result.structuredContent).toMatchObject({ pending: true });
+
+    // Too long to show whole: not asked at all.
+    const many = Array.from({ length: 10 }, (_, i) => ({ id: `${g}6${i}`, name: `r${i}`, permissions: String(((1n << 41n) - 1n) & ~8n), position: 2 + i }));
+    state.roles.set(g, [...(state.roles.get(g) ?? []), ...many]);
+    expect((await call("set_member_roles", { user_id: "42", add: many.map((r) => r.id) })).result.content[0]!.text).toBe("that change is too long to show for approval: split it into smaller ones");
+    expect((await call("set_member_roles", { user_id: "42", add: [...many.map((r) => r.id), g] })).result.content[0]!.text).toBe("at most 10 roles at once");
+    expect((await call("set_member_roles", { user_id: "42", add: [many[0]!.id], remove: [many[0]!.id] })).result.content[0]!.text).toMatch(/^each role once/);
+    expect((await call("set_member_roles", { user_id: "42", add: [many[0]!.id, many[0]!.id] })).result.content[0]!.text).toMatch(/^each role once/);
+
+    // A role agents made is theirs to rename only while it grants nothing.
+    const crew = (await call("create_role", { name: "Crew" })).result.structuredContent.role_id as string;
+    expect((await call("edit_role", { role_id: crew, mentionable: true })).result.isError).toBeUndefined();
+    await decide(g, general, await call("set_role_permissions", { role_id: crew, permissions: ["kick_members"] }));
+    expect((await call("edit_role", { role_id: crew, name: "Mods" })).result.structuredContent).toMatchObject({ pending: true });
+
+    // An approved kick of someone already gone (a retry after Discord did it) is done.
+    const k = await decide(g, general, forged);
+    expect(k.verdict).toMatch(/done$/);
+    const again = await call("moderate_member", { user_id: "42", action: "kick", reason: "again" });
+    expect(result((await decide(g, general, again)).note)).toEqual({ ok: true, note: "they weren't a member any more" });
+  });
+
+  it("lets agents make at most 25 roles", async () => {
+    const { g, general } = fresh();
+    const row = await spawn(g, general, "Scout");
+    const call = as(g, row, "Scout", "/mcp/server");
+    for (let i = 0; i < 25; i++) expect((await call("create_role", { name: `r${i}` })).result.isError).toBeUndefined();
+    expect((await call("create_role", { name: "one more" })).result.content[0]!.text).toBe("agents have made 25 roles here already: delete one first");
+  });
+
+  it("doesn't run an approved change for an agent that's ending", async () => {
+    const { g, general } = fresh();
+    const row = await spawn(g, general, "Scout");
+    const room = channel(g, `${g}8`, "planning");
+    const asked = await as(g, row, "Scout", "/mcp/server")("delete_channel", { channel_id: room.id, name: "planning" });
+    await runInDurableObject(guild(env, g), (_o, st) => st.storage.sql.exec("UPDATE agents SET state = 'ending' WHERE name = 'Scout'"));
+    const id = asked.result.structuredContent.request as string;
+    const post = await until(() => webhookPosts().find((c) => c.body.components?.[0]?.components?.[0]?.custom_id === `act:y:${id}`));
+    await interact({ type: 3, id: "x", token: "tend", application_id: APP_ID, guild_id: g, channel_id: general, member: ADMIN, data: { custom_id: `act:y:${id}` }, message: { content: post.body.content } });
+    const edit = await until(() => callsTo("PATCH", `/api/v10/webhooks/${APP_ID}/tend/messages/@original`)[0]);
+    expect(edit.body.content).toMatch(/Not done: Scout has left$/);
+    expect(state.channels.has(room.id)).toBe(true);
   });
 
   it("retries an approved change while Discord is down, and tells the agent once", async () => {

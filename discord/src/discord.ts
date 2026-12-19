@@ -104,7 +104,7 @@ export const PERMISSION_BITS: Record<string, number> = {
   manage_roles: 28, manage_webhooks: 29, manage_guild_expressions: 30, use_application_commands: 31, request_to_speak: 32,
   manage_events: 33, manage_threads: 34, create_public_threads: 35, create_private_threads: 36, use_external_stickers: 37,
   send_messages_in_threads: 38, use_embedded_activities: 39, moderate_members: 40, view_creator_monetization_analytics: 41, use_soundboard: 42, create_guild_expressions: 43,
-  create_events: 44, use_external_sounds: 45, send_voice_messages: 46, send_polls: 49, use_external_apps: 50, pin_messages: 51,
+  create_events: 44, use_external_sounds: 45, send_voice_messages: 46, set_voice_channel_status: 48, send_polls: 49, use_external_apps: 50, pin_messages: 51,
   bypass_slowmode: 52,
 };
 
