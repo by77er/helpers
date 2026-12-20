@@ -14,6 +14,10 @@ const MAX_WAITING_CODES = 5;
 export const MAX_TELEGRAM_GROUPS = 20;
 /** How long a used code is kept after it expires, so Telegram sending its update again still finds it. */
 const USED_CODE_KEPT_MS = 24 * 60 * 60 * 1000;
+/** How long a link the bot's leaving ended can still be carried to the supergroup the group became. */
+const GONE_KEPT_MS = 10 * 60 * 1000;
+/** How long a migration is remembered, for servers that haven't followed it. */
+const MOVES_KEPT_MS = 30 * 24 * 60 * 60 * 1000;
 
 export class DirectoryDO extends DurableObject<Env> {
   private readonly sql: SqlStorage;
@@ -26,11 +30,17 @@ export class DirectoryDO extends DurableObject<Env> {
     // A code is used by the first chat that sends it (`chat`), and by no other; that chat may send it again.
     this.sql.exec("CREATE TABLE IF NOT EXISTS tg_codes (code TEXT PRIMARY KEY, guild TEXT NOT NULL, expires_ms INTEGER NOT NULL, chat TEXT)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS tg_chats (chat TEXT PRIMARY KEY, guild TEXT NOT NULL, linked_ms INTEGER NOT NULL)");
+    // Basic groups that became supergroups (old id → new), so a server still listing the old id follows it; and links
+    // just ended by the bot leaving, so a migration Telegram tells of after that (it may) keeps the link.
+    this.sql.exec("CREATE TABLE IF NOT EXISTS tg_moves (from_chat TEXT PRIMARY KEY, to_chat TEXT NOT NULL, ms INTEGER NOT NULL)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS tg_gone (chat TEXT PRIMARY KEY, guild TEXT NOT NULL, ms INTEGER NOT NULL)");
   }
 
   /** A new code that links a Telegram group to `guild`, for an hour. A server has at most 5 waiting. */
   telegramCode(guild: string, now = Date.now()): { code: string; expires_ms: number } | { error: string } {
     this.sql.exec("DELETE FROM tg_codes WHERE (chat IS NULL AND expires_ms < ?) OR expires_ms < ?", now, now - USED_CODE_KEPT_MS);
+    this.sql.exec("DELETE FROM tg_gone WHERE ms < ?", now - GONE_KEPT_MS);
+    this.sql.exec("DELETE FROM tg_moves WHERE ms < ?", now - MOVES_KEPT_MS);
     const waiting = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM tg_codes WHERE guild = ? AND chat IS NULL", guild).one().n;
     if (waiting >= MAX_WAITING_CODES) return { error: `${MAX_WAITING_CODES} link codes are already waiting to be used; one expires within the hour` };
     // 10 characters of 32 (no 0/O, 1/I): 50 bits, guessable only by sending it to the bot in a group.
@@ -45,12 +55,16 @@ export class DirectoryDO extends DurableObject<Env> {
    * Link `chat` by `code`: the code's server, and the server the chat was linked to before (null if none). Refused: a code
    * that's unknown, expired unused, or used by another chat (`unknown`); a move from another server, unless `mayMove`
    * (an admin sent it); a server with its fill of groups. The same chat sending its code again (Telegram retrying the
-   * update) links it again, even once the hour is up.
+   * update) links it again, even once the hour is up, while the group is still linked to the code's server: not once
+   * it was unlinked.
    */
   redeemTelegram(code: string, chat: string, mayMove: boolean, now = Date.now()): { guild: string; previous: string | null } | { error: "unknown" | "move" | "full" } {
     const row = this.sql.exec<{ guild: string; expires_ms: number; chat: string | null }>("SELECT guild, expires_ms, chat FROM tg_codes WHERE code = ?", code).toArray()[0];
-    if (!row || (row.chat === null ? row.expires_ms < now : row.chat !== chat)) return { error: "unknown" };
+    if (!row) return { error: "unknown" };
     const previous = this.telegramGuild(chat);
+    const fresh = row.expires_ms >= now && (row.chat === null || row.chat === chat);
+    const retried = row.chat === chat && previous === row.guild;
+    if (!fresh && !retried) return { error: "unknown" };
     if (previous !== null && previous !== row.guild && !mayMove) return { error: "move" };
     const linked = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM tg_chats WHERE guild = ? AND chat != ?", row.guild, chat).one().n;
     if (linked >= MAX_TELEGRAM_GROUPS) return { error: "full" };
@@ -72,16 +86,39 @@ export class DirectoryDO extends DurableObject<Env> {
     const g = this.telegramGuild(chat);
     if (g === null || (guild !== undefined && g !== guild)) return null;
     this.sql.exec("DELETE FROM tg_chats WHERE chat = ?", chat);
+    this.sql.exec("INSERT OR REPLACE INTO tg_gone (chat, guild, ms) VALUES (?, ?, ?)", chat, g, Date.now());
     return g;
   }
 
-  /** A group became a supergroup, with a new id: its link moves with it. The server, or null (also when told again). */
-  telegramMigrated(from: string, to: string): string | null {
-    const g = this.telegramGuild(from);
+  /**
+   * A group became a supergroup, with a new id: its link moves with it, also one the bot's leaving the old group just
+   * ended. The server, or null. Told again, the same server.
+   */
+  telegramMigrated(from: string, to: string, now = Date.now()): string | null {
+    this.sql.exec("INSERT OR REPLACE INTO tg_moves (from_chat, to_chat, ms) VALUES (?, ?, ?)", from, to, now);
+    const g = this.telegramGuild(from) ?? this.sql.exec<{ guild: string }>("SELECT guild FROM tg_gone WHERE chat = ? AND ms >= ?", from, now - GONE_KEPT_MS).toArray()[0]?.guild ?? null;
     if (g === null) return this.telegramGuild(to);
     this.sql.exec("DELETE FROM tg_chats WHERE chat = ?", from);
-    this.sql.exec("INSERT INTO tg_chats (chat, guild, linked_ms) VALUES (?, ?, ?) ON CONFLICT (chat) DO UPDATE SET guild = excluded.guild", to, g, Date.now());
-    return g;
+    this.sql.exec("DELETE FROM tg_gone WHERE chat = ?", from);
+    // A supergroup linked already (its own code) keeps its link.
+    this.sql.exec("INSERT INTO tg_chats (chat, guild, linked_ms) VALUES (?, ?, ?) ON CONFLICT (chat) DO NOTHING", to, g, now);
+    return this.telegramGuild(to);
+  }
+
+  /**
+   * What a server should list: the groups linked to it, and, of the groups it lists (`local`) that aren't, those that
+   * became a supergroup now linked to it (old id → new).
+   */
+  telegramReconcile(guild: string, local: string[]): { linked: string[]; moved: { from: string; to: string }[] } {
+    const linked = this.sql.exec<{ chat: string }>("SELECT chat FROM tg_chats WHERE guild = ?", guild).toArray().map((r) => r.chat);
+    const mine = new Set(linked);
+    const moved: { from: string; to: string }[] = [];
+    for (const chat of local) {
+      if (mine.has(chat)) continue;
+      const to = this.sql.exec<{ to_chat: string }>("SELECT to_chat FROM tg_moves WHERE from_chat = ?", chat).toArray()[0]?.to_chat;
+      if (to && mine.has(to)) moved.push({ from: chat, to });
+    }
+    return { linked, moved };
   }
 
   record(agent: string, guild: string | null): void {

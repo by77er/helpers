@@ -109,6 +109,12 @@ describe("what you can see", () => {
     expect((await get(`/api/guilds/${away}`, cookie)).status).toBe(409);
   });
 
+  it("gives the Telegram pins connection's URL when the bot has a Telegram bot", async () => {
+    const { g, user, code } = await world();
+    const view = (await (await get(`/api/guilds/${g}`, await signIn(code, user))).json()) as { telegram_url: string | null };
+    expect(view.telegram_url).toBe(`${BOT}/mcp/telegram`);
+  });
+
   it("notices within minutes that you lost Manage Server", async () => {
     const { g, user, code } = await world();
     const cookie = await signIn(code, user);

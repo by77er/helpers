@@ -51,6 +51,7 @@ export interface TgMessage {
   caption?: string;
   pinned_message?: TgMessage;
   migrate_to_chat_id?: number;
+  migrate_from_chat_id?: number;
   new_chat_title?: string;
   photo?: unknown[];
   video?: unknown;
@@ -107,7 +108,9 @@ const GROUPS = new Set(["group", "supergroup"]);
 
 /** A person's name as Telegram shows it, with their @username. */
 export function nameOf(u: TgUser | undefined, chat?: TgChat): string | null {
-  if (!u) return chat?.title ?? null;
+  // Posted as a chat (an anonymous admin, as the group; a linked channel): `from` is Telegram's stand-in bot.
+  if (chat) return chat.title ?? chat.username ?? null;
+  if (!u) return null;
   const name = [u.first_name, u.last_name].filter(Boolean).join(" ") || "someone";
   return u.username ? `${name} (@${u.username})` : name;
 }
@@ -178,7 +181,9 @@ export function interpret(u: TgUpdate, bot: string): Event | null {
     return /^\/(start|help|link)(@\w+)?(\s|$)/i.test(m.text ?? "") ? { kind: "start", chat_id: String(chat.id) } : null;
   }
   if (!GROUPS.has(chat.type)) return null;
+  // Telegram tells of a migration in both chats: the old group (migrate_to) and the new supergroup (migrate_from).
   if (m.migrate_to_chat_id !== undefined) return { kind: "migrated", from: String(chat.id), to: String(m.migrate_to_chat_id) };
+  if (m.migrate_from_chat_id !== undefined) return { kind: "migrated", from: String(m.migrate_from_chat_id), to: String(chat.id) };
   if (m.pinned_message) return { kind: "pin", chat: faceOf(chat), pin: pinOf(m.pinned_message, m) };
   if (m.new_chat_title !== undefined) return { kind: "title", chat: faceOf(chat) };
   const cmd = /^\/link(?:@(\w+))?(?:\s+(\S+))?\s*$/i.exec(m.text ?? "");

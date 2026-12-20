@@ -155,6 +155,7 @@ Agents can keep up with what people pin in Telegram group chats: plans, events, 
   - An agent with it gives a code (`telegram_link_code`). Someone in the Telegram group adds the bot to it and sends `/link@<bot> <code>` there.
   - The bot answers in the group that its pins are now shared with a Discord server's agents.
   - A code works for one group, for an hour. A server has at most 5 waiting, and at most 20 groups linked.
+  - The bot names whoever sent the code, or the group itself when an admin posts anonymously.
   - **Moving a group** linked to another server takes a group admin: someone Telegram names as its creator or an administrator, or an admin posting as the group. The server it leaves isn't told; its agents stop seeing the group.
   - Removing the bot from the group unlinks it, and deletes its pins.
 - **What it keeps:**
@@ -163,16 +164,16 @@ Agents can keep up with what people pin in Telegram group chats: plans, events, 
   - Its author, who pinned it and when, and a link to the message where the group has one.
   - The newest 200 pins per group. Nothing is kept from a group that isn't linked.
 - **The agents' tools:**
-  - `telegram_pins` gives the pins, oldest first. Passing the last answer's `next_after` as `after` gives only the new ones, which suits a repeating timer: "every morning, post what's new in the Telegram pins to #plans, and make Discord events for dated plans".
+  - `telegram_pins` gives the pins, oldest first. Passing the last answer's `next_after` as `after` gives only the new ones, which suits a repeating timer: "every morning, post what's new in the Telegram pins to #plans, and make Discord events for dated plans". If more than 200 pins arrived in one group since the cursor, the oldest of them were let go, and the answer says `missed`.
   - `telegram_chats` lists the linked groups.
-  - Both first ask Telegram for each group's current pin, at most once a minute. A pin made before the bot joined, or while its updates were failing, shows that way (as `found_pinned_at`). Telegram gives only the newest pinned message, so of several pins made in such a gap, only that one shows.
+  - Both first ask Telegram for each group's current pin, at most once a minute. A pin made before the bot joined, or while its updates were failing, shows that way (as `found_pinned_at`). Telegram gives only one pinned message per group, the most recently *sent* of those pinned, so of several pins made in such a gap only that one shows, and an older message pinned again then doesn't.
 - **How it's built:**
   - Telegram posts updates to `POST /hooks/telegram`, with a secret derived from the bot's token. Setup registers it (`setWebhook`, for `message` and `my_chat_member` updates).
-  - DirectoryDO holds the codes, and which server each group is linked to. That link decides:
-    - a server still listing a group linked elsewhere drops it on its next refresh;
-    - the server a group is linked to takes a pin for it even if a failed step never told it of the link.
-  - Telegram sends an update again until it's answered, so each step can be repeated: a link retried after its code's hour still links, and a migration told twice moves once.
-  - Pins are in the server's GuildDO, known by the chat they were made in. When a basic group becomes a supergroup, Telegram numbers its messages afresh: the group keeps its link and pins, but the old pins lose their links. A migration the bot missed is found when Telegram refuses the old id.
+  - DirectoryDO holds the codes, which server each group is linked to, and which groups became supergroups. That link decides: every read of the agents' tools first makes the server's list the directory's, before and after asking Telegram. A group linked elsewhere is dropped, one that became a supergroup is followed with its pins, and one the server was never told of (a failed step) is listed. A pin is also taken by the server the directory names, even one never told of the link.
+  - Telegram sends an update again until it's answered, so each step can be repeated:
+    - a link retried after its code's hour still links, while the group is still linked to that server;
+    - a migration told twice moves once.
+  - Pins are in the server's GuildDO, known by the chat they were made in. When a basic group becomes a supergroup, Telegram numbers its messages afresh: the group keeps its link and pins, but the old pins lose their links. The bot learns of the migration three ways: the old group's message, the new supergroup's, or Telegram refusing the old id. A link that the bot's leaving the old group ended within the previous 10 minutes still moves to the supergroup.
 - **Turning it off:** delete the bot in @BotFather, which stops its updates and its token. Removing the GitHub secret alone leaves the Worker's copy (`npx wrangler secret delete TELEGRAM_BOT_TOKEN`).
 
 ## Prebuilt agents

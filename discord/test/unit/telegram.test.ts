@@ -15,6 +15,11 @@ describe("interpret", () => {
     });
   });
 
+  it("names a pin made as a chat by the chat, not Telegram's stand-in bot", () => {
+    const ev = interpret(msg({ from: { id: 1087968824, first_name: "Group", username: "GroupAnonymousBot" }, sender_chat: chat, pinned_message: { message_id: 3, date: 50, chat, sender_chat: chat, text: "x" } }), "b");
+    expect(ev).toMatchObject({ pin: { pinned_by: "Trip", author: "Trip" } });
+  });
+
   it("takes /link only when it's addressed to this bot, or to no bot", () => {
     expect(interpret(msg({ text: "/link@Pins_Bot abc123" }), "pins_bot")).toMatchObject({ kind: "link", code: "ABC123", by: "Ana Li (@ana)" });
     expect(interpret(msg({ text: "/link abc123" }), "pins_bot")).toMatchObject({ kind: "link", code: "ABC123" });
@@ -32,6 +37,9 @@ describe("interpret", () => {
     expect(interpret(member("administrator") as any, "b")).toEqual({ kind: "added", chat_id: "-1001" });
     expect(interpret(member("member", "channel") as any, "b")).toBeNull();
     expect(interpret(msg({ migrate_to_chat_id: -1002 }), "b")).toEqual({ kind: "migrated", from: "-1001", to: "-1002" });
+    expect(interpret(msg({ migrate_from_chat_id: -5 }), "b")).toEqual({ kind: "migrated", from: "-5", to: "-1001" });
+    expect(interpret(member("member", "group") as any, "b")).toEqual({ kind: "added", chat_id: "-1001" });
+    expect(interpret({ ...member("administrator"), my_chat_member: { ...member("administrator").my_chat_member, old_chat_member: { status: "member" } } } as any, "b")).toBeNull();
     expect(interpret(msg({ new_chat_title: "Trip 2" }), "b")).toMatchObject({ kind: "title" });
     expect(interpret(msg({ text: "hello" }), "b")).toBeNull();
     expect(interpret({ update_id: 1, message: { message_id: 1, date: 1, chat: { id: 5, type: "private" }, text: "/start" } }, "b")).toEqual({ kind: "start", chat_id: "5" });

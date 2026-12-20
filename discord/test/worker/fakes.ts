@@ -52,6 +52,10 @@ export const state = {
     migrated: new Map<string, string>(),
     /** Each group's admins, by `<chat>/<user>`. */
     admins: new Set<string>(),
+    /** While set, getChatMember fails (Telegram down). */
+    failMember: false,
+    /** Each group's creator, by `<chat>/<user>`. */
+    creators: new Set<string>(),
     /** Runs as getChat is asked, before it answers (to move things meanwhile). */
     onGetChat: null as ((chat: string) => Promise<void>) | null,
   },
@@ -149,6 +153,8 @@ export function reset(): void {
   state.telegram.refuse.clear();
   state.telegram.migrated.clear();
   state.telegram.admins.clear();
+  state.telegram.creators.clear();
+  state.telegram.failMember = false;
   state.telegram.onGetChat = null;
   state.failCreates = 0;
   state.refuseCreates = null;
@@ -632,8 +638,11 @@ async function telegram(url: URL, body: any): Promise<Response> {
       const c = t.chats.get(id);
       return c ? ok(c) : fail(400, "Bad Request: chat not found");
     }
-    case "getChatMember":
-      return ok({ status: t.admins.has(`${body.chat_id}/${body.user_id}`) ? "administrator" : "member", user: { id: body.user_id } });
+    case "getChatMember": {
+      if (t.failMember) return fail(502, "Bad Gateway");
+      const k = `${body.chat_id}/${body.user_id}`;
+      return ok({ status: t.creators.has(k) ? "creator" : t.admins.has(k) ? "administrator" : "member", user: { id: body.user_id } });
+    }
     case "sendMessage":
       t.sent.push({ chat_id: String(body.chat_id), text: body.text, reply_parameters: body.reply_parameters });
       return ok({ message_id: 1, date: 1, chat: { id: Number(body.chat_id), type: "supergroup" } });
