@@ -48,6 +48,12 @@ export const state = {
     webhook: null as { url: string; secret_token: string; allowed_updates: string[] } | null,
     /** Chats Telegram answers 403 for: the bot was removed while nobody told it. */
     refuse: new Set<string>(),
+    /** Basic groups that became supergroups: getChat on the old id answers 400, naming the new one. */
+    migrated: new Map<string, string>(),
+    /** Each group's admins, by `<chat>/<user>`. */
+    admins: new Set<string>(),
+    /** Runs as getChat is asked, before it answers (to move things meanwhile). */
+    onGetChat: null as ((chat: string) => Promise<void>) | null,
   },
   agents: new Map<string, { agent: string; owner: string; client: string; labels: Record<string, string>; template: string; sandbox?: string; ended?: boolean; created_ms?: number }>(),
   /** nest's sandboxes: `ended` once destroyed (an end with `destroy_sandbox`, or a DELETE). */
@@ -141,6 +147,9 @@ export function reset(): void {
   state.telegram.chats.clear();
   state.telegram.sent.length = 0;
   state.telegram.refuse.clear();
+  state.telegram.migrated.clear();
+  state.telegram.admins.clear();
+  state.telegram.onGetChat = null;
   state.failCreates = 0;
   state.refuseCreates = null;
   state.refuseCapabilities = false;
@@ -603,9 +612,9 @@ async function bodyOf(req: Request, url: URL): Promise<any> {
 }
 
 /** Telegram's Bot API: the methods the bot uses, for the token the tests configure. */
-function telegram(url: URL, body: any): Response {
+async function telegram(url: URL, body: any): Promise<Response> {
   const ok = (result: unknown) => Response.json({ ok: true, result });
-  const fail = (status: number, description: string) => Response.json({ ok: false, error_code: status, description }, { status });
+  const fail = (status: number, description: string, parameters?: unknown) => Response.json({ ok: false, error_code: status, description, ...(parameters ? { parameters } : {}) }, { status });
   const m = /^\/bot([^/]+)\/(\w+)$/.exec(url.pathname);
   if (!m || m[1] !== env.TELEGRAM_BOT_TOKEN) return fail(401, "Unauthorized");
   const t = state.telegram;
@@ -617,10 +626,14 @@ function telegram(url: URL, body: any): Response {
       return ok(true);
     case "getChat": {
       const id = String(body.chat_id);
+      await t.onGetChat?.(id);
+      if (t.migrated.has(id)) return fail(400, "Bad Request: group chat was upgraded to a supergroup chat", { migrate_to_chat_id: Number(t.migrated.get(id)) });
       if (t.refuse.has(id)) return fail(403, "Forbidden: bot was kicked from the supergroup chat");
       const c = t.chats.get(id);
       return c ? ok(c) : fail(400, "Bad Request: chat not found");
     }
+    case "getChatMember":
+      return ok({ status: t.admins.has(`${body.chat_id}/${body.user_id}`) ? "administrator" : "member", user: { id: body.user_id } });
     case "sendMessage":
       t.sent.push({ chat_id: String(body.chat_id), text: body.text, reply_parameters: body.reply_parameters });
       return ok({ message_id: 1, date: 1, chat: { id: Number(body.chat_id), type: "supergroup" } });

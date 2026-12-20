@@ -24,7 +24,8 @@ import { handleInteractions } from "./interactions";
 import { handleMcp, isMcpPath } from "./mcp";
 import { clientIdOf, NestError, nestFrom } from "./nest";
 import { routable, verifySignature } from "./nest-webhook";
-import { botUsername, faceOf, interpret, pinOf, type TgUpdate, telegramFrom, webhookSecret } from "./telegram";
+import { MAX_TELEGRAM_GROUPS } from "./directory";
+import { botUsername, faceOf, interpret, isAdmin, pinOf, type TgUpdate, telegramFrom, webhookSecret } from "./telegram";
 
 export { DirectoryDO } from "./directory";
 export { GatewayDO } from "./gateway";
@@ -116,9 +117,20 @@ async function telegramHook(request: Request, env: Env): Promise<Response> {
       break;
     }
     case "link": {
-      const r = await dir.redeemTelegram(ev.code, ev.chat.id);
-      if (!r) {
-        await say(ev.chat.id, "That code isn't one I know, has expired, or was used in another group. Ask an agent on your Discord server for a new one.", ev.message_id);
+      // Moving a group linked to another server is a group admin's call; a first link is anyone's who could add the bot,
+      // and the bot says so in the group.
+      let mayMove = ev.anonymous_admin;
+      if (!mayMove && ev.from_id !== null && (await dir.telegramGuild(ev.chat.id)) !== null) {
+        mayMove = isAdmin((await tg.getChatMember(ev.chat.id, ev.from_id).catch(() => ({ status: "" }))).status);
+      }
+      const r = await dir.redeemTelegram(ev.code, ev.chat.id, mayMove);
+      if ("error" in r) {
+        const why = {
+          unknown: "That code isn't one I know, has expired, or was used in another group. Ask an agent on your Discord server for a new one.",
+          move: "This group is linked to another Discord server already. Only a group admin can move it.",
+          full: `That Discord server has ${MAX_TELEGRAM_GROUPS} Telegram groups linked already, the most it can.`,
+        }[r.error];
+        await say(ev.chat.id, why, ev.message_id);
         break;
       }
       if (r.previous && r.previous !== r.guild) await guild(env, r.previous).telegramUnlinked(r.previous, ev.chat.id);
@@ -126,7 +138,7 @@ async function telegramHook(request: Request, env: Env): Promise<Response> {
       await g.telegramLinked(r.guild, ev.chat, ev.by);
       // What's pinned now, so the server sees it without waiting for the next pin.
       const now = await tg.getChat(ev.chat.id).catch(() => null);
-      if (now?.pinned_message) await g.telegramPin(r.guild, { ...faceOf(now), id: ev.chat.id }, pinOf(now.pinned_message, null));
+      if (now?.pinned_message) await g.telegramPin(r.guild, { ...faceOf(now), id: ev.chat.id }, pinOf(now.pinned_message, null), false);
       await say(ev.chat.id, "Linked. From now on, what's pinned in this group is shared with the agents of a Discord server. To stop, remove me from the group.", ev.message_id);
       break;
     }

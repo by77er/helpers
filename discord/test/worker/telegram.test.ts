@@ -183,7 +183,7 @@ describe("telegram", () => {
     expect((await call("telegram_link_code")).isError).toBe(true);
   });
 
-  it("keeps each server to its own groups, and moves a group linked again", async () => {
+  it("keeps each server to its own groups, and moves a group only by an admin", async () => {
     const one = await server();
     const two = await server();
     const chat = group("Trip");
@@ -195,61 +195,181 @@ describe("telegram", () => {
     expect((await two.call("telegram_pins")).structuredContent.pins).toEqual([]);
     expect((await two.call("telegram_chats")).structuredContent.chats).toEqual([]);
 
-    // Linked to the second server: the first loses it and its pins.
-    await link(two.call, chat);
+    // Another server's code from a member who isn't an admin: refused, and the code stays unused.
+    const code = (await two.call("telegram_link_code")).structuredContent;
+    await send(chat, code.send);
+    expect(state.telegram.sent.at(-1)!.text).toMatch(/Only a group admin/);
+    expect(await directory(env).telegramGuild(String(chat.id))).toBe(one.g);
+    // From an admin: the group moves, and the first server loses it and its pins.
+    state.telegram.admins.add(`${chat.id}/${ana.id}`);
+    await send(chat, code.send);
+    expect(state.telegram.sent.at(-1)!.text).toMatch(/^Linked\./);
     expect((await one.call("telegram_chats")).structuredContent.chats).toEqual([]);
     expect((await one.call("telegram_pins")).structuredContent.pins).toEqual([]);
     expect((await two.call("telegram_chats")).structuredContent.chats.map((c: any) => c.title)).toEqual(["Trip"]);
+    await pin(chat, 10, "Hotel booked");
+    expect((await two.call("telegram_pins")).structuredContent.pins.map((p: any) => p.text)).toEqual(["Hotel booked"]);
 
-    // A pin reaching a server the group isn't linked to (the link moved while it was on its way) is dropped there.
-    expect(await guild(env, one.g).telegramPin(one.g, { id: String(chat.id), title: "Trip", type: "supergroup", username: null }, { message_id: 77, pinned_ms: 1, pinned_by: null, author: null, sent_ms: null, text: "late" })).toBe(false);
-    expect((await one.call("telegram_pins")).structuredContent.pins).toEqual([]);
+    // An admin posting as the group (anonymous) may move it back.
+    const back = (await one.call("telegram_link_code")).structuredContent;
+    await telegramUpdate({ update_id: ++updateSeq, message: { message_id: ++updateSeq, date: 1, chat, sender_chat: chat, text: back.send } });
+    expect(await directory(env).telegramGuild(String(chat.id))).toBe(one.g);
   });
 
-  it("drops a group Telegram refuses only from the server it's linked to", async () => {
+  it("at most 20 groups per server", async () => {
+    const { call } = await server();
+    for (let i = 0; i < 20; i++) await link(call, group(`G${i}`));
+    const extra = group("One too many");
+    await link(call, extra);
+    expect(state.telegram.sent.at(-1)!.text).toMatch(/20 Telegram groups/);
+    expect(await directory(env).telegramGuild(String(extra.id))).toBeNull();
+  });
+
+  it("repairs what a failed step left: the directory's link decides", async () => {
     const one = await server();
     const two = await server();
     const chat = group("Moving");
     await link(one.call, chat);
-    // Linked to the second server, and the first not yet told: Telegram then refuses the bot the group.
+    // The link moved to the second server, and neither server was told (the hook failed after the directory's step).
     const code = (await two.call("telegram_link_code")).structuredContent;
-    expect(await directory(env).redeemTelegram(code.code, String(chat.id))).toEqual({ guild: two.g, previous: one.g });
-    state.telegram.refuse.add(String(chat.id));
+    expect(await directory(env).redeemTelegram(code.code, String(chat.id), true)).toEqual({ guild: two.g, previous: one.g });
+    // The first drops it on its next refresh; the second takes it with its next pin.
     expect((await one.call("telegram_chats")).structuredContent.chats).toEqual([]);
-    expect(await directory(env).telegramGuild(String(chat.id))).toBe(two.g);
-    // The first server's refresh, had it begun before the move, unlinks only its own link.
-    expect(await directory(env).telegramGone(String(chat.id), one.g)).toBeNull();
-    expect(await directory(env).telegramGuild(String(chat.id))).toBe(two.g);
+    await pin(chat, 12, "Ferry at 8");
+    expect((await two.call("telegram_pins")).structuredContent.pins.map((p: any) => p.text)).toEqual(["Ferry at 8"]);
+
+    // Telegram sends the link's update again after the code's hour: it links again, rather than refusing.
+    await runInDurableObject(directory(env), (_o, ctx) => {
+      ctx.storage.sql.exec("UPDATE tg_codes SET expires_ms = ? WHERE code = ?", Date.now() - 1, code.code);
+    });
+    state.telegram.admins.add(`${chat.id}/${ana.id}`);
+    await send(chat, code.send);
+    expect(state.telegram.sent.at(-1)!.text).toMatch(/^Linked\./);
+    expect((await two.call("telegram_chats")).structuredContent.chats.map((c: any) => c.linked_by)).toEqual(["Ana (@ana)"]);
   });
 
-  it("unlinks a group the bot left, keeps a migrated group's link, and drops one Telegram refuses", async () => {
+  it("a refresh drops a group Telegram refuses only from the server it's linked to", async () => {
+    const one = await server();
+    const two = await server();
+    const chat = group("Moving");
+    await link(one.call, chat);
+    // While the first server asks Telegram for the group, the group is moved to the second; Telegram then refuses.
+    const code = (await two.call("telegram_link_code")).structuredContent;
+    state.telegram.onGetChat = async (id) => {
+      if (id !== String(chat.id)) return;
+      state.telegram.onGetChat = null;
+      await directory(env).redeemTelegram(code.code, id, true);
+      state.telegram.refuse.add(id);
+    };
+    await one.call("telegram_chats");
+    expect(await directory(env).telegramGuild(String(chat.id))).toBe(two.g);
+
+    // A refresh that read a link before the group was linked again here unlinks only the link it read.
+    const face = { id: String(chat.id), title: "Moving", type: "supergroup", username: null };
+    state.telegram.refuse.clear();
+    await guild(env, two.g).telegramLinked(two.g, face, "Ana");
+    await guild(env, two.g).telegramUnlinked(two.g, String(chat.id), 1);
+    expect((await two.call("telegram_chats")).structuredContent.chats.map((c: any) => c.title)).toEqual(["Moving"]);
+  });
+
+  it("unlinks a group the bot left, and drops one Telegram refuses", async () => {
     const { call } = await server();
     const left = group("Left");
-    const basic = group("Small", { basic: true });
     const refused = group("Refused");
     await link(call, left);
-    await link(call, basic);
     await link(call, refused);
     await pin(left, 1, "x");
-    await telegramUpdate({ update_id: ++updateSeq, my_chat_member: { chat: left, from: ana, date: 1, new_chat_member: { status: "kicked", user: { id: 4242, is_bot: true } } } });
+    await telegramUpdate({ update_id: ++updateSeq, my_chat_member: { chat: left, from: ana, date: 1, old_chat_member: { status: "member" }, new_chat_member: { status: "kicked", user: { id: 4242, is_bot: true } } } });
     expect(await directory(env).telegramGuild(String(left.id))).toBeNull();
-
-    // A basic group becomes a supergroup: Telegram says so in the old chat; the link and pins follow.
-    await pin(basic, 3, "Picnic Sunday");
-    const to = Number(`-100${++chatSeq}`);
-    await telegramUpdate({ update_id: ++updateSeq, message: { message_id: 50, date: 1, chat: basic, from: ana, migrate_to_chat_id: to } });
-    state.telegram.chats.set(String(to), { id: to, type: "supergroup", title: "Small" });
     state.telegram.refuse.add(String(refused.id));
-    const chats = (await call("telegram_chats")).structuredContent.chats;
-    expect(chats.map((c: any) => [c.chat_id, c.type])).toEqual([[String(to), "supergroup"]]);
-    expect((await call("telegram_pins")).structuredContent.pins).toEqual([expect.objectContaining({ chat_id: String(to), text: "Picnic Sunday", link: `https://t.me/c/${String(to).slice(4)}/3` })]);
+    expect((await call("telegram_chats")).structuredContent.chats).toEqual([]);
     expect(await directory(env).telegramGuild(String(refused.id))).toBeNull();
   });
 
-  it("greets a group it's added to, and says how in private", async () => {
+  it("keeps a group that became a supergroup, with its old pins unlinked and new ones apart", async () => {
+    const { call } = await server();
+    const basic = group("Small", { basic: true });
+    await link(call, basic);
+    await pin(basic, 3, "Picnic Sunday");
+    const to = Number(`-100${++chatSeq}`);
+    const migrate = { update_id: ++updateSeq, message: { message_id: 50, date: 1, chat: basic, from: ana, migrate_to_chat_id: to } };
+    await telegramUpdate(migrate);
+    // Sent again (a retry): the same.
+    await telegramUpdate(migrate);
+    const sup = { id: to, type: "supergroup", title: "Small" };
+    state.telegram.chats.set(String(to), sup);
+    expect((await call("telegram_chats")).structuredContent.chats.map((c: any) => [c.chat_id, c.type])).toEqual([[String(to), "supergroup"]]);
+    // The supergroup numbers messages afresh: its message 3 is another pin, and the old one has no link.
+    await pin(sup, 3, "Picnic moved to Saturday");
+    const pins = (await call("telegram_pins")).structuredContent.pins;
+    expect(pins.map((p: any) => [p.chat_id, p.text, p.link ?? null])).toEqual([
+      [String(to), "Picnic Sunday", null],
+      [String(to), "Picnic moved to Saturday", `https://t.me/c/${String(to).slice(4)}/3`],
+    ]);
+  });
+
+  it("finds a migration it missed, from Telegram's refusal of the old id", async () => {
+    const { call } = await server();
+    const basic = group("Small", { basic: true });
+    await link(call, basic);
+    await pin(basic, 3, "Picnic Sunday");
+    const to = Number(`-100${++chatSeq}`);
+    state.telegram.migrated.set(String(basic.id), String(to));
+    state.telegram.chats.set(String(to), { id: to, type: "supergroup", title: "Small" });
+    expect((await call("telegram_chats")).structuredContent.chats.map((c: any) => c.chat_id)).toEqual([String(to)]);
+    expect(await directory(env).telegramGuild(String(to))).not.toBeNull();
+    expect(await directory(env).telegramGuild(String(basic.id))).toBeNull();
+    expect((await call("telegram_pins")).structuredContent.pins.map((p: any) => p.text)).toEqual(["Picnic Sunday"]);
+  });
+
+  it("a migration the server missed is made when Telegram tells of it again", async () => {
+    const { g, call } = await server();
+    const basic = group("Small", { basic: true });
+    await link(call, basic);
+    await pin(basic, 3, "Picnic Sunday");
+    const to = Number(`-100${++chatSeq}`);
+    // The directory's step ran; the server's didn't (the hook failed). Telegram sends the update again.
+    expect(await directory(env).telegramMigrated(String(basic.id), String(to))).toBe(g);
+    state.telegram.chats.set(String(to), { id: to, type: "supergroup", title: "Small" });
+    await telegramUpdate({ update_id: ++updateSeq, message: { message_id: 50, date: 1, chat: basic, from: ana, migrate_to_chat_id: to } });
+    expect((await call("telegram_pins")).structuredContent.pins.map((p: any) => p.chat_id)).toEqual([String(to)]);
+  });
+
+  it("a pin found, then pinned again later, is new; an older pin sent late changes nothing", async () => {
+    const { call } = await server();
+    const chat = group("Ski trip", { pinned: "Cabin booked" });
+    await link(call, chat);
+    const first = (await call("telegram_pins")).structuredContent;
+    // Pinned again a minute after it was found (unpinned in between).
+    const later = Math.floor(Date.now() / 1000) + 60;
+    await pin(chat, 5, "Cabin booked", later);
+    const again = (await call("telegram_pins", { after: first.next_after })).structuredContent;
+    expect(again.pins.map((p: any) => [p.message_id, p.pinned_at])).toEqual([[5, new Date(later * 1000).toISOString()]]);
+    // An older pin of it, sent late: nothing new, and the time stays.
+    await pin(chat, 5, "Cabin booked", later - 600);
+    expect((await call("telegram_pins", { after: again.next_after })).structuredContent.pins).toEqual([]);
+    expect((await call("telegram_pins")).structuredContent.pins[0].pinned_at).toBe(new Date(later * 1000).toISOString());
+  });
+
+  it("keeps the newest 200 pins of a group", async () => {
+    const { g, call } = await server();
+    const chat = group("Busy");
+    await link(call, chat);
+    const face = { id: String(chat.id), title: "Busy", type: "supergroup", username: null };
+    for (let i = 1; i <= 205; i++) await guild(env, g).telegramPin(g, face, { message_id: i, pinned_ms: i * 1000, pinned_by: null, author: null, sent_ms: null, text: `p${i}` });
+    const chats = (await call("telegram_chats")).structuredContent.chats;
+    expect(chats[0].pins).toBe(200);
+    expect((await call("telegram_pins", { after: 0, limit: 1 })).structuredContent.pins[0].text).toBe("p6");
+  });
+
+  it("greets a group it's added to, once, and says how in private", async () => {
     const chat = group("New");
-    await telegramUpdate({ update_id: ++updateSeq, my_chat_member: { chat, from: ana, date: 1, new_chat_member: { status: "member", user: { id: 4242, is_bot: true } } } });
+    await telegramUpdate({ update_id: ++updateSeq, my_chat_member: { chat, from: ana, date: 1, old_chat_member: { status: "left" }, new_chat_member: { status: "member", user: { id: 4242, is_bot: true } } } });
     expect(state.telegram.sent.at(-1)).toMatchObject({ chat_id: String(chat.id), text: expect.stringContaining(`/link@${TG_BOT} <code>`) });
+    // Made an admin there: no second greeting.
+    const greeted = state.telegram.sent.length;
+    await telegramUpdate({ update_id: ++updateSeq, my_chat_member: { chat, from: ana, date: 1, old_chat_member: { status: "member" }, new_chat_member: { status: "administrator", user: { id: 4242, is_bot: true } } } });
+    expect(state.telegram.sent.length).toBe(greeted);
     await telegramUpdate({ update_id: ++updateSeq, message: { message_id: 1, date: 1, chat: { id: 1, type: "private", first_name: "Ana" }, from: ana, text: "/start" } });
     expect(state.telegram.sent.at(-1)).toMatchObject({ chat_id: "1", text: expect.stringContaining("link code") });
     // Anything else is ignored.
@@ -264,5 +384,15 @@ describe("telegram", () => {
     // A token for another of the bot's servers isn't one for this.
     expect((await mcp(await identity({ sub: "nest:connector", aud: `${BOT}/mcp` }), "tools/list", {}, "/mcp/telegram")).status).toBe(401);
     expect((await mcp(await identity({ sub: "agt_x", client: "cli_other", owner: "cli_other", labels: { app: "discord", guild: "1", name: "x" }, aud: `${BOT}/mcp/telegram` }), "tools/call", { name: "telegram_pins", arguments: {} }, "/mcp/telegram")).status).toBe(403);
+  });
+
+  it("serves the Telegram tools only at /mcp/telegram", async () => {
+    const { g } = await server();
+    const row = (await guild(env, g).list(g)).find((a) => a.name === "Planner")!;
+    for (const path of ["/mcp", "/mcp/server", "/mcp/agents"]) {
+      const token = await identity({ sub: row.agent_id, labels: { app: "discord", guild: g, name: "Planner" }, aud: `${BOT}${path}` });
+      const body = (await (await mcp(token, "tools/call", { name: "telegram_link_code", arguments: {} }, path)).json()) as any;
+      expect(body.result).toMatchObject({ isError: true, content: [{ text: "no tool telegram_link_code" }] });
+    }
   });
 });

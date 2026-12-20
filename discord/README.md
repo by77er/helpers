@@ -145,16 +145,35 @@ How it's built (nest: `docs/control-plane/api/clients/#mcp-credentials`):
   3. Its key, or its own OAuth client, is deleted.
 
   Agents that had it lose it at once. A failed step leaves the connection marked as being removed; trying again finishes it.
-- **Limits:** at most 8 connections per server. The operator's grant decides which services can be connected (`mcp_urls`) and how many keys can be stored (`secrets`).
+- **Limits:** at most 8 connections per server. The operator's grant decides how many keys can be stored (`secrets`). Its `mcp_urls` no longer limits which services can be connected: nest has ignored it since 2026-11-28 (nest: `docs/control-plane/api/clients/#tool-credentials-are-an-apps-own`).
 
 ## Telegram pins
 
-Agents can keep up with what people pin in Telegram group chats: plans, events, decisions. The bot's Telegram side is optional: it's on once the operator gives it a bot's token (`TELEGRAM_BOT_TOKEN`, from [@BotFather](https://t.me/BotFather); see [Deploy from GitHub](#deploy-from-github)).
-- **Connecting it:** a server's admins add the **Telegram pins** preset on the dashboard (`03 Connections`): a "Nothing" connection to this app's own `/mcp/telegram`, which acts without asking, since its tools only read and give out codes. Agents spawned afterwards get it; respawn one to give it.
-- **Linking a group:** an agent with it gives a code (`telegram_link_code`). Someone in the Telegram group adds the bot to it and sends `/link@<bot> <code>` there. The bot answers in the group that its pins are now shared with a Discord server's agents. A code works for one group, for an hour; a server has at most 5 waiting. Sending another server's code in a group moves the group there. Removing the bot from the group unlinks it, and its pins are deleted.
-- **What it sees:** only pins and commands addressed to it, so the bot can stay in Telegram's privacy mode. Each pin keeps the pinned message's text (at most 3,000 characters; photos, files, polls and places named in brackets), its author, who pinned it and when, and a link to the message where the group has one. The newest 200 per group are kept. A group the bot isn't linked to is kept nothing of.
-- **The agents' tools:** `telegram_pins` gives the pins, oldest first. Passing the last answer's `next_after` as `after` gives only the new ones, which suits a repeating timer: "every morning, post what's new in the Telegram pins to #plans, and make Discord events for dated plans". `telegram_chats` lists the linked groups. Both first ask Telegram for each group's current pin, at most once a minute, so a pin made before the bot joined, or while its updates were failing, still shows (as `found_pinned_at`).
-- **How it's built:** Telegram posts updates to `POST /hooks/telegram`, with a secret derived from the bot's token that setup registers (`setWebhook`, for `message` and `my_chat_member` updates). The codes, and which server each group is linked to, are in DirectoryDO; that link decides, and a server that kept a group linked elsewhere drops it on its next refresh. Pins are in the server's GuildDO. A group that becomes a supergroup keeps its link.
+Agents can keep up with what people pin in Telegram group chats: plans, events, decisions. The bot's Telegram side is optional. It's on once the operator gives it a bot's token (`TELEGRAM_BOT_TOKEN`, from [@BotFather](https://t.me/BotFather); see [Deploy from GitHub](#deploy-from-github)).
+- **Connecting it:** with a Telegram bot set up, the dashboard's `03 Connections` offers a **Telegram pins** preset. It is a "Nothing" connection to this app's own `/mcp/telegram` that acts without asking, since its tools only read and give out codes. Pins are other people's words reaching agents that also hold the server's tools; tick "Ask in Discord before each action" to have every read asked first. Agents spawned afterwards get it; respawn one to give it.
+- **Linking a group:**
+  - An agent with it gives a code (`telegram_link_code`). Someone in the Telegram group adds the bot to it and sends `/link@<bot> <code>` there.
+  - The bot answers in the group that its pins are now shared with a Discord server's agents.
+  - A code works for one group, for an hour. A server has at most 5 waiting, and at most 20 groups linked.
+  - **Moving a group** linked to another server takes a group admin: someone Telegram names as its creator or an administrator, or an admin posting as the group. The server it leaves isn't told; its agents stop seeing the group.
+  - Removing the bot from the group unlinks it, and deletes its pins.
+- **What it keeps:**
+  - Only pins, and commands addressed to the bot, so the bot can stay in Telegram's privacy mode. It also notes when it's added or removed, when a group is renamed, and when a group becomes a supergroup.
+  - Each pin's text, at most 3,000 characters. Photos, files, polls and places are named in brackets.
+  - Its author, who pinned it and when, and a link to the message where the group has one.
+  - The newest 200 pins per group. Nothing is kept from a group that isn't linked.
+- **The agents' tools:**
+  - `telegram_pins` gives the pins, oldest first. Passing the last answer's `next_after` as `after` gives only the new ones, which suits a repeating timer: "every morning, post what's new in the Telegram pins to #plans, and make Discord events for dated plans".
+  - `telegram_chats` lists the linked groups.
+  - Both first ask Telegram for each group's current pin, at most once a minute. A pin made before the bot joined, or while its updates were failing, shows that way (as `found_pinned_at`). Telegram gives only the newest pinned message, so of several pins made in such a gap, only that one shows.
+- **How it's built:**
+  - Telegram posts updates to `POST /hooks/telegram`, with a secret derived from the bot's token. Setup registers it (`setWebhook`, for `message` and `my_chat_member` updates).
+  - DirectoryDO holds the codes, and which server each group is linked to. That link decides:
+    - a server still listing a group linked elsewhere drops it on its next refresh;
+    - the server a group is linked to takes a pin for it even if a failed step never told it of the link.
+  - Telegram sends an update again until it's answered, so each step can be repeated: a link retried after its code's hour still links, and a migration told twice moves once.
+  - Pins are in the server's GuildDO, known by the chat they were made in. When a basic group becomes a supergroup, Telegram numbers its messages afresh: the group keeps its link and pins, but the old pins lose their links. A migration the bot missed is found when Telegram refuses the old id.
+- **Turning it off:** delete the bot in @BotFather, which stops its updates and its token. Removing the GitHub secret alone leaves the Worker's copy (`npx wrangler secret delete TELEGRAM_BOT_TOKEN`).
 
 ## Prebuilt agents
 

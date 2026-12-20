@@ -104,6 +104,8 @@ export interface GuildView {
   connections: Connection[];
   /** What agents reported broken, the latest first. */
   problems: Problem[];
+  /** The "Telegram pins" connection's URL, when the app has a Telegram bot. */
+  telegram_url: string | null;
 }
 
 export interface Problem {

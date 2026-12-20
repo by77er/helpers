@@ -211,5 +211,8 @@ async function overview(env: Env, g: UserGuild) {
     ],
     channels,
     problems,
+    // The Telegram pins connection's URL (this app's own /mcp/telegram, as the identity's `aud` names it), when the
+    // operator set up a Telegram bot.
+    telegram_url: env.TELEGRAM_BOT_TOKEN ? `${env.PUBLIC_BASE_URL}/mcp/telegram` : null,
   };
 }

@@ -362,13 +362,14 @@ export class GuildDO extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS made_events (event_id TEXT PRIMARY KEY, agent TEXT NOT NULL, ms INTEGER NOT NULL);
     `);
     // Telegram groups linked to this server, and what was pinned in them (src/telegram.ts): `seq` orders the pins as
-    // the bot learned of them, the cursor an agent reads new ones by.
+    // the bot learned of them, the cursor an agent reads new ones by. A pin is known by the chat it was made in
+    // (`origin`) and its message id there: a group that became a supergroup (`chat`, now) numbers messages afresh.
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS tg_chats (
         chat TEXT PRIMARY KEY, title TEXT NOT NULL, type TEXT NOT NULL, username TEXT, linked_ms INTEGER NOT NULL, linked_by TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS tg_pins (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT, chat TEXT NOT NULL, message_id INTEGER NOT NULL, pinned_ms INTEGER, pinned_by TEXT,
-        author TEXT, sent_ms INTEGER, text TEXT NOT NULL, seen_ms INTEGER NOT NULL, UNIQUE (chat, message_id));
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, chat TEXT NOT NULL, origin TEXT NOT NULL, message_id INTEGER NOT NULL, pinned_ms INTEGER, pinned_by TEXT,
+        author TEXT, sent_ms INTEGER, text TEXT NOT NULL, seen_ms INTEGER NOT NULL, UNIQUE (origin, message_id));
     `);
   }
 
@@ -2278,9 +2279,14 @@ export class GuildDO extends DurableObject<Env> {
     );
   }
 
-  /** A group no longer linked here (the bot left it, it was linked elsewhere, or Telegram won't serve it): its pins go too. */
-  telegramUnlinked(guildId: string, chat: string): void {
+  /**
+   * A group no longer linked here (the bot left it, it was linked elsewhere, or Telegram won't serve it): its pins go too.
+   * With `linkedMs`, only that link: not one made again since.
+   */
+  telegramUnlinked(guildId: string, chat: string, linkedMs?: number): void {
     this.bind(guildId);
+    const row = this.sql.exec<{ linked_ms: number }>("SELECT linked_ms FROM tg_chats WHERE chat = ?", chat).toArray()[0];
+    if (linkedMs !== undefined && row && row.linked_ms !== linkedMs) return;
     this.sql.exec("DELETE FROM tg_chats WHERE chat = ?", chat);
     this.sql.exec("DELETE FROM tg_pins WHERE chat = ?", chat);
   }
@@ -2289,7 +2295,7 @@ export class GuildDO extends DurableObject<Env> {
   telegramMigrated(guildId: string, from: string, to: string): void {
     this.bind(guildId);
     this.sql.exec("UPDATE OR REPLACE tg_chats SET chat = ?, type = 'supergroup' WHERE chat = ?", to, from);
-    this.sql.exec("UPDATE OR REPLACE tg_pins SET chat = ? WHERE chat = ?", to, from);
+    this.sql.exec("UPDATE tg_pins SET chat = ? WHERE chat = ?", to, from);
   }
 
   /** A linked group's new name. */
@@ -2299,25 +2305,34 @@ export class GuildDO extends DurableObject<Env> {
   }
 
   /**
-   * A message pinned in a linked group; false when the group isn't linked here or nothing is new. Telegram sending the
-   * same pin again changes nothing; one found pinned, then told of, gets its time; one pinned again later is new.
+   * A message pinned in a group; true when it's new to the agents. The webhook passes the group the directory links here
+   * (`restore`: a link this server missed, when a step failed, is made here too); a refresh, only groups it has.
+   * - Telegram sending the same pin again, or the message found pinned again, is nothing new.
+   * - A pin found first (no time), then told of, gets its time; one pinned again after it was found is new.
+   * - A pin older than the one kept (a late retry) changes nothing; a newer one is new.
    */
-  telegramPin(guildId: string, chat: ChatFace, pin: Pin, now = Date.now()): boolean {
+  telegramPin(guildId: string, chat: ChatFace, pin: Pin, restore = true, now = Date.now()): boolean {
     this.bind(guildId);
-    if (!this.sql.exec("SELECT 1 FROM tg_chats WHERE chat = ?", chat.id).toArray().length) return false;
+    if (!this.sql.exec("SELECT 1 FROM tg_chats WHERE chat = ?", chat.id).toArray().length) {
+      if (!restore) return false;
+      this.telegramLinked(guildId, chat, "");
+    }
     this.telegramTitle(guildId, chat);
-    const old = this.sql.exec<{ seq: number; pinned_ms: number | null }>("SELECT seq, pinned_ms FROM tg_pins WHERE chat = ? AND message_id = ?", chat.id, pin.message_id).toArray()[0];
+    const old = this.sql.exec<{ seq: number; pinned_ms: number | null; seen_ms: number }>(
+      "SELECT seq, pinned_ms, seen_ms FROM tg_pins WHERE origin = ? AND message_id = ?", chat.id, pin.message_id,
+    ).toArray()[0];
     if (old) {
       if (pin.pinned_ms === null || old.pinned_ms === pin.pinned_ms) return false;
-      if (old.pinned_ms === null || pin.pinned_ms < old.pinned_ms) {
+      if (old.pinned_ms === null && pin.pinned_ms <= old.seen_ms) {
         this.sql.exec("UPDATE tg_pins SET pinned_ms = ?, pinned_by = ? WHERE seq = ?", pin.pinned_ms, pin.pinned_by, old.seq);
         return false;
       }
+      if (old.pinned_ms !== null && pin.pinned_ms < old.pinned_ms) return false;
       this.sql.exec("DELETE FROM tg_pins WHERE seq = ?", old.seq);
     }
     this.sql.exec(
-      "INSERT INTO tg_pins (chat, message_id, pinned_ms, pinned_by, author, sent_ms, text, seen_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-      chat.id, pin.message_id, pin.pinned_ms, pin.pinned_by, pin.author, pin.sent_ms, pin.text, now,
+      "INSERT INTO tg_pins (chat, origin, message_id, pinned_ms, pinned_by, author, sent_ms, text, seen_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      chat.id, chat.id, pin.message_id, pin.pinned_ms, pin.pinned_by, pin.author, pin.sent_ms, pin.text, now,
     );
     this.sql.exec("DELETE FROM tg_pins WHERE chat = ? AND seq NOT IN (SELECT seq FROM tg_pins WHERE chat = ? ORDER BY seq DESC LIMIT ?)", chat.id, chat.id, MAX_TG_PINS);
     return true;
@@ -2335,21 +2350,24 @@ export class GuildDO extends DurableObject<Env> {
     if (!tg || now - this.tgRefreshedMs < MINUTE) return;
     this.tgRefreshedMs = now;
     const guildId = this.guildId();
-    const chats = this.sql.exec<{ chat: string }>("SELECT chat FROM tg_chats").toArray();
-    for (const { chat } of chats) {
-      if ((await directory(this.env).telegramGuild(chat)) !== guildId) {
-        this.telegramUnlinked(guildId, chat);
-        continue;
-      }
+    const dir = directory(this.env);
+    const chats = this.sql.exec<{ chat: string; linked_ms: number }>("SELECT chat, linked_ms FROM tg_chats").toArray();
+    await Promise.all(chats.map(async ({ chat, linked_ms }) => {
+      // Each step after an await acts only on the link it read: one made again meanwhile is left alone.
+      if ((await dir.telegramGuild(chat)) !== guildId) return this.telegramUnlinked(guildId, chat, linked_ms);
       try {
         const got = await tg.getChat(chat);
-        if (got.pinned_message) this.telegramPin(guildId, { ...faceOf(got), id: chat }, pinOf(got.pinned_message, null));
+        if (got.pinned_message) this.telegramPin(guildId, { ...faceOf(got), id: chat }, pinOf(got.pinned_message, null), false);
       } catch (e) {
-        if (!chatGone(e)) continue;
-        // Only this server's link: the group may have been linked to another meanwhile.
-        if (await directory(this.env).telegramGone(chat, guildId)) this.telegramUnlinked(guildId, chat);
+        if (e instanceof TelegramError && e.migrateTo) {
+          // A missed migration: Telegram names the supergroup the group became.
+          if ((await dir.telegramMigrated(chat, e.migrateTo)) === guildId) this.telegramMigrated(guildId, chat, e.migrateTo);
+        } else if (chatGone(e)) {
+          // Only this server's link: the group may have been linked to another meanwhile.
+          if (await dir.telegramGone(chat, guildId)) this.telegramUnlinked(guildId, chat);
+        }
       }
-    }
+    }));
   }
 
   private async telegramLinkCode(): Promise<ToolOutcome> {
@@ -2390,10 +2408,10 @@ export class GuildDO extends DurableObject<Env> {
     await this.telegramRefresh();
     const where = [after !== null ? "p.seq > ?" : "1", chat !== null ? "p.chat = ?" : "1"].join(" AND ");
     const params = [...(after !== null ? [after] : []), ...(chat !== null ? [chat] : [])];
-    type Row = { seq: number; chat: string; title: string; username: string | null; message_id: number; pinned_ms: number | null; pinned_by: string | null; author: string | null; sent_ms: number | null; text: string; seen_ms: number };
+    type Row = { seq: number; chat: string; origin: string; title: string; username: string | null; message_id: number; pinned_ms: number | null; pinned_by: string | null; author: string | null; sent_ms: number | null; text: string; seen_ms: number };
     // With a cursor, the oldest first from it; without, the newest `limit`. Either way they're given oldest first.
     const rows = this.sql.exec<Row>(
-      `SELECT p.seq, p.chat, c.title, c.username, p.message_id, p.pinned_ms, p.pinned_by, p.author, p.sent_ms, p.text, p.seen_ms
+      `SELECT p.seq, p.chat, p.origin, c.title, c.username, p.message_id, p.pinned_ms, p.pinned_by, p.author, p.sent_ms, p.text, p.seen_ms
        FROM tg_pins p JOIN tg_chats c ON c.chat = p.chat WHERE ${where} ORDER BY p.seq ${after !== null ? "ASC" : "DESC"} LIMIT ?`,
       ...params, limit + 1,
     ).toArray();
@@ -2401,6 +2419,8 @@ export class GuildDO extends DurableObject<Env> {
     const page = rows.slice(0, limit);
     if (after === null) page.reverse();
     const iso = (ms: number | null) => (ms === null ? undefined : new Date(ms).toISOString());
+    // A link only into the chat the message is in: a pin from a basic group that became a supergroup has none.
+    const link = (p: Row) => (p.origin === p.chat ? messageLink({ id: p.chat, username: p.username }, p.message_id) : null);
     const last = this.sql.exec<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM tg_pins").one().seq ?? 0;
     return {
       result: {
@@ -2408,7 +2428,7 @@ export class GuildDO extends DurableObject<Env> {
           seq: p.seq, chat_id: p.chat, chat: p.title, message_id: p.message_id, text: p.text,
           ...(p.author ? { author: p.author } : {}), ...(p.sent_ms ? { sent_at: iso(p.sent_ms) } : {}),
           ...(p.pinned_ms ? { pinned_at: iso(p.pinned_ms) } : { found_pinned_at: iso(p.seen_ms) }), ...(p.pinned_by ? { pinned_by: p.pinned_by } : {}),
-          ...(messageLink({ id: p.chat, username: p.username }, p.message_id) ? { link: messageLink({ id: p.chat, username: p.username }, p.message_id) } : {}),
+          ...(link(p) ? { link: link(p) } : {}),
         })),
         // Where the next check starts: after this page, or after everything when this was the newest.
         next_after: after !== null && more ? page[page.length - 1]!.seq : Math.max(last, after ?? 0),

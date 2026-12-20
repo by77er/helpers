@@ -16,6 +16,8 @@ export class TelegramError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    /** The supergroup a basic group became, when Telegram refuses the old id for that. */
+    readonly migrateTo?: string,
   ) {
     super(message);
   }
@@ -68,7 +70,7 @@ export interface TgMessage {
 export interface TgUpdate {
   update_id: number;
   message?: TgMessage;
-  my_chat_member?: { chat: TgChat; from: TgUser; date: number; new_chat_member: { status: string; user: TgUser } };
+  my_chat_member?: { chat: TgChat; from: TgUser; date: number; old_chat_member?: { status: string }; new_chat_member: { status: string; user: TgUser } };
 }
 
 /** A pinned message, as the guild keeps it. */
@@ -93,7 +95,7 @@ export interface ChatFace {
 /** What one update asks of the bot. */
 export type Event =
   | { kind: "pin"; chat: ChatFace; pin: Pin }
-  | { kind: "link"; chat: ChatFace; code: string; by: string; message_id: number }
+  | { kind: "link"; chat: ChatFace; code: string; by: string; message_id: number; from_id: number | null; anonymous_admin: boolean }
   | { kind: "link_here"; chat_id: string; message_id: number }
   | { kind: "start"; chat_id: string }
   | { kind: "added"; chat_id: string }
@@ -163,8 +165,10 @@ export function interpret(u: TgUpdate, bot: string): Event | null {
   if (cm) {
     if (!GROUPS.has(cm.chat.type)) return null;
     const s = cm.new_chat_member.status;
+    const was = cm.old_chat_member?.status ?? "left";
     if (s === "left" || s === "kicked") return { kind: "gone", chat_id: String(cm.chat.id) };
-    if (s === "member" || s === "administrator") return { kind: "added", chat_id: String(cm.chat.id) };
+    // Added, not promoted or restricted in a group it was already in.
+    if ((s === "member" || s === "administrator") && (was === "left" || was === "kicked")) return { kind: "added", chat_id: String(cm.chat.id) };
     return null;
   }
   const m = u.message;
@@ -181,7 +185,11 @@ export function interpret(u: TgUpdate, bot: string): Event | null {
   if (cmd) {
     if (cmd[1] && cmd[1].toLowerCase() !== bot.toLowerCase()) return null;
     if (!cmd[2]) return { kind: "link_here", chat_id: String(chat.id), message_id: m.message_id };
-    return { kind: "link", chat: faceOf(chat), code: cmd[2].toUpperCase(), by: nameOf(m.from, m.sender_chat) ?? "someone", message_id: m.message_id };
+    return {
+      kind: "link", chat: faceOf(chat), code: cmd[2].toUpperCase(), by: nameOf(m.from, m.sender_chat) ?? "someone", message_id: m.message_id,
+      // An admin posting as the group itself is anonymous: only an admin can.
+      from_id: m.sender_chat ? null : (m.from?.id ?? null), anonymous_admin: m.sender_chat?.id === chat.id,
+    };
   }
   return null;
 }
@@ -199,13 +207,17 @@ export class Telegram {
 
   private async call<T>(method: string, body: Record<string, unknown>): Promise<T> {
     const res = await fetch(`${TELEGRAM_API}/bot${this.token}/${method}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-    const j = (await res.json().catch(() => null)) as { ok?: boolean; result?: T; description?: string } | null;
-    if (!res.ok || !j?.ok) throw new TelegramError(res.status, `Telegram's ${method}: ${String(j?.description ?? res.status).slice(0, 200)}`);
+    const j = (await res.json().catch(() => null)) as { ok?: boolean; result?: T; description?: string; parameters?: { migrate_to_chat_id?: number } } | null;
+    if (!res.ok || !j?.ok) {
+      const to = j?.parameters?.migrate_to_chat_id;
+      throw new TelegramError(res.status, `Telegram's ${method}: ${String(j?.description ?? res.status).slice(0, 200)}`, typeof to === "number" ? String(to) : undefined);
+    }
     return j.result as T;
   }
 
   getMe = () => this.call<TgUser>("getMe", {});
   getChat = (chatId: string) => this.call<TgChat>("getChat", { chat_id: chatId });
+  getChatMember = (chatId: string, userId: number) => this.call<{ status: string }>("getChatMember", { chat_id: chatId, user_id: userId });
   sendMessage = (chatId: string, text: string, replyTo?: number) =>
     this.call<TgMessage>("sendMessage", {
       chat_id: chatId, text, link_preview_options: { is_disabled: true },
@@ -230,4 +242,7 @@ export async function botUsername(env: { TELEGRAM_BOT_TOKEN?: string }): Promise
 }
 
 /** Telegram's answer to a chat it won't serve the bot: removed from it, or gone. */
-export const chatGone = (e: unknown) => e instanceof TelegramError && (e.status === 403 || (e.status === 400 && /chat not found/i.test(e.message)));
+export const chatGone = (e: unknown) => e instanceof TelegramError && !e.migrateTo && (e.status === 403 || (e.status === 400 && /chat not found/i.test(e.message)));
+
+/** Whether a member's status is a group admin's. */
+export const isAdmin = (status: string) => status === "creator" || status === "administrator";

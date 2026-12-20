@@ -11,7 +11,6 @@ import { Monogram } from "./App";
  */
 const PRESETS: {
   name: string;
-  /** The MCP server, or (`/…`) a path of this app's own. */
   url: string;
   kind: "oauth" | "identity";
   scopes: string[];
@@ -44,19 +43,18 @@ const PRESETS: {
     own_client: false,
     hint: "The boards of the projects linked to this Discord server, in the projects app (its owner links them there). Agents read tasks and propose new ones; nothing else.",
   },
-  {
-    name: "Telegram pins",
-    url: "/mcp/telegram",
-    kind: "identity",
-    scopes: [],
-    own_client: false,
-    ask: false,
-    hint: "What's pinned in the Telegram groups linked to this server, from this app's Telegram bot. An agent with it gives out a link code; someone adds the bot to a group and sends the code there. Agents only read pins, so it doesn't ask before each one.",
-  },
 ];
 
-/** A preset's URL: its own, or this app's for a path. */
-const presetUrl = (u: string) => (u.startsWith("/") ? `${window.location.origin}${u}` : u);
+/** This app's Telegram pins (`url`: the server's, from the guild view), when it has a Telegram bot. */
+const telegramPreset = (url: string): (typeof PRESETS)[number] => ({
+  name: "Telegram pins",
+  url,
+  kind: "identity",
+  scopes: [],
+  own_client: false,
+  ask: false,
+  hint: "What's pinned in the Telegram groups linked to this server, from this app's Telegram bot. An agent with it gives out a link code; someone adds the bot to a group and sends the code there. It doesn't ask before each call: agents only read pins and give out codes. Pins are other people's words, and the agents weigh them as such.",
+});
 
 const host = (url: string) => {
   try {
@@ -106,7 +104,7 @@ export function Connections({ guild, view, reload }: { guild: string; view: Guil
           ))}
         </ul>
       )}
-      <ConnectForm guild={guild} reload={reload} />
+      <ConnectForm guild={guild} reload={reload} telegramUrl={view.telegram_url} />
     </>
   );
 }
@@ -228,7 +226,8 @@ function ConnectionRow({ guild, c, reload }: { guild: string; c: Connection; rel
   );
 }
 
-function ConnectForm({ guild, reload }: { guild: string; reload: () => Promise<void> }) {
+function ConnectForm({ guild, reload, telegramUrl }: { guild: string; reload: () => Promise<void>; telegramUrl: string | null }) {
+  const presets = telegramUrl ? [...PRESETS, telegramPreset(telegramUrl)] : PRESETS;
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
@@ -297,14 +296,14 @@ function ConnectForm({ guild, reload }: { guild: string; reload: () => Promise<v
     >
       <div className="presets">
         <span className="label">Start from</span>
-        {PRESETS.map((p) => (
+        {presets.map((p) => (
           <button
             key={p.name}
             type="button"
-            className={`text-button${name === p.name && url === presetUrl(p.url) ? " chosen" : ""}`}
+            className={`text-button${name === p.name && url === p.url ? " chosen" : ""}`}
             onClick={() => {
               setName(p.name);
-              setUrl(presetUrl(p.url));
+              setUrl(p.url);
               setAsk(p.ask ?? true);
               setKind(p.kind);
               setScopes(p.scopes.join("\n"));
