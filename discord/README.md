@@ -147,6 +147,15 @@ How it's built (nest: `docs/control-plane/api/clients/#mcp-credentials`):
   Agents that had it lose it at once. A failed step leaves the connection marked as being removed; trying again finishes it.
 - **Limits:** at most 8 connections per server. The operator's grant decides which services can be connected (`mcp_urls`) and how many keys can be stored (`secrets`).
 
+## Telegram pins
+
+Agents can keep up with what people pin in Telegram group chats: plans, events, decisions. The bot's Telegram side is optional: it's on once the operator gives it a bot's token (`TELEGRAM_BOT_TOKEN`, from [@BotFather](https://t.me/BotFather); see [Deploy from GitHub](#deploy-from-github)).
+- **Connecting it:** a server's admins add the **Telegram pins** preset on the dashboard (`03 Connections`): a "Nothing" connection to this app's own `/mcp/telegram`, which acts without asking, since its tools only read and give out codes. Agents spawned afterwards get it; respawn one to give it.
+- **Linking a group:** an agent with it gives a code (`telegram_link_code`). Someone in the Telegram group adds the bot to it and sends `/link@<bot> <code>` there. The bot answers in the group that its pins are now shared with a Discord server's agents. A code works for one group, for an hour; a server has at most 5 waiting. Sending another server's code in a group moves the group there. Removing the bot from the group unlinks it, and its pins are deleted.
+- **What it sees:** only pins and commands addressed to it, so the bot can stay in Telegram's privacy mode. Each pin keeps the pinned message's text (at most 3,000 characters; photos, files, polls and places named in brackets), its author, who pinned it and when, and a link to the message where the group has one. The newest 200 per group are kept. A group the bot isn't linked to is kept nothing of.
+- **The agents' tools:** `telegram_pins` gives the pins, oldest first. Passing the last answer's `next_after` as `after` gives only the new ones, which suits a repeating timer: "every morning, post what's new in the Telegram pins to #plans, and make Discord events for dated plans". `telegram_chats` lists the linked groups. Both first ask Telegram for each group's current pin, at most once a minute, so a pin made before the bot joined, or while its updates were failing, still shows (as `found_pinned_at`).
+- **How it's built:** Telegram posts updates to `POST /hooks/telegram`, with a secret derived from the bot's token that setup registers (`setWebhook`, for `message` and `my_chat_member` updates). The codes, and which server each group is linked to, are in DirectoryDO; that link decides, and a server that kept a group linked elsewhere drops it on its next refresh. Pins are in the server's GuildDO. A group that becomes a supergroup keeps its link.
+
 ## Prebuilt agents
 
 All four run with nest's `nest` capability (task tools and web tools allowed without asking), `timers` (reminders: `timer_set` wakes the agent later), `discord/discord`, `discord/server` and `discord/agents`. Agents spawned before the last two were added are marked on the dashboard as spawned before the bot's latest update; a respawn gives them the new tools. Edit `src/catalog.ts` to add more, then run `/admin/setup` again.
@@ -289,6 +298,7 @@ Every step is idempotent, and no value is printed.
 | `DISCORD_PUBLIC_KEY` | the application's public key |
 | `DISCORD_CLIENT_SECRET` | the OAuth2 client secret (the dashboard's sign-in) |
 | `ADMIN_TOKEN` | any long random string, for the bot's `/admin/*` |
+| `TELEGRAM_BOT_TOKEN` | optional: a Telegram bot's token, from @BotFather, for [Telegram pins](#telegram-pins) |
 | `NEST_CLIENT_TOKEN` or `NEST_ADMIN_TOKEN` | optional: how the bot gets into nest, if not through the "nest client" workflow; see below |
 
 **Getting into nest, one of three ways:**

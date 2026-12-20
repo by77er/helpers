@@ -53,6 +53,7 @@ jobs:
           DISCORD_PUBLIC_KEY: ${{ secrets.DISCORD_PUBLIC_KEY }}
           DISCORD_CLIENT_SECRET: ${{ secrets.DISCORD_CLIENT_SECRET }}
           ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           NEST_CLIENT_TOKEN: ${{ secrets.NEST_CLIENT_TOKEN }}
           NEST_ADMIN_TOKEN: ${{ secrets.NEST_ADMIN_TOKEN }}
           NEST_MCP_SERVICES: ${{ vars.NEST_MCP_SERVICES }}

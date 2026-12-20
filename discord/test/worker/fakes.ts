@@ -37,8 +37,18 @@ let seq = 0;
 const webhookChannels = new Map<string, string>();
 const next = (p: string) => `${p}${++seq}`;
 
+export const TG_BOT = "nest_test_bot";
+
 export const state = {
   calls: [] as Call[],
+  /** Telegram's side: the chats the bot is in (with what's pinned), what it sent, its webhook, chats that refuse it. */
+  telegram: {
+    chats: new Map<string, { id: number; type: string; title?: string; username?: string; pinned_message?: any }>(),
+    sent: [] as { chat_id: string; text: string; reply_parameters?: { message_id: number } }[],
+    webhook: null as { url: string; secret_token: string; allowed_updates: string[] } | null,
+    /** Chats Telegram answers 403 for: the bot was removed while nobody told it. */
+    refuse: new Set<string>(),
+  },
   agents: new Map<string, { agent: string; owner: string; client: string; labels: Record<string, string>; template: string; sandbox?: string; ended?: boolean; created_ms?: number }>(),
   /** nest's sandboxes: `ended` once destroyed (an end with `destroy_sandbox`, or a DELETE). */
   sandboxes: new Map<string, { sandbox: string; labels: Record<string, string>; ended?: boolean; created_ms: number }>(),
@@ -128,6 +138,9 @@ const oauthOf = (auth: string | null) => state.oauth.get(/^Bearer ut_([^_]+)/.ex
 
 export function reset(): void {
   state.calls.length = 0;
+  state.telegram.chats.clear();
+  state.telegram.sent.length = 0;
+  state.telegram.refuse.clear();
   state.failCreates = 0;
   state.refuseCreates = null;
   state.refuseCapabilities = false;
@@ -589,6 +602,43 @@ async function bodyOf(req: Request, url: URL): Promise<any> {
   }
 }
 
+/** Telegram's Bot API: the methods the bot uses, for the token the tests configure. */
+function telegram(url: URL, body: any): Response {
+  const ok = (result: unknown) => Response.json({ ok: true, result });
+  const fail = (status: number, description: string) => Response.json({ ok: false, error_code: status, description }, { status });
+  const m = /^\/bot([^/]+)\/(\w+)$/.exec(url.pathname);
+  if (!m || m[1] !== env.TELEGRAM_BOT_TOKEN) return fail(401, "Unauthorized");
+  const t = state.telegram;
+  switch (m[2]) {
+    case "getMe":
+      return ok({ id: 4242, is_bot: true, first_name: "Pins", username: TG_BOT });
+    case "setWebhook":
+      t.webhook = body;
+      return ok(true);
+    case "getChat": {
+      const id = String(body.chat_id);
+      if (t.refuse.has(id)) return fail(403, "Forbidden: bot was kicked from the supergroup chat");
+      const c = t.chats.get(id);
+      return c ? ok(c) : fail(400, "Bad Request: chat not found");
+    }
+    case "sendMessage":
+      t.sent.push({ chat_id: String(body.chat_id), text: body.text, reply_parameters: body.reply_parameters });
+      return ok({ message_id: 1, date: 1, chat: { id: Number(body.chat_id), type: "supergroup" } });
+    default:
+      return fail(404, "Not Found");
+  }
+}
+
+/** One update from Telegram, POSTed to /hooks/telegram with the secret setup gave it (or `secret`). */
+export async function telegramUpdate(update: Record<string, unknown>, secret?: string): Promise<Response> {
+  const { SELF } = await import("cloudflare:test");
+  const { webhookSecret } = await import("../../src/telegram");
+  return SELF.fetch(`${BOT}/hooks/telegram`, {
+    method: "POST", body: JSON.stringify(update),
+    headers: { "content-type": "application/json", "x-telegram-bot-api-secret-token": secret ?? (await webhookSecret(env.TELEGRAM_BOT_TOKEN!)) },
+  });
+}
+
 /** The id each webhook post was given, by its recorded body (so a test clicks the message as Discord would send it). */
 export const postedId = new WeakMap<object, string>();
 
@@ -600,6 +650,7 @@ export function install(): void {
     state.calls.push({ method: req.method, url, body, headers: req.headers });
     if (url.host === "nest.test") return nest(req.method, url, body, req.headers);
     if (url.host === "discord.com") return discord(req.method, url, body, req.headers);
+    if (url.host === "api.telegram.org") return telegram(url, body);
     if (url.host === "cdn.discordapp.com") {
       const bytes = state.cdn.get(url.pathname);
       return bytes ? new Response(bytes as Uint8Array<ArrayBuffer>, { headers: { "content-length": String(bytes.length) } }) : new Response("gone", { status: 404 });

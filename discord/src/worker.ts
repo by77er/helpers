@@ -1,7 +1,9 @@
 // The nest-discord Worker. Its routes:
 // - POST /interactions: Discord's slash commands and buttons (Ed25519-signed by Discord);
 // - POST /hooks/nest: nest's events about the app's agents (HMAC-signed by nest);
-// - POST /mcp, /mcp/server, /mcp/agents: the agents' tools, one capability each (Nest-Identity);
+// - POST /hooks/telegram: the Telegram bot's updates (with setWebhook's secret), when it has one (src/telegram.ts);
+// - POST /mcp, /mcp/server, /mcp/agents: the agents' tools, one capability each (Nest-Identity); /mcp/telegram,
+//   Telegram groups' pins, for the servers whose admins connect it;
 // - /admin/*: setup and the gateway's switch (ADMIN_TOKEN);
 // - GET /avatars/v1/<seed>.png: a generated avatar, the default for agents without one (src/avatar.ts);
 // - /auth/* and /api/*: the dashboard's Discord sign-in and its JSON API (src/auth.ts, src/api.ts);
@@ -22,6 +24,7 @@ import { handleInteractions } from "./interactions";
 import { handleMcp, isMcpPath } from "./mcp";
 import { clientIdOf, NestError, nestFrom } from "./nest";
 import { routable, verifySignature } from "./nest-webhook";
+import { botUsername, faceOf, interpret, pinOf, type TgUpdate, telegramFrom, webhookSecret } from "./telegram";
 
 export { DirectoryDO } from "./directory";
 export { GatewayDO } from "./gateway";
@@ -78,6 +81,80 @@ async function nestHook(request: Request, env: Env): Promise<Response> {
   return json({ ok: true });
 }
 
+/**
+ * `POST /hooks/telegram`: one update from the Telegram bot. Pins in a linked group go to its server; `/link@<bot> <code>`
+ * links a group; the bot leaving a group unlinks it. A failure answers 5xx, so Telegram sends the update again: each
+ * step is safe to repeat.
+ */
+async function telegramHook(request: Request, env: Env): Promise<Response> {
+  if (request.method !== "POST") return new Response(null, { status: 405 });
+  const tg = telegramFrom(env);
+  if (!tg) return new Response(null, { status: 404 });
+  if (!constantTimeEqual(request.headers.get("x-telegram-bot-api-secret-token") ?? "", await webhookSecret(env.TELEGRAM_BOT_TOKEN!))) return new Response(null, { status: 401 });
+  let update: TgUpdate;
+  try {
+    update = (await request.json()) as TgUpdate;
+  } catch {
+    return json({ ignored: true });
+  }
+  if (typeof update !== "object" || update === null) return json({ ignored: true });
+  const ev = interpret(update, await botUsername(env));
+  if (!ev) return json({ ignored: true });
+  const dir = directory(env);
+  // A reply is a courtesy: one Telegram refuses doesn't undo what was done, or make Telegram send the update again.
+  const say = (chat: string, text: string, replyTo?: number) => tg.sendMessage(chat, text, replyTo).catch(() => undefined);
+  const bot = await botUsername(env);
+  switch (ev.kind) {
+    case "pin": {
+      const g = await dir.telegramGuild(ev.chat.id);
+      if (g) await guild(env, g).telegramPin(g, ev.chat, ev.pin);
+      break;
+    }
+    case "title": {
+      const g = await dir.telegramGuild(ev.chat.id);
+      if (g) await guild(env, g).telegramTitle(g, ev.chat);
+      break;
+    }
+    case "link": {
+      const r = await dir.redeemTelegram(ev.code, ev.chat.id);
+      if (!r) {
+        await say(ev.chat.id, "That code isn't one I know, has expired, or was used in another group. Ask an agent on your Discord server for a new one.", ev.message_id);
+        break;
+      }
+      if (r.previous && r.previous !== r.guild) await guild(env, r.previous).telegramUnlinked(r.previous, ev.chat.id);
+      const g = guild(env, r.guild);
+      await g.telegramLinked(r.guild, ev.chat, ev.by);
+      // What's pinned now, so the server sees it without waiting for the next pin.
+      const now = await tg.getChat(ev.chat.id).catch(() => null);
+      if (now?.pinned_message) await g.telegramPin(r.guild, { ...faceOf(now), id: ev.chat.id }, pinOf(now.pinned_message, null));
+      await say(ev.chat.id, "Linked. From now on, what's pinned in this group is shared with the agents of a Discord server. To stop, remove me from the group.", ev.message_id);
+      break;
+    }
+    case "link_here":
+      await say(ev.chat_id, `To link this group, ask an agent on your Discord server for a code, then send /link@${bot} <code> here.`, ev.message_id);
+      break;
+    case "added":
+      if (!(await dir.telegramGuild(ev.chat_id))) {
+        await say(ev.chat_id, `Hi. I share what's pinned here with the agents of a Discord server, once the group is linked: ask an agent there for a code, then send /link@${bot} <code> here. Until then I keep nothing.`);
+      }
+      break;
+    case "gone": {
+      const g = await dir.telegramGone(ev.chat_id);
+      if (g) await guild(env, g).telegramUnlinked(g, ev.chat_id);
+      break;
+    }
+    case "migrated": {
+      const g = await dir.telegramMigrated(ev.from, ev.to);
+      if (g) await guild(env, g).telegramMigrated(g, ev.from, ev.to);
+      break;
+    }
+    case "start":
+      await say(ev.chat_id, `I share what's pinned in Telegram groups with the agents of a Discord server. Ask an agent there for a link code, add me to the group, and send /link@${bot} <code> in it. I read only pins and commands sent to me.`);
+      break;
+  }
+  return json({ ok: true });
+}
+
 async function admin(request: Request, env: Env, path: string): Promise<Response> {
   const auth = request.headers.get("authorization") ?? "";
   if (!env.ADMIN_TOKEN || !constantTimeEqual(auth, `Bearer ${env.ADMIN_TOKEN}`)) return new Response(null, { status: 401 });
@@ -105,8 +182,22 @@ async function admin(request: Request, env: Env, path: string): Promise<Response
         interactions = { endpoint, set: false, error: String(e instanceof Error ? e.message : e).slice(0, 300) };
       }
       const status = await gateway(env).start();
+      // The Telegram bot's updates come here, with a secret derived from its token (set again each setup: a new token
+      // makes a new secret).
+      const tg = telegramFrom(env);
+      let telegram: { webhook: string; set: boolean; bot?: string; error?: string } | null = null;
+      if (tg) {
+        const webhook = `${env.PUBLIC_BASE_URL}/hooks/telegram`;
+        try {
+          await tg.setWebhook(webhook, await webhookSecret(env.TELEGRAM_BOT_TOKEN!));
+          telegram = { webhook, set: true, bot: `@${await botUsername(env)}` };
+        } catch (e) {
+          telegram = { webhook, set: false, error: String(e instanceof Error ? e.message : e).slice(0, 300) };
+        }
+      }
       return json({
         catalog: { capabilities: Object.keys(catalog.capabilities), templates: Object.keys(catalog.templates) }, commands: COMMANDS.map((c) => c.name), interactions, gateway: status,
+        ...(telegram ? { telegram } : {}),
       });
     }
     case "POST /admin/nest-webhook": {
@@ -164,6 +255,7 @@ export default {
     try {
       if (path === "/interactions") return await handleInteractions(request, env);
       if (path === "/hooks/nest") return await nestHook(request, env);
+      if (path === "/hooks/telegram") return await telegramHook(request, env);
       if (isMcpPath(path)) return await handleMcp(request, env, path);
       if (path.startsWith("/admin/")) return await admin(request, env, path);
       if (path.startsWith("/avatars/")) return await handleAvatar(request, path);

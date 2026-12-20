@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // After a deploy, make the Worker ready, from the environment (a GitHub environment's secrets and variables in
 // the deploy workflow). Each step is idempotent, so every deploy runs them all:
-// 1. The Worker's secrets: DISCORD_BOT_TOKEN, DISCORD_PUBLIC_KEY, DISCORD_CLIENT_SECRET, ADMIN_TOKEN, in one
-//    `wrangler secret bulk` (JSON on stdin).
+// 1. The Worker's secrets: DISCORD_BOT_TOKEN, DISCORD_PUBLIC_KEY, DISCORD_CLIENT_SECRET, ADMIN_TOKEN, and
+//    TELEGRAM_BOT_TOKEN when it's set, in one `wrangler secret bulk` (JSON on stdin).
 // 2. The nest API client, one of three ways:
 //    - NEST_CLIENT_TOKEN (least privilege: the operator made the client, with scripts/nest-client.mjs): it goes
 //      into the Worker's secret as it is, and the grant is the operator's to change.
@@ -13,7 +13,8 @@
 //      holds the admin token in an environment of its own). Without it, steps 3 and 4 wait, with a warning.
 // 3. nest's events webhook, once: only while the Worker has no NEST_WEBHOOK_SECRET, it asks nest for one
 //    (POST /admin/nest-webhook) and stores the secret nest shows once.
-// 4. POST /admin/setup: the catalog, the slash commands, Discord's interactions URL, the gateway.
+// 4. POST /admin/setup: the catalog, the slash commands, Discord's interactions URL, the gateway, and the Telegram
+//    bot's webhook.
 // No value is ever printed. Under GitHub Actions, the values made here are masked as well.
 
 import { spawn as nodeSpawn } from "node:child_process";
@@ -69,8 +70,10 @@ export async function provision(io) {
 
   // With the client's own token, it goes in with the others (and the admin token, if also set, is never used).
   const own = env.NEST_CLIENT_TOKEN ? { NEST_CLIENT_TOKEN: env.NEST_CLIENT_TOKEN } : {};
+  // Optional: the Telegram bot, for the groups whose pins agents read.
+  const telegram = env.TELEGRAM_BOT_TOKEN ? { TELEGRAM_BOT_TOKEN: env.TELEGRAM_BOT_TOKEN } : {};
   io.err("1/4 The Worker's secrets");
-  await wrangler(io.spawn, io.cwd, ["secret", "bulk"], JSON.stringify({ ...Object.fromEntries(WORKER_SECRETS.map((k) => [k, env[k]])), ...own }));
+  await wrangler(io.spawn, io.cwd, ["secret", "bulk"], JSON.stringify({ ...Object.fromEntries(WORKER_SECRETS.map((k) => [k, env[k]])), ...own, ...telegram }));
 
   io.err("2/4 The nest API client");
   if (env.NEST_CLIENT_TOKEN) {
@@ -118,6 +121,7 @@ async function webhookAndSetup(io, env, bot, mask) {
   io.err(`Commands: ${(s.commands ?? []).join(", ")}`);
   io.err(s.interactions?.set ? `Discord's interactions go to ${s.interactions.endpoint}` : `Discord's interactions URL wasn't set (${s.interactions?.error ?? "unknown"}): set ${s.interactions?.endpoint ?? `${bot}/interactions`} in the developer portal`);
   io.err(`Gateway: ${s.gateway?.enabled ? "on" : "off"}${s.gateway?.fatal ? ` (stopped: ${s.gateway.fatal})` : ""}`);
+  if (s.telegram) io.err(s.telegram.set ? `Telegram: ${s.telegram.bot ?? "the bot"} sends its updates to ${s.telegram.webhook}` : `Telegram's webhook wasn't set (${s.telegram.error ?? "unknown"})`);
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

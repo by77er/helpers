@@ -37,6 +37,8 @@ export interface Env {
   DISCORD_CLIENT_SECRET?: string;
   /** Bearer token for /admin/*. */
   ADMIN_TOKEN?: string;
+  /** Optional: the Telegram bot's token (@BotFather), for the groups whose pins agents read (src/telegram.ts). */
+  TELEGRAM_BOT_TOKEN?: string;
 }
 
 export const guild = (env: Env, id: string) => env.GUILD.get(env.GUILD.idFromName(id));

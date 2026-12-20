@@ -22,6 +22,7 @@ import {
   readUpTo, safeFilename, shrinkImage, sniffImage, toBase64, transcribe, VOICE_DAILY_SECS, VOICE_MAX_SECS, voiceNote,
 } from "./media";
 import { FILE_ID, MAX_FILE_BYTES, type Nest, NestError, nestFrom } from "./nest";
+import { botUsername, type ChatFace, chatGone, faceOf, messageLink, type Pin, pinOf, TelegramError, telegramFrom } from "./telegram";
 import type { NestEvent } from "./nest-webhook";
 
 /** Live agents a guild may have at once (nest's grant bounds the whole app too). */
@@ -40,6 +41,9 @@ const NO_FILES_ROUTE_MS = 10 * 60_000;
 const FILE_NOTES_ROOM = 700;
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
+const MINUTE = 60_000;
+/** Pins kept per Telegram group, the newest. */
+const MAX_TG_PINS = 200;
 /** How long a channel's or the @everyone role's permissions are trusted from cache. */
 const CACHE_MS = HOUR;
 /** Channels and categories (not threads) agents may have made in a server at once. */
@@ -356,6 +360,15 @@ export class GuildDO extends DurableObject<Env> {
         state TEXT NOT NULL, ms INTEGER NOT NULL, shown TEXT NOT NULL DEFAULT '', checked INTEGER NOT NULL DEFAULT 0, touches TEXT NOT NULL DEFAULT '{}', post TEXT NOT NULL DEFAULT '', message_id TEXT);
       CREATE TABLE IF NOT EXISTS made_roles (role_id TEXT PRIMARY KEY, agent TEXT NOT NULL, ms INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS made_events (event_id TEXT PRIMARY KEY, agent TEXT NOT NULL, ms INTEGER NOT NULL);
+    `);
+    // Telegram groups linked to this server, and what was pinned in them (src/telegram.ts): `seq` orders the pins as
+    // the bot learned of them, the cursor an agent reads new ones by.
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS tg_chats (
+        chat TEXT PRIMARY KEY, title TEXT NOT NULL, type TEXT NOT NULL, username TEXT, linked_ms INTEGER NOT NULL, linked_by TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS tg_pins (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, chat TEXT NOT NULL, message_id INTEGER NOT NULL, pinned_ms INTEGER, pinned_by TEXT,
+        author TEXT, sent_ms INTEGER, text TEXT NOT NULL, seen_ms INTEGER NOT NULL, UNIQUE (chat, message_id));
     `);
   }
 
@@ -2253,6 +2266,158 @@ export class GuildDO extends DurableObject<Env> {
     else if (kind === "ask") this.sql.exec("UPDATE ask_posts SET message_id = ? WHERE agent_id = ? AND ask = ?", m, a, b);
   }
 
+  // ---- Telegram groups (src/telegram.ts) ----
+
+  /** A Telegram group linked to this server: its code was sent there (POST /hooks/telegram). */
+  telegramLinked(guildId: string, chat: ChatFace, by: string): void {
+    this.bind(guildId);
+    this.sql.exec(
+      `INSERT INTO tg_chats (chat, title, type, username, linked_ms, linked_by) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT (chat) DO UPDATE SET title = excluded.title, type = excluded.type, username = excluded.username, linked_ms = excluded.linked_ms, linked_by = excluded.linked_by`,
+      chat.id, chat.title, chat.type, chat.username, Date.now(), by.slice(0, 200),
+    );
+  }
+
+  /** A group no longer linked here (the bot left it, it was linked elsewhere, or Telegram won't serve it): its pins go too. */
+  telegramUnlinked(guildId: string, chat: string): void {
+    this.bind(guildId);
+    this.sql.exec("DELETE FROM tg_chats WHERE chat = ?", chat);
+    this.sql.exec("DELETE FROM tg_pins WHERE chat = ?", chat);
+  }
+
+  /** A group became a supergroup, with a new id. */
+  telegramMigrated(guildId: string, from: string, to: string): void {
+    this.bind(guildId);
+    this.sql.exec("UPDATE OR REPLACE tg_chats SET chat = ?, type = 'supergroup' WHERE chat = ?", to, from);
+    this.sql.exec("UPDATE OR REPLACE tg_pins SET chat = ? WHERE chat = ?", to, from);
+  }
+
+  /** A linked group's new name. */
+  telegramTitle(guildId: string, chat: ChatFace): void {
+    this.bind(guildId);
+    this.sql.exec("UPDATE tg_chats SET title = ?, username = ? WHERE chat = ?", chat.title, chat.username, chat.id);
+  }
+
+  /**
+   * A message pinned in a linked group; false when the group isn't linked here or nothing is new. Telegram sending the
+   * same pin again changes nothing; one found pinned, then told of, gets its time; one pinned again later is new.
+   */
+  telegramPin(guildId: string, chat: ChatFace, pin: Pin, now = Date.now()): boolean {
+    this.bind(guildId);
+    if (!this.sql.exec("SELECT 1 FROM tg_chats WHERE chat = ?", chat.id).toArray().length) return false;
+    this.telegramTitle(guildId, chat);
+    const old = this.sql.exec<{ seq: number; pinned_ms: number | null }>("SELECT seq, pinned_ms FROM tg_pins WHERE chat = ? AND message_id = ?", chat.id, pin.message_id).toArray()[0];
+    if (old) {
+      if (pin.pinned_ms === null || old.pinned_ms === pin.pinned_ms) return false;
+      if (old.pinned_ms === null || pin.pinned_ms < old.pinned_ms) {
+        this.sql.exec("UPDATE tg_pins SET pinned_ms = ?, pinned_by = ? WHERE seq = ?", pin.pinned_ms, pin.pinned_by, old.seq);
+        return false;
+      }
+      this.sql.exec("DELETE FROM tg_pins WHERE seq = ?", old.seq);
+    }
+    this.sql.exec(
+      "INSERT INTO tg_pins (chat, message_id, pinned_ms, pinned_by, author, sent_ms, text, seen_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      chat.id, pin.message_id, pin.pinned_ms, pin.pinned_by, pin.author, pin.sent_ms, pin.text, now,
+    );
+    this.sql.exec("DELETE FROM tg_pins WHERE chat = ? AND seq NOT IN (SELECT seq FROM tg_pins WHERE chat = ? ORDER BY seq DESC LIMIT ?)", chat.id, chat.id, MAX_TG_PINS);
+    return true;
+  }
+
+  private tgRefreshedMs = 0;
+
+  /**
+   * Each linked group's current pin, from Telegram: one pinned while the bot was away, or before it was added, is found
+   * this way. At most once a minute. The directory decides which server a group is linked to: one it says is linked
+   * elsewhere (a move this server wasn't told of) is dropped here; one Telegram won't serve the bot any more is unlinked.
+   */
+  private async telegramRefresh(now = Date.now()): Promise<void> {
+    const tg = telegramFrom(this.env);
+    if (!tg || now - this.tgRefreshedMs < MINUTE) return;
+    this.tgRefreshedMs = now;
+    const guildId = this.guildId();
+    const chats = this.sql.exec<{ chat: string }>("SELECT chat FROM tg_chats").toArray();
+    for (const { chat } of chats) {
+      if ((await directory(this.env).telegramGuild(chat)) !== guildId) {
+        this.telegramUnlinked(guildId, chat);
+        continue;
+      }
+      try {
+        const got = await tg.getChat(chat);
+        if (got.pinned_message) this.telegramPin(guildId, { ...faceOf(got), id: chat }, pinOf(got.pinned_message, null));
+      } catch (e) {
+        if (!chatGone(e)) continue;
+        // Only this server's link: the group may have been linked to another meanwhile.
+        if (await directory(this.env).telegramGone(chat, guildId)) this.telegramUnlinked(guildId, chat);
+      }
+    }
+  }
+
+  private async telegramLinkCode(): Promise<ToolOutcome> {
+    if (!telegramFrom(this.env)) return { error: "No Telegram bot is set up for this app: its operator sets TELEGRAM_BOT_TOKEN." };
+    const bot = await botUsername(this.env);
+    const r = await directory(this.env).telegramCode(this.guildId());
+    if ("error" in r) return { error: r.error };
+    return {
+      result: {
+        code: r.code, bot: `@${bot}`, send: `/link@${bot} ${r.code}`, expires_at: new Date(r.expires_ms).toISOString(),
+        how: `Someone in the Telegram group adds @${bot} to it, then sends the line in \`send\` there. The bot answers in the group, and from then on what's pinned there reaches this server's agents (telegram_pins). The code works for one group, for an hour.`,
+      },
+    };
+  }
+
+  private chatView(c: { chat: string; title: string; type: string; username: string | null; linked_ms: number; linked_by: string }) {
+    const pins = this.sql.exec<{ n: number; last: number | null }>("SELECT COUNT(*) AS n, MAX(COALESCE(pinned_ms, seen_ms)) AS last FROM tg_pins WHERE chat = ?", c.chat).one();
+    return {
+      chat_id: c.chat, title: c.title, type: c.type, ...(c.username ? { link: `https://t.me/${c.username}` } : {}),
+      linked_at: new Date(c.linked_ms).toISOString(), linked_by: c.linked_by, pins: pins.n, ...(pins.last ? { last_pin_at: new Date(pins.last).toISOString() } : {}),
+    };
+  }
+
+  private async telegramChats(): Promise<ToolOutcome> {
+    await this.telegramRefresh();
+    const chats = this.sql.exec<{ chat: string; title: string; type: string; username: string | null; linked_ms: number; linked_by: string }>(
+      "SELECT chat, title, type, username, linked_ms, linked_by FROM tg_chats ORDER BY title COLLATE NOCASE",
+    ).toArray();
+    return { result: { chats: chats.map((c) => this.chatView(c)) } };
+  }
+
+  private async telegramPins(args: Record<string, unknown>): Promise<ToolOutcome> {
+    const after = args.after === undefined ? null : Number(args.after);
+    if (after !== null && !(Number.isSafeInteger(after) && after >= 0)) return { error: "after is a number: the next_after an earlier call gave" };
+    const chat = args.chat_id === undefined ? null : String(args.chat_id);
+    const limit = args.limit === undefined ? 20 : Number(args.limit);
+    if (!(Number.isInteger(limit) && limit >= 1 && limit <= 50)) return { error: "limit is 1-50" };
+    await this.telegramRefresh();
+    const where = [after !== null ? "p.seq > ?" : "1", chat !== null ? "p.chat = ?" : "1"].join(" AND ");
+    const params = [...(after !== null ? [after] : []), ...(chat !== null ? [chat] : [])];
+    type Row = { seq: number; chat: string; title: string; username: string | null; message_id: number; pinned_ms: number | null; pinned_by: string | null; author: string | null; sent_ms: number | null; text: string; seen_ms: number };
+    // With a cursor, the oldest first from it; without, the newest `limit`. Either way they're given oldest first.
+    const rows = this.sql.exec<Row>(
+      `SELECT p.seq, p.chat, c.title, c.username, p.message_id, p.pinned_ms, p.pinned_by, p.author, p.sent_ms, p.text, p.seen_ms
+       FROM tg_pins p JOIN tg_chats c ON c.chat = p.chat WHERE ${where} ORDER BY p.seq ${after !== null ? "ASC" : "DESC"} LIMIT ?`,
+      ...params, limit + 1,
+    ).toArray();
+    const more = rows.length > limit;
+    const page = rows.slice(0, limit);
+    if (after === null) page.reverse();
+    const iso = (ms: number | null) => (ms === null ? undefined : new Date(ms).toISOString());
+    const last = this.sql.exec<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM tg_pins").one().seq ?? 0;
+    return {
+      result: {
+        pins: page.map((p) => ({
+          seq: p.seq, chat_id: p.chat, chat: p.title, message_id: p.message_id, text: p.text,
+          ...(p.author ? { author: p.author } : {}), ...(p.sent_ms ? { sent_at: iso(p.sent_ms) } : {}),
+          ...(p.pinned_ms ? { pinned_at: iso(p.pinned_ms) } : { found_pinned_at: iso(p.seen_ms) }), ...(p.pinned_by ? { pinned_by: p.pinned_by } : {}),
+          ...(messageLink({ id: p.chat, username: p.username }, p.message_id) ? { link: messageLink({ id: p.chat, username: p.username }, p.message_id) } : {}),
+        })),
+        // Where the next check starts: after this page, or after everything when this was the newest.
+        next_after: after !== null && more ? page[page.length - 1]!.seq : Math.max(last, after ?? 0),
+        // With `after`: more new pins than fit, so ask again from next_after. Without: older pins than these exist.
+        ...(after !== null ? { more } : { older: more }),
+      },
+    };
+  }
+
   // ---- the agents' tools (src/mcp.ts) ----
 
   async mcpCall(guildId: string, caller: { agent: string; name: string }, tool: string, args: Record<string, unknown>, callKey: string | null): Promise<McpOutcome> {
@@ -2272,7 +2437,7 @@ export class GuildDO extends DurableObject<Env> {
       // Pictures are big and the tool only reads: nothing is kept for a retry, which reads again.
       if ("content" in out) return out;
     } catch (e) {
-      if (e instanceof DiscordError || e instanceof NestError || e instanceof Permanent || e instanceof Retry) out = { error: e.message.slice(0, 500) };
+      if (e instanceof DiscordError || e instanceof NestError || e instanceof TelegramError || e instanceof Permanent || e instanceof Retry) out = { error: e.message.slice(0, 500) };
       else throw e;
     }
     if (cacheKey && "result" in out) this.sql.exec("INSERT OR REPLACE INTO mcp_calls (key, result, ms) VALUES (?, ?, ?)", cacheKey, JSON.stringify(out), Date.now());
@@ -2300,6 +2465,12 @@ export class GuildDO extends DurableObject<Env> {
       return v && /^\d{1,25}$/.test(v) ? v : null;
     };
     switch (tool) {
+      case "telegram_link_code":
+        return this.telegramLinkCode();
+      case "telegram_chats":
+        return this.telegramChats();
+      case "telegram_pins":
+        return this.telegramPins(args);
       case "send_message": {
         const channel = snowflake("channel_id");
         const content = str("content")?.trim() ?? "";

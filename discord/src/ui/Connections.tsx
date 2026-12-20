@@ -9,7 +9,18 @@ import { Monogram } from "./App";
  * Services that need a few things filled in a particular way. Google's MCP servers register no client for
  * nest, so a person registers one in Google Cloud ("AI agent" checked, nest's callback as its redirect URI).
  */
-const PRESETS: { name: string; url: string; kind: "oauth" | "identity"; scopes: string[]; own_client: boolean; authorize_params?: Record<string, string>; hint: string }[] = [
+const PRESETS: {
+  name: string;
+  /** The MCP server, or (`/…`) a path of this app's own. */
+  url: string;
+  kind: "oauth" | "identity";
+  scopes: string[];
+  own_client: boolean;
+  authorize_params?: Record<string, string>;
+  /** Whether "Ask in Discord before each action" starts ticked (it does unless a preset only reads). */
+  ask?: boolean;
+  hint: string;
+}[] = [
   {
     name: "Google Calendar",
     url: "https://calendarmcp.googleapis.com/mcp/v1",
@@ -33,7 +44,19 @@ const PRESETS: { name: string; url: string; kind: "oauth" | "identity"; scopes: 
     own_client: false,
     hint: "The boards of the projects linked to this Discord server, in the projects app (its owner links them there). Agents read tasks and propose new ones; nothing else.",
   },
+  {
+    name: "Telegram pins",
+    url: "/mcp/telegram",
+    kind: "identity",
+    scopes: [],
+    own_client: false,
+    ask: false,
+    hint: "What's pinned in the Telegram groups linked to this server, from this app's Telegram bot. An agent with it gives out a link code; someone adds the bot to a group and sends the code there. Agents only read pins, so it doesn't ask before each one.",
+  },
 ];
+
+/** A preset's URL: its own, or this app's for a path. */
+const presetUrl = (u: string) => (u.startsWith("/") ? `${window.location.origin}${u}` : u);
 
 const host = (url: string) => {
   try {
@@ -278,10 +301,11 @@ function ConnectForm({ guild, reload }: { guild: string; reload: () => Promise<v
           <button
             key={p.name}
             type="button"
-            className={`text-button${name === p.name && url === p.url ? " chosen" : ""}`}
+            className={`text-button${name === p.name && url === presetUrl(p.url) ? " chosen" : ""}`}
             onClick={() => {
               setName(p.name);
-              setUrl(p.url);
+              setUrl(presetUrl(p.url));
+              setAsk(p.ask ?? true);
               setKind(p.kind);
               setScopes(p.scopes.join("\n"));
               setOwnClient(p.own_client);

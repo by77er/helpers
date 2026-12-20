@@ -39,6 +39,7 @@ export default defineConfig({
                 DISCORD_BOT_TOKEN: "bot-token",
                 ADMIN_TOKEN: "admin-token",
                 DISCORD_CLIENT_SECRET: "client-secret",
+                TELEGRAM_BOT_TOKEN: "123456:tg-test-token",
                 DISCORD_PUBLIC_KEY: hex((await crypto.subtle.exportKey("raw", discordKey.publicKey)) as ArrayBuffer),
                 TEST_DISCORD_PRIVATE_KEY: await jwk(discordKey.privateKey),
                 TEST_NEST_PRIVATE_KEY: await jwk(nestKey.privateKey),
