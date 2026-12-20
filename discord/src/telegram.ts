@@ -100,7 +100,7 @@ export type Event =
   | { kind: "link_here"; chat_id: string; message_id: number }
   | { kind: "start"; chat_id: string }
   | { kind: "added"; chat_id: string }
-  | { kind: "gone"; chat_id: string }
+  | { kind: "gone"; chat_id: string; at_ms: number }
   | { kind: "migrated"; from: string; to: string }
   | { kind: "title"; chat: ChatFace };
 
@@ -169,7 +169,7 @@ export function interpret(u: TgUpdate, bot: string): Event | null {
     if (!GROUPS.has(cm.chat.type)) return null;
     const s = cm.new_chat_member.status;
     const was = cm.old_chat_member?.status ?? "left";
-    if (s === "left" || s === "kicked") return { kind: "gone", chat_id: String(cm.chat.id) };
+    if (s === "left" || s === "kicked") return { kind: "gone", chat_id: String(cm.chat.id), at_ms: cm.date * 1000 };
     // Added, not promoted or restricted in a group it was already in.
     if ((s === "member" || s === "administrator") && (was === "left" || was === "kicked")) return { kind: "added", chat_id: String(cm.chat.id) };
     return null;

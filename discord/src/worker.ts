@@ -133,7 +133,7 @@ async function telegramHook(request: Request, env: Env): Promise<Response> {
         await say(ev.chat.id, why, ev.message_id);
         break;
       }
-      if (r.previous && r.previous !== r.guild) await guild(env, r.previous).telegramUnlinked(r.previous, ev.chat.id);
+      // The server it was linked to before drops it on its next read (its reads show only what the directory links).
       const g = guild(env, r.guild);
       await g.telegramLinked(r.guild, ev.chat, ev.by);
       // What's pinned now, so the server sees it without waiting for the next pin.
@@ -146,15 +146,15 @@ async function telegramHook(request: Request, env: Env): Promise<Response> {
       await say(ev.chat_id, `To link this group, ask an agent on your Discord server for a code, then send /link@${bot} <code> here.`, ev.message_id);
       break;
     case "added":
+      await dir.telegramAdded(ev.chat_id);
       if (!(await dir.telegramGuild(ev.chat_id))) {
         await say(ev.chat_id, `Hi. I share what's pinned here with the agents of a Discord server, once the group is linked: ask an agent there for a code, then send /link@${bot} <code> here. Until then I keep nothing.`);
       }
       break;
-    case "gone": {
-      const g = await dir.telegramGone(ev.chat_id);
-      if (g) await guild(env, g).telegramUnlinked(g, ev.chat_id);
+    case "gone":
+      // The server drops the group on its next read, unless it turns out to have become a supergroup.
+      await dir.telegramGone(ev.chat_id, undefined, ev.at_ms);
       break;
-    }
     case "migrated": {
       const g = await dir.telegramMigrated(ev.from, ev.to);
       if (g) await guild(env, g).telegramMigrated(g, ev.from, ev.to);

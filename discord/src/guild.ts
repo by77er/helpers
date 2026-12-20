@@ -366,7 +366,8 @@ export class GuildDO extends DurableObject<Env> {
     // (`origin`) and its message id there: a group that became a supergroup (`chat`, now) numbers messages afresh.
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS tg_chats (
-        chat TEXT PRIMARY KEY, title TEXT NOT NULL, type TEXT NOT NULL, username TEXT, linked_ms INTEGER NOT NULL, linked_by TEXT NOT NULL);
+        chat TEXT PRIMARY KEY, title TEXT NOT NULL, type TEXT NOT NULL, username TEXT, linked_ms INTEGER NOT NULL, linked_by TEXT NOT NULL,
+        cut_seq INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS tg_pins (
         seq INTEGER PRIMARY KEY AUTOINCREMENT, chat TEXT NOT NULL, origin TEXT NOT NULL, message_id INTEGER NOT NULL, pinned_ms INTEGER, pinned_by TEXT,
         author TEXT, sent_ms INTEGER, text TEXT NOT NULL, seen_ms INTEGER NOT NULL, UNIQUE (origin, message_id));
@@ -2338,30 +2339,34 @@ export class GuildDO extends DurableObject<Env> {
     const cut = this.sql.exec<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM tg_pins WHERE chat = ? AND seq NOT IN (SELECT seq FROM tg_pins WHERE chat = ? ORDER BY seq DESC LIMIT ?)", chat.id, chat.id, MAX_TG_PINS).one().seq;
     if (cut !== null) {
       this.sql.exec("DELETE FROM tg_pins WHERE chat = ? AND seq <= ?", chat.id, cut);
-      if (cut > Number(this.meta("tg_cut_seq") ?? 0)) this.setMeta("tg_cut_seq", String(cut));
+      this.sql.exec("UPDATE tg_chats SET cut_seq = MAX(cut_seq, ?) WHERE chat = ?", cut, chat.id);
     }
     return true;
   }
 
   /**
-   * Make this server's groups the directory's, which decides: a group linked elsewhere is dropped, one that became a
-   * supergroup is followed to its new id (its pins kept), and one linked here that this server missed (a failed step)
-   * is listed. Each read does this first, so agents never see a group that isn't theirs. One synchronous step after
-   * the directory answers, acting only on links as they were read.
+   * Make this server's groups the directory's, which decides; this is the only place a group's pins are deleted. A group
+   * linked elsewhere is dropped; one that became a supergroup is followed to its new id, its pins kept; one the bot just
+   * left is kept a while, unshown, in case Telegram tells next that it became a supergroup; one linked here that this
+   * server missed (a failed step) is listed. One synchronous step after the directory answers, acting only on links as
+   * they were read. The groups to show: reads show nothing else, so a write that raced a move is never seen.
    */
-  private async telegramSync(): Promise<void> {
+  private async telegramSync(): Promise<Set<string>> {
     const guildId = this.guildId();
     const before = new Map(this.sql.exec<{ chat: string; linked_ms: number }>("SELECT chat, linked_ms FROM tg_chats").toArray().map((r) => [r.chat, r.linked_ms]));
-    const { linked, moved } = await directory(this.env).telegramReconcile(guildId, [...before.keys()]);
+    const { linked, moved, held } = await directory(this.env).telegramReconcile(guildId, [...before.keys()]);
     for (const { from, to } of moved) this.telegramMigrated(guildId, from, to);
     const mine = new Set(linked);
+    const keep = new Set([...moved.map((m) => m.from), ...held]);
     // Unlinked only as read: a group linked here again while the directory answered keeps its new link.
-    for (const [chat, linkedMs] of before) if (!mine.has(chat) && !moved.some((m) => m.from === chat)) this.telegramUnlinked(guildId, chat, linkedMs);
+    for (const [chat, linkedMs] of before) if (!mine.has(chat) && !keep.has(chat)) this.telegramUnlinked(guildId, chat, linkedMs);
     for (const chat of linked) {
-      if (this.sql.exec("SELECT 1 FROM tg_chats WHERE chat = ?", chat).toArray().length) continue;
+      // One this server listed when it asked, and doesn't now, was dropped meanwhile: not listed again on an older answer.
+      if (before.has(chat) || this.sql.exec("SELECT 1 FROM tg_chats WHERE chat = ?", chat).toArray().length) continue;
       // Its name comes with the refresh's getChat, or its next pin.
       this.telegramLinked(guildId, { id: chat, title: "a Telegram group", type: chat.startsWith("-100") ? "supergroup" : "group", username: null }, "");
     }
+    return mine;
   }
 
   private tgRefreshedMs = 0;
@@ -2398,10 +2403,10 @@ export class GuildDO extends DurableObject<Env> {
     return true;
   }
 
-  /** Before a read: the directory's groups, Telegram's current pins, and the directory again if Telegram was asked. */
-  private async telegramFresh(): Promise<void> {
-    await this.telegramSync();
-    if (await this.telegramRefresh()) await this.telegramSync();
+  /** Before a read: the directory's groups, Telegram's current pins, and the directory again if Telegram was asked. The groups to show. */
+  private async telegramFresh(): Promise<Set<string>> {
+    const shown = await this.telegramSync();
+    return (await this.telegramRefresh()) ? this.telegramSync() : shown;
   }
 
   private async telegramLinkCode(): Promise<ToolOutcome> {
@@ -2426,9 +2431,9 @@ export class GuildDO extends DurableObject<Env> {
   }
 
   private async telegramChats(): Promise<ToolOutcome> {
-    await this.telegramFresh();
+    const shown = JSON.stringify([...(await this.telegramFresh())]);
     const chats = this.sql.exec<{ chat: string; title: string; type: string; username: string | null; linked_ms: number; linked_by: string }>(
-      "SELECT chat, title, type, username, linked_ms, linked_by FROM tg_chats ORDER BY title COLLATE NOCASE",
+      "SELECT chat, title, type, username, linked_ms, linked_by FROM tg_chats WHERE chat IN (SELECT value FROM json_each(?)) ORDER BY title COLLATE NOCASE", shown,
     ).toArray();
     return { result: { chats: chats.map((c) => this.chatView(c)) } };
   }
@@ -2439,9 +2444,11 @@ export class GuildDO extends DurableObject<Env> {
     const chat = args.chat_id === undefined ? null : String(args.chat_id);
     const limit = args.limit === undefined ? 20 : Number(args.limit);
     if (!(Number.isInteger(limit) && limit >= 1 && limit <= 50)) return { error: "limit is 1-50" };
-    await this.telegramFresh();
-    const where = [after !== null ? "p.seq > ?" : "1", chat !== null ? "p.chat = ?" : "1"].join(" AND ");
-    const params = [...(after !== null ? [after] : []), ...(chat !== null ? [chat] : [])];
+    const shown = JSON.stringify([...(await this.telegramFresh())].filter((c) => chat === null || c === chat));
+    // The groups this read covers: the server's, as the directory links them (and the one asked for).
+    const scope = "c.chat IN (SELECT value FROM json_each(?))";
+    const where = [scope, after !== null ? "p.seq > ?" : "1"].join(" AND ");
+    const params = [shown, ...(after !== null ? [after] : [])];
     type Row = { seq: number; chat: string; origin: string; title: string; username: string | null; message_id: number; pinned_ms: number | null; pinned_by: string | null; author: string | null; sent_ms: number | null; text: string; seen_ms: number };
     // With a cursor, the oldest first from it; without, the newest `limit`. Either way they're given oldest first.
     const rows = this.sql.exec<Row>(
@@ -2455,7 +2462,8 @@ export class GuildDO extends DurableObject<Env> {
     const iso = (ms: number | null) => (ms === null ? undefined : new Date(ms).toISOString());
     // A link only into the chat the message is in: a pin from a basic group that became a supergroup has none.
     const link = (p: Row) => (p.origin === p.chat ? messageLink({ id: p.chat, username: p.username }, p.message_id) : null);
-    const last = this.sql.exec<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM tg_pins").one().seq ?? 0;
+    const last = this.sql.exec<{ seq: number | null }>(`SELECT MAX(p.seq) AS seq FROM tg_pins p JOIN tg_chats c ON c.chat = p.chat WHERE ${scope}`, shown).one().seq ?? 0;
+    const cut = this.sql.exec<{ seq: number | null }>(`SELECT MAX(c.cut_seq) AS seq FROM tg_chats c WHERE ${scope}`, shown).one().seq ?? 0;
     return {
       result: {
         pins: page.map((p) => ({
@@ -2469,7 +2477,7 @@ export class GuildDO extends DurableObject<Env> {
         // With `after`: more new pins than fit, so ask again from next_after. Without: older pins than these exist.
         ...(after !== null ? { more } : { older: more }),
         // Pins after the cursor that were let go (a group's oldest beyond its 200) before they were read.
-        ...(after !== null && after < Number(this.meta("tg_cut_seq") ?? 0) ? { missed: true } : {}),
+        ...(after !== null && after < cut ? { missed: true } : {}),
       },
     };
   }

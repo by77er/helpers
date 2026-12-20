@@ -73,6 +73,11 @@ export class DirectoryDO extends DurableObject<Env> {
     return { guild: row.guild, previous };
   }
 
+  /** The bot was added to a group: a link its leaving ended no longer carries to a supergroup. */
+  telegramAdded(chat: string): void {
+    this.sql.exec("DELETE FROM tg_gone WHERE chat = ?", chat);
+  }
+
   /** The server a Telegram chat is linked to, or null. */
   telegramGuild(chat: string): string | null {
     return this.sql.exec<{ guild: string }>("SELECT guild FROM tg_chats WHERE chat = ?", chat).toArray()[0]?.guild ?? null;
@@ -80,11 +85,15 @@ export class DirectoryDO extends DurableObject<Env> {
 
   /**
    * Unlink a chat (the bot left it, or Telegram won't serve it): the server it was linked to, or null. With `guild`, only
-   * a link to that server.
+   * a link to that server; with `atMs` (when the bot left), only a link made before then.
    */
-  telegramGone(chat: string, guild?: string): string | null {
+  telegramGone(chat: string, guild?: string, atMs?: number): string | null {
     const g = this.telegramGuild(chat);
     if (g === null || (guild !== undefined && g !== guild)) return null;
+    // Telegram telling late of a removal that came before the group was linked again: the newer link stays. Telegram's
+    // times are whole seconds, so only a link from a later second is newer.
+    const linkedMs = this.sql.exec<{ linked_ms: number }>("SELECT linked_ms FROM tg_chats WHERE chat = ?", chat).one().linked_ms;
+    if (atMs !== undefined && linkedMs >= atMs + 1000) return null;
     this.sql.exec("DELETE FROM tg_chats WHERE chat = ?", chat);
     this.sql.exec("INSERT OR REPLACE INTO tg_gone (chat, guild, ms) VALUES (?, ?, ?)", chat, g, Date.now());
     return g;
@@ -106,19 +115,22 @@ export class DirectoryDO extends DurableObject<Env> {
   }
 
   /**
-   * What a server should list: the groups linked to it, and, of the groups it lists (`local`) that aren't, those that
-   * became a supergroup now linked to it (old id → new).
+   * What a server should list: the groups linked to it; of the groups it lists (`local`) that aren't, those that became
+   * a supergroup now linked to it (old id → new); and those the bot just left (`held`), whose pins it keeps, unshown,
+   * for a migration Telegram may tell of next.
    */
-  telegramReconcile(guild: string, local: string[]): { linked: string[]; moved: { from: string; to: string }[] } {
+  telegramReconcile(guild: string, local: string[], now = Date.now()): { linked: string[]; moved: { from: string; to: string }[]; held: string[] } {
     const linked = this.sql.exec<{ chat: string }>("SELECT chat FROM tg_chats WHERE guild = ?", guild).toArray().map((r) => r.chat);
     const mine = new Set(linked);
     const moved: { from: string; to: string }[] = [];
+    const held: string[] = [];
     for (const chat of local) {
       if (mine.has(chat)) continue;
       const to = this.sql.exec<{ to_chat: string }>("SELECT to_chat FROM tg_moves WHERE from_chat = ?", chat).toArray()[0]?.to_chat;
       if (to && mine.has(to)) moved.push({ from: chat, to });
+      else if (this.sql.exec("SELECT 1 FROM tg_gone WHERE chat = ? AND guild = ? AND ms >= ?", chat, guild, now - GONE_KEPT_MS).toArray().length) held.push(chat);
     }
-    return { linked, moved };
+    return { linked, moved, held };
   }
 
   record(agent: string, guild: string | null): void {

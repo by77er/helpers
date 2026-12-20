@@ -32,8 +32,8 @@ describe("interpret", () => {
 
   it("sees the bot added, removed, a group migrated or renamed, and ignores the rest", () => {
     const member = (status: string, type = "group") => ({ update_id: 1, my_chat_member: { chat: { ...chat, type }, from: { id: 1 }, date: 1, new_chat_member: { status, user: { id: 9 } } } });
-    expect(interpret(member("kicked") as any, "b")).toEqual({ kind: "gone", chat_id: "-1001" });
-    expect(interpret(member("left") as any, "b")).toEqual({ kind: "gone", chat_id: "-1001" });
+    expect(interpret(member("kicked") as any, "b")).toEqual({ kind: "gone", chat_id: "-1001", at_ms: 1000 });
+    expect(interpret(member("left") as any, "b")).toEqual({ kind: "gone", chat_id: "-1001", at_ms: 1000 });
     expect(interpret(member("administrator") as any, "b")).toEqual({ kind: "added", chat_id: "-1001" });
     expect(interpret(member("member", "channel") as any, "b")).toBeNull();
     expect(interpret(msg({ migrate_to_chat_id: -1002 }), "b")).toEqual({ kind: "migrated", from: "-1001", to: "-1002" });
