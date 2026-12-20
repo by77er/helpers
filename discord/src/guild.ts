@@ -2292,10 +2292,26 @@ export class GuildDO extends DurableObject<Env> {
     this.sql.exec("DELETE FROM tg_pins WHERE chat = ?", chat);
   }
 
-  /** A group became a supergroup, with a new id. */
-  telegramMigrated(guildId: string, from: string, to: string): void {
+  /**
+   * A group became a supergroup, with a new id. `carried`: its link was carried over after the bot was told it left, so
+   * its pins were held unshown, and a cursor may have passed them meanwhile: they're numbered anew, as new.
+   */
+  telegramMigrated(guildId: string, from: string, to: string, carried = false): void {
     this.bind(guildId);
+    if (carried) {
+      type P = { origin: string; message_id: number; pinned_ms: number | null; pinned_by: string | null; author: string | null; sent_ms: number | null; text: string; seen_ms: number };
+      const pins = this.sql.exec<P>("SELECT origin, message_id, pinned_ms, pinned_by, author, sent_ms, text, seen_ms FROM tg_pins WHERE chat = ? ORDER BY seq", from).toArray();
+      this.sql.exec("DELETE FROM tg_pins WHERE chat = ?", from);
+      for (const p of pins) {
+        this.sql.exec(
+          "INSERT INTO tg_pins (chat, origin, message_id, pinned_ms, pinned_by, author, sent_ms, text, seen_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          from, p.origin, p.message_id, p.pinned_ms, p.pinned_by, p.author, p.sent_ms, p.text, p.seen_ms,
+        );
+      }
+    }
+    const cut = this.sql.exec<{ seq: number | null }>("SELECT MAX(cut_seq) AS seq FROM tg_chats WHERE chat IN (?, ?)", from, to).one().seq ?? 0;
     this.sql.exec("UPDATE OR REPLACE tg_chats SET chat = ?, type = 'supergroup' WHERE chat = ?", to, from);
+    this.sql.exec("UPDATE tg_chats SET cut_seq = MAX(cut_seq, ?) WHERE chat = ?", cut, to);
     this.sql.exec("UPDATE tg_pins SET chat = ? WHERE chat = ?", to, from);
   }
 
@@ -2312,16 +2328,18 @@ export class GuildDO extends DurableObject<Env> {
    * - A pin found first (no time), then told of, gets its time; one pinned again after it was found is new.
    * - A pin older than the one kept (a late retry) changes nothing; a newer one is new.
    */
-  telegramPin(guildId: string, chat: ChatFace, pin: Pin, restore = true, now = Date.now()): boolean {
+  telegramPin(guildId: string, chat: ChatFace, pin: Pin, restore = true, origin = chat.id, now = Date.now()): boolean {
     this.bind(guildId);
     if (!this.sql.exec("SELECT 1 FROM tg_chats WHERE chat = ?", chat.id).toArray().length) {
       if (!restore) return false;
       this.telegramLinked(guildId, chat, "");
     }
-    this.telegramTitle(guildId, chat);
+    if (origin === chat.id) this.telegramTitle(guildId, chat);
     const old = this.sql.exec<{ seq: number; pinned_ms: number | null; seen_ms: number }>(
-      "SELECT seq, pinned_ms, seen_ms FROM tg_pins WHERE origin = ? AND message_id = ?", chat.id, pin.message_id,
+      "SELECT seq, pinned_ms, seen_ms FROM tg_pins WHERE origin = ? AND message_id = ?", origin, pin.message_id,
     ).toArray()[0];
+    // Found pinned in a supergroup that was a basic group: the same message under its new id, once kept from the old.
+    if (!old && pin.pinned_ms === null && this.sql.exec("SELECT 1 FROM tg_pins WHERE chat = ? AND origin != ? AND sent_ms IS ? AND text = ?", chat.id, origin, pin.sent_ms, pin.text).toArray().length) return false;
     if (old) {
       if (pin.pinned_ms === null || old.pinned_ms === pin.pinned_ms) return false;
       if (old.pinned_ms === null && pin.pinned_ms <= old.seen_ms) {
@@ -2333,7 +2351,7 @@ export class GuildDO extends DurableObject<Env> {
     }
     this.sql.exec(
       "INSERT INTO tg_pins (chat, origin, message_id, pinned_ms, pinned_by, author, sent_ms, text, seen_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      chat.id, chat.id, pin.message_id, pin.pinned_ms, pin.pinned_by, pin.author, pin.sent_ms, pin.text, now,
+      chat.id, origin, pin.message_id, pin.pinned_ms, pin.pinned_by, pin.author, pin.sent_ms, pin.text, now,
     );
     // The oldest beyond the limit go; a reader whose cursor is before them is told it missed some.
     const cut = this.sql.exec<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM tg_pins WHERE chat = ? AND seq NOT IN (SELECT seq FROM tg_pins WHERE chat = ? ORDER BY seq DESC LIMIT ?)", chat.id, chat.id, MAX_TG_PINS).one().seq;
@@ -2355,7 +2373,7 @@ export class GuildDO extends DurableObject<Env> {
     const guildId = this.guildId();
     const before = new Map(this.sql.exec<{ chat: string; linked_ms: number }>("SELECT chat, linked_ms FROM tg_chats").toArray().map((r) => [r.chat, r.linked_ms]));
     const { linked, moved, held } = await directory(this.env).telegramReconcile(guildId, [...before.keys()]);
-    for (const { from, to } of moved) this.telegramMigrated(guildId, from, to);
+    for (const { from, to, carried } of moved) this.telegramMigrated(guildId, from, to, carried);
     const mine = new Set(linked);
     const keep = new Set([...moved.map((m) => m.from), ...held]);
     // Unlinked only as read: a group linked here again while the directory answered keeps its new link.
@@ -2393,10 +2411,12 @@ export class GuildDO extends DurableObject<Env> {
       } catch (e) {
         if (e instanceof TelegramError && e.migrateTo) {
           // A missed migration: Telegram names the supergroup the group became.
-          if ((await dir.telegramMigrated(chat, e.migrateTo)) === guildId) this.telegramMigrated(guildId, chat, e.migrateTo);
+          const m = await dir.telegramMigrated(chat, e.migrateTo);
+          if (m?.guild === guildId) this.telegramMigrated(guildId, chat, e.migrateTo, m.carried);
         } else if (chatGone(e)) {
-          // Only this server's link: the group may have been linked to another meanwhile.
-          if (await dir.telegramGone(chat, guildId)) this.telegramUnlinked(guildId, chat);
+          // Only this server's link (the group may have been linked to another meanwhile). The sync after holds the
+          // group, as for the bot's leaving, and lets it go.
+          await dir.telegramGone(chat, guildId);
         }
       }
     }));

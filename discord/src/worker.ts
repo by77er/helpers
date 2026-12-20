@@ -107,8 +107,8 @@ async function telegramHook(request: Request, env: Env): Promise<Response> {
   const bot = await botUsername(env);
   switch (ev.kind) {
     case "pin": {
-      const g = await dir.telegramGuild(ev.chat.id);
-      if (g) await guild(env, g).telegramPin(g, ev.chat, ev.pin);
+      const to = await dir.telegramRoute(ev.chat.id);
+      if (to) await guild(env, to.guild).telegramPin(to.guild, { ...ev.chat, id: to.chat }, ev.pin, true, ev.chat.id);
       break;
     }
     case "title": {
@@ -148,7 +148,7 @@ async function telegramHook(request: Request, env: Env): Promise<Response> {
     case "added":
       await dir.telegramAdded(ev.chat_id);
       if (!(await dir.telegramGuild(ev.chat_id))) {
-        await say(ev.chat_id, `Hi. I share what's pinned here with the agents of a Discord server, once the group is linked: ask an agent there for a code, then send /link@${bot} <code> here. Until then I keep nothing.`);
+        await say(ev.chat_id, `Hi. I share what's pinned in a group with the agents of a Discord server once the group is linked. To link it: ask an agent there for a code, then send /link@${bot} <code> here.`);
       }
       break;
     case "gone":
@@ -156,8 +156,8 @@ async function telegramHook(request: Request, env: Env): Promise<Response> {
       await dir.telegramGone(ev.chat_id, undefined, ev.at_ms);
       break;
     case "migrated": {
-      const g = await dir.telegramMigrated(ev.from, ev.to);
-      if (g) await guild(env, g).telegramMigrated(g, ev.from, ev.to);
+      const m = await dir.telegramMigrated(ev.from, ev.to);
+      if (m) await guild(env, m.guild).telegramMigrated(m.guild, ev.from, ev.to, m.carried);
       break;
     }
     case "start":

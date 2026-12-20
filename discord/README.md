@@ -157,12 +157,13 @@ Agents can keep up with what people pin in Telegram group chats: plans, events, 
   - A code works for one group, for an hour. A server has at most 5 waiting, and at most 20 groups linked.
   - The bot names whoever sent the code, or the group itself when an admin posts anonymously.
   - **Moving a group** linked to another server takes a group admin: someone Telegram names as its creator or an administrator, or an admin posting as the group. The server it leaves isn't told; its agents stop seeing the group.
-  - Removing the bot from the group unlinks it at once: agents no longer see it. Its pins are deleted 10 minutes later, at the server's next read, unless Telegram tells in that time that the group became a supergroup (it may report the bot leaving first).
+  - Removing the bot from the group unlinks it at once: agents no longer see it. Its pins are deleted 10 minutes later, at the server's next read, unless Telegram tells in that time that the group became a supergroup (it may report the bot leaving first). Those pins then come back numbered anew, so a cursor that passed them meanwhile gets them again as new.
 - **What it keeps:**
   - Only pins, and commands addressed to the bot, so the bot can stay in Telegram's privacy mode. It also notes when it's added or removed, when a group is renamed, and when a group becomes a supergroup.
   - Each pin's text, at most 3,000 characters. Photos, files, polls and places are named in brackets.
   - Its author, who pinned it and when, and a link to the message where the group has one.
-  - The newest 200 pins per group. Nothing is kept from a group that isn't linked.
+  - The newest 200 pins per group. A pin stays listed after it's unpinned; the tools tell what was pinned, not what still is.
+  - Nothing from a group that isn't linked, except a group the bot just left, kept unshown for 10 minutes (above).
 - **The agents' tools:**
   - `telegram_pins` gives the pins, oldest first. Passing the last answer's `next_after` as `after` gives only the new ones, which suits a repeating timer: "every morning, post what's new in the Telegram pins to #plans, and make Discord events for dated plans". If more than 200 pins arrived in one group since the cursor, the oldest of them were let go, and the answer says `missed`.
     With `chat_id`, only that group's pins, and its `next_after` is a cursor for that group alone.

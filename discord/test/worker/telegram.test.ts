@@ -293,7 +293,7 @@ describe("telegram", () => {
     await one.call("telegram_chats");
     expect(await directory(env).telegramGuild(String(chat.id))).toBe(two.g);
 
-    // A refresh that read a link before the group was linked again here unlinks only the link it read.
+    // A sync that read a link before the group was linked again here unlinks only the link it read.
     const face = { id: String(chat.id), title: "Moving", type: "supergroup", username: null };
     state.telegram.refuse.clear();
     await guild(env, two.g).telegramLinked(two.g, face, "Ana");
@@ -377,7 +377,7 @@ describe("telegram", () => {
     const to = Number(`-100${++chatSeq}`);
     state.telegram.chats.set(String(to), { id: to, type: "supergroup", title: "Small" });
     // The directory's step ran; the server's didn't (the hook failed, or an agent read in between).
-    expect(await directory(env).telegramMigrated(String(basic.id), String(to))).toBe(g);
+    expect(await directory(env).telegramMigrated(String(basic.id), String(to))).toMatchObject({ guild: g, carried: false });
     expect((await call("telegram_chats")).structuredContent.chats.map((c: any) => [c.chat_id, c.linked_by])).toEqual([[String(to), "Ana (@ana)"]]);
     expect((await call("telegram_pins")).structuredContent.pins.map((p: any) => [p.chat_id, p.text])).toEqual([[String(to), "Picnic Sunday"]]);
     // Telegram sends the update again, and tells of it in the new supergroup too.
@@ -401,6 +401,41 @@ describe("telegram", () => {
     expect(await directory(env).telegramGuild(String(to))).toBe(g);
     expect((await call("telegram_chats")).structuredContent.chats.map((c: any) => [c.chat_id, c.title, c.linked_by])).toEqual([[String(to), "Small", "Ana (@ana)"]]);
     expect((await call("telegram_pins")).structuredContent.pins.map((p: any) => [p.chat_id, p.text])).toEqual([[String(to), "Picnic Sunday"]]);
+  });
+
+  it("a held group's pins a cursor passed are new to it once the group is followed as a supergroup", async () => {
+    const { call } = await server();
+    const other = group("Other");
+    const basic = group("Small", { basic: true });
+    await link(call, other);
+    await link(call, basic);
+    await pin(basic, 3, "Picnic Sunday");
+    const start = (await call("telegram_pins")).structuredContent.pins.at(-1).seq - 1;
+    // The bot is told it left; a read in between, with a newer pin elsewhere, moves the cursor past the held pin.
+    await telegramUpdate({ update_id: ++updateSeq, my_chat_member: { chat: basic, from: ana, date: nowS(), old_chat_member: { status: "member" }, new_chat_member: { status: "left", user: { id: 4242, is_bot: true } } } });
+    await pin(other, 9, "Later");
+    const gap = (await call("telegram_pins", { after: start })).structuredContent;
+    expect(gap.pins.map((p: any) => p.text)).toEqual(["Later"]);
+    // Then the migration: the held pin is numbered anew, so it's new to that cursor; a pin the old group's update brings
+    // late goes there too; Telegram finding the old pin under its new id isn't another.
+    const to = Number(`-100${++chatSeq}`);
+    const sup = { id: to, type: "supergroup", title: "Small" };
+    state.telegram.chats.set(String(to), { ...sup, pinned_message: { message_id: 1, date: 1_760_000_000, chat: sup, from: { id: 2, first_name: "Ben" }, text: "Picnic Sunday" } });
+    await telegramUpdate({ update_id: ++updateSeq, message: { message_id: 1, date: 1, chat: sup, from: ana, migrate_from_chat_id: basic.id } });
+    await pin(basic, 4, "Bring blankets");
+    const next = (await call("telegram_pins", { after: gap.next_after })).structuredContent;
+    expect(next.pins.map((p: any) => [p.chat_id, p.text, p.link ?? null])).toEqual([[String(to), "Picnic Sunday", null], [String(to), "Bring blankets", null]]);
+    expect(next.pins.some((p: any) => p.text === "Later")).toBe(false);
+  });
+
+  it("keeps the pins of a group Telegram refuses for 10 minutes, unshown", async () => {
+    const { g, call } = await server();
+    const chat = group("Refused");
+    await link(call, chat);
+    await pin(chat, 1, "Plans");
+    state.telegram.refuse.add(String(chat.id));
+    expect((await call("telegram_chats")).structuredContent.chats).toEqual([]);
+    expect(await runInDurableObject(guild(env, g), (_o, ctx) => ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM tg_pins").one().n)).toBe(1);
   });
 
   it("doesn't carry a link the bot's leaving ended once it's added again, or after 10 minutes", async () => {

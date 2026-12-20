@@ -82,7 +82,7 @@ function fakeHttp({ coldAnswers = 0 } = {}) {
       if (cold-- > 0) return json({}, 503);
       if (init.headers.authorization !== "Bearer admin-tok") return json({}, 401);
       if (u.pathname === "/admin/nest-webhook") return json({ webhook: "https://bot.test/hooks/nest", secret: "whsec_new" });
-      if (u.pathname === "/admin/setup") return json({ catalog: { capabilities: ["discord/discord"], templates: ["discord/assistant"] }, commands: ["agent"], interactions: { set: true, endpoint: "https://bot.test/interactions" }, gateway: { enabled: true } });
+      if (u.pathname === "/admin/setup") return json({ catalog: { capabilities: ["discord/discord"], templates: ["discord/assistant"] }, commands: ["agent"], interactions: { set: true, endpoint: "https://bot.test/interactions" }, gateway: { enabled: true }, telegram: { webhook: "https://bot.test/hooks/telegram", set: true, bot: "@pins_bot" } });
     }
     return json({ error: { message: `no ${u.pathname}` } }, 404);
   };
@@ -115,6 +115,13 @@ describe("provision", () => {
     const all = [...r.out, r.err].join("\n");
     for (const v of ["bot-tok", "client-sec", "admin-tok", "nest-admin", "nest_cli_new_tok", "whsec_new"]) expect(all).not.toContain(v);
     expect(r.err).toContain("Discord's interactions go to https://bot.test/interactions");
+  });
+
+  it("a Telegram bot's token goes in with the Worker's secrets, and setup says where its updates go", async () => {
+    const r = await go({ env: { ...SECRETS, TELEGRAM_BOT_TOKEN: "123:tg-secret" } });
+    expect(JSON.parse(r.runs[0].stdin)).toMatchObject({ TELEGRAM_BOT_TOKEN: "123:tg-secret" });
+    expect(r.err).toContain("Telegram: @pins_bot sends its updates to https://bot.test/hooks/telegram");
+    expect([...r.out, r.err].join("\n")).not.toContain("tg-secret");
   });
 
   it("later deploys keep nest's webhook secret, and under GitHub Actions mask what they make", async () => {

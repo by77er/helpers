@@ -32,7 +32,8 @@ export class DirectoryDO extends DurableObject<Env> {
     this.sql.exec("CREATE TABLE IF NOT EXISTS tg_chats (chat TEXT PRIMARY KEY, guild TEXT NOT NULL, linked_ms INTEGER NOT NULL)");
     // Basic groups that became supergroups (old id → new), so a server still listing the old id follows it; and links
     // just ended by the bot leaving, so a migration Telegram tells of after that (it may) keeps the link.
-    this.sql.exec("CREATE TABLE IF NOT EXISTS tg_moves (from_chat TEXT PRIMARY KEY, to_chat TEXT NOT NULL, ms INTEGER NOT NULL)");
+    // `carried`: the link came from a tombstone (the bot was told it left first).
+    this.sql.exec("CREATE TABLE IF NOT EXISTS tg_moves (from_chat TEXT PRIMARY KEY, to_chat TEXT NOT NULL, ms INTEGER NOT NULL, carried INTEGER NOT NULL DEFAULT 0)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS tg_gone (chat TEXT PRIMARY KEY, guild TEXT NOT NULL, ms INTEGER NOT NULL)");
   }
 
@@ -78,6 +79,18 @@ export class DirectoryDO extends DurableObject<Env> {
     this.sql.exec("DELETE FROM tg_gone WHERE chat = ?", chat);
   }
 
+  /**
+   * Where a pin made in `chat` goes: its server, and the chat it's kept under there (the supergroup a basic group became,
+   * for a pin Telegram tells of after the migration). Null when it isn't linked.
+   */
+  telegramRoute(chat: string): { guild: string; chat: string } | null {
+    const g = this.telegramGuild(chat);
+    if (g !== null) return { guild: g, chat };
+    const to = this.sql.exec<{ to_chat: string }>("SELECT to_chat FROM tg_moves WHERE from_chat = ?", chat).toArray()[0]?.to_chat;
+    const tg = to ? this.telegramGuild(to) : null;
+    return to && tg ? { guild: tg, chat: to } : null;
+  }
+
   /** The server a Telegram chat is linked to, or null. */
   telegramGuild(chat: string): string | null {
     return this.sql.exec<{ guild: string }>("SELECT guild FROM tg_chats WHERE chat = ?", chat).toArray()[0]?.guild ?? null;
@@ -101,17 +114,25 @@ export class DirectoryDO extends DurableObject<Env> {
 
   /**
    * A group became a supergroup, with a new id: its link moves with it, also one the bot's leaving the old group just
-   * ended. The server, or null. Told again, the same server.
+   * ended (`carried`). The server, or null. Told again, the same.
    */
-  telegramMigrated(from: string, to: string, now = Date.now()): string | null {
-    this.sql.exec("INSERT OR REPLACE INTO tg_moves (from_chat, to_chat, ms) VALUES (?, ?, ?)", from, to, now);
-    const g = this.telegramGuild(from) ?? this.sql.exec<{ guild: string }>("SELECT guild FROM tg_gone WHERE chat = ? AND ms >= ?", from, now - GONE_KEPT_MS).toArray()[0]?.guild ?? null;
-    if (g === null) return this.telegramGuild(to);
+  telegramMigrated(from: string, to: string, now = Date.now()): { guild: string; carried: boolean } | null {
+    const linked = this.telegramGuild(from);
+    const gone = linked === null ? (this.sql.exec<{ guild: string }>("SELECT guild FROM tg_gone WHERE chat = ? AND ms >= ?", from, now - GONE_KEPT_MS).toArray()[0]?.guild ?? null) : null;
+    const g = linked ?? gone;
+    if (g === null) {
+      // Told again: as the first time.
+      const done = this.sql.exec<{ carried: number }>("SELECT carried FROM tg_moves WHERE from_chat = ? AND to_chat = ?", from, to).toArray()[0];
+      const tg = this.telegramGuild(to);
+      return tg ? { guild: tg, carried: done?.carried === 1 } : null;
+    }
+    this.sql.exec("INSERT OR REPLACE INTO tg_moves (from_chat, to_chat, ms, carried) VALUES (?, ?, ?, ?)", from, to, now, gone !== null ? 1 : 0);
     this.sql.exec("DELETE FROM tg_chats WHERE chat = ?", from);
     this.sql.exec("DELETE FROM tg_gone WHERE chat = ?", from);
     // A supergroup linked already (its own code) keeps its link.
     this.sql.exec("INSERT INTO tg_chats (chat, guild, linked_ms) VALUES (?, ?, ?) ON CONFLICT (chat) DO NOTHING", to, g, now);
-    return this.telegramGuild(to);
+    const tg = this.telegramGuild(to);
+    return tg ? { guild: tg, carried: gone !== null } : null;
   }
 
   /**
@@ -119,15 +140,15 @@ export class DirectoryDO extends DurableObject<Env> {
    * a supergroup now linked to it (old id → new); and those the bot just left (`held`), whose pins it keeps, unshown,
    * for a migration Telegram may tell of next.
    */
-  telegramReconcile(guild: string, local: string[], now = Date.now()): { linked: string[]; moved: { from: string; to: string }[]; held: string[] } {
+  telegramReconcile(guild: string, local: string[], now = Date.now()): { linked: string[]; moved: { from: string; to: string; carried: boolean }[]; held: string[] } {
     const linked = this.sql.exec<{ chat: string }>("SELECT chat FROM tg_chats WHERE guild = ?", guild).toArray().map((r) => r.chat);
     const mine = new Set(linked);
-    const moved: { from: string; to: string }[] = [];
+    const moved: { from: string; to: string; carried: boolean }[] = [];
     const held: string[] = [];
     for (const chat of local) {
       if (mine.has(chat)) continue;
-      const to = this.sql.exec<{ to_chat: string }>("SELECT to_chat FROM tg_moves WHERE from_chat = ?", chat).toArray()[0]?.to_chat;
-      if (to && mine.has(to)) moved.push({ from: chat, to });
+      const m = this.sql.exec<{ to_chat: string; carried: number }>("SELECT to_chat, carried FROM tg_moves WHERE from_chat = ?", chat).toArray()[0];
+      if (m && mine.has(m.to_chat)) moved.push({ from: chat, to: m.to_chat, carried: m.carried === 1 });
       else if (this.sql.exec("SELECT 1 FROM tg_gone WHERE chat = ? AND guild = ? AND ms >= ?", chat, guild, now - GONE_KEPT_MS).toArray().length) held.push(chat);
     }
     return { linked, moved, held };
