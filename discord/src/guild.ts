@@ -191,6 +191,8 @@ export type Job =
       interaction: Interaction | null;
       /** Ended and spawned again, from its template's latest version: a fresh conversation, the same role. */
       respawn?: true;
+      /** Respawned by the operator for an app update (`POST /admin/respawn`), not by a person here. */
+      update?: true;
       /** The agent it replaces: replies to that one's messages reach this one. */
       previous?: string;
       /** Spawned by an agent (`spawn_agent`), which is told once it's live (or why it couldn't be). */
@@ -728,7 +730,9 @@ export class GuildDO extends DurableObject<Env> {
       `People reach you by pinging your role @${row.name} (<@&${row.role_id}>) or by replying to your messages.`,
       ...(job.respawn
         ? [
-            `${job.spawner.username} (<@${job.spawner.id}>) respawned you from your template's latest version${where ? `, in #${where}` : ""}. You start fresh: you don't remember earlier conversations here, so read the channel's history if you need them.${job.instructions ? ` Your instructions here:\n${job.instructions}` : ""}`,
+            job.update
+              ? `The app was updated, so you were respawned with its current tools, from your template's latest version${where ? `, in #${where}` : ""}. You start fresh: you don't remember earlier conversations here, so read the channel's history if you need them.${job.instructions ? ` Your instructions here:\n${job.instructions}` : ""}`
+              : `${job.spawner.username} (<@${job.spawner.id}>) respawned you from your template's latest version${where ? `, in #${where}` : ""}. You start fresh: you don't remember earlier conversations here, so read the channel's history if you need them.${job.instructions ? ` Your instructions here:\n${job.instructions}` : ""}`,
             "Say in a sentence that you're back.",
           ]
         : job.by_agent
@@ -1418,7 +1422,7 @@ export class GuildDO extends DurableObject<Env> {
    * with the server's connections as they are now). It starts a fresh conversation in nest, keeping its
    * instructions, avatar and spawner.
    */
-  async respawn(guildId: string, name: string, by: { id: string; username: string }): Promise<{ ok: true } | { error: string }> {
+  async respawn(guildId: string, name: string, by: { id: string; username: string }, update = false): Promise<{ ok: true } | { error: string }> {
     this.bind(guildId);
     const row = this.agentByName(name);
     if (!row?.agent_id || row.state !== "live") return { error: `there's no live agent called ${name} here` };
@@ -1434,8 +1438,30 @@ export class GuildDO extends DurableObject<Env> {
       row.name, kind.id, kind.version, crypto.randomUUID(), row.role_id, row.avatar_url, row.reply_channel, row.home_channel, row.created_by, row.created_by_name, Date.now(), row.instructions, row.spawned_by,
     );
     await this.enqueue({ kind: "end", agent_id: row.agent_id, sandbox_id: row.sandbox_id, name: row.name, spawn_key: row.spawn_key, role_id: null, by: `a respawn by ${by.username}`, interaction: null });
-    await this.enqueue({ kind: "spawn", name: row.name, spawner: by, instructions: row.instructions, channel_id: row.reply_channel ?? "", interaction: null, respawn: true, previous: row.agent_id });
+    await this.enqueue({ kind: "spawn", name: row.name, spawner: by, instructions: row.instructions, channel_id: row.reply_channel ?? "", interaction: null, respawn: true, previous: row.agent_id, ...(update ? { update: true as const } : {}) });
     return { ok: true };
+  }
+
+  /**
+   * Every live agent an app update or a newer version of its template left behind, respawned (the operator's
+   * `POST /admin/respawn`; `dryRun` only lists them). Each starts a fresh conversation, as a respawn from the
+   * dashboard does, and is told why. One whose template was deleted is skipped.
+   */
+  async respawnBehind(guildId: string, dryRun: boolean): Promise<{ name: string; why: string; error?: string }[]> {
+    const out: { name: string; why: string; error?: string }[] = [];
+    for (const a of await this.overview(guildId)) {
+      if (a.state !== "live" || a.template_gone) continue;
+      const older = a.template_latest !== null && a.template_version !== null && a.template_version < a.template_latest;
+      if (!a.app_behind && !older) continue;
+      const why = [a.app_behind && "app update", older && `template v${a.template_version} → v${a.template_latest}`].filter(Boolean).join(", ");
+      if (dryRun) {
+        out.push({ name: a.name, why });
+        continue;
+      }
+      const r = await this.respawn(guildId, a.name, { id: a.created_by ?? "0", username: a.created_by_name ?? "the operator" }, true);
+      out.push({ name: a.name, why, ...("error" in r ? { error: r.error } : {}) });
+    }
+    return out;
   }
 
   // ---- connections (external services for the guild's agents) ----

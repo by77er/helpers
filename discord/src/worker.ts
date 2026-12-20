@@ -119,6 +119,19 @@ async function admin(request: Request, env: Env, path: string): Promise<Response
       return json({ gateway: await gateway(env).start() });
     case "POST /admin/gateway/stop":
       return json({ gateway: await gateway(env).stop() });
+    case "POST /admin/respawn": {
+      // Every live agent an app update or a newer template version left behind, in every server, respawned (each
+      // starts a fresh conversation and is told why). `?dry_run=1` only lists them.
+      if (!nest) return json({ error: "NEST_CLIENT_TOKEN must be set" }, 503);
+      const dry = new URL(request.url).searchParams.get("dry_run") === "1";
+      const guilds = await directory(env).botGuilds();
+      const out: Record<string, unknown> = {};
+      for (const g of guilds) {
+        const r = await guild(env, g).respawnBehind(g, dry);
+        if (r.length) out[g] = r;
+      }
+      return json({ dry_run: dry, guilds: guilds.length, respawned: out });
+    }
     case "GET /admin/audit":
       // Read-only: what nest holds for the app that no server's rows know, and the other way round (src/audit.ts).
       if (!nest) return json({ error: "NEST_CLIENT_TOKEN must be set" }, 503);

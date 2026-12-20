@@ -147,6 +147,16 @@ describe("a server's own templates", () => {
     expect((await send("POST", `/api/guilds/${g}/agents/Helper/respawn`, cookie)).status).toBe(202);
     await until(async () => (await view(g, cookie)).agents.find((a) => a.name === "Helper" && a.state === "live" && !a.app_behind));
     expect((await view(g, cookie)).agents.find((a) => a.name === "Notes")!.app_behind).toBe(true);
+    // The operator respawns every agent left behind: listed first (a dry run changes nothing), then respawned and told why.
+    const admin = (q: string) => SELF.fetch(`${BOT}/admin/respawn${q}`, { method: "POST", headers: { authorization: "Bearer admin-token" } }).then((r) => r.json() as Promise<{ dry_run: boolean; respawned: Record<string, { name: string; why: string }[]> }>);
+    expect((await SELF.fetch(`${BOT}/admin/respawn`, { method: "POST" })).status).toBe(401);
+    expect((await admin("?dry_run=1")).respawned[g]).toEqual([{ name: "Notes", why: "app update" }]);
+    expect((await view(g, cookie)).agents.find((a) => a.name === "Notes")!.app_behind).toBe(true);
+    expect((await admin("")).respawned[g]).toEqual([{ name: "Notes", why: "app update" }]);
+    await until(async () => (await view(g, cookie)).agents.find((a) => a.name === "Notes" && a.state === "live" && !a.app_behind));
+    const intro = await until(() => callsTo("POST", /\/v1\/agents\/[^/]+\/inbox$/).find((c) => String(c.body.text ?? c.body.message ?? JSON.stringify(c.body)).includes("The app was updated, so you were respawned")));
+    expect(intro).toBeDefined();
+    expect((await admin("?dry_run=1")).respawned[g]).toBeUndefined();
   });
 
   it("keeps a version in nest while a spawn from it still has to create its agent, even after a newer save", async () => {

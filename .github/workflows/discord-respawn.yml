@@ -1,0 +1,29 @@
+name: discord respawn
+
+# Respawns every live agent an app update or a newer template version left behind, in every server
+# (POST /admin/respawn: each starts a fresh conversation and is told why). Run by hand; a dry run only lists them.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only list the agents that would be respawned"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  respawn:
+    runs-on: ubuntu-latest
+    environment: discord
+    steps:
+      - name: Respawn
+        env:
+          ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+          BASE: ${{ vars.PUBLIC_BASE_URL || 'https://discord-nest.bitcru.sh' }}
+          DRY: ${{ inputs.dry_run && '1' || '0' }}
+        run: |
+          curl -fsS --max-time 120 -X POST -H "authorization: Bearer $ADMIN_TOKEN" "$BASE/admin/respawn?dry_run=$DRY" > respawn.json
+          jq . respawn.json
+          jq -r '"dry run: \(.dry_run); servers: \(.guilds); agents: \([.respawned[] | length] | add // 0)"' respawn.json >> "$GITHUB_STEP_SUMMARY"
